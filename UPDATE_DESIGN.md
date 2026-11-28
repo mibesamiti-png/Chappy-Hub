@@ -7,3 +7,6 @@
 - The manifest must be published only after a reviewed release commit and test results. Do not point at a moving branch for payload files.
 - Next gate: transactional apply/recovery, single-instance exclusion, Windows startup integration and real-machine test. No unattended code execution or browser automation is added.
 - .gitignore does not untrack existing data samples. Review them separately before any repository cleanup.
+
+## Transaction core (phase 2)
+The isolated transaction module validates staged sources, saves a bounded recovery journal before replacement, atomically replaces individual files, and commits the version last. Ordinary errors roll back; interrupted updates can be recovered using the pending journal before launch. The latest backup is retained. The caller must hold an exclusive lock; this module is not wired to the launcher yet. Power-loss durability and Windows live-app locking remain unverified.

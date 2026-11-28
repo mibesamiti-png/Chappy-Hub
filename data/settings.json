@@ -1,0 +1,8 @@
+{
+  "max_repeat": 3,
+  "wait_after_response": 3,
+  "last_prompt": "続けてー！",
+  "window_width": 1400,
+  "window_height": 900,
+  "panel_width": 340
+}

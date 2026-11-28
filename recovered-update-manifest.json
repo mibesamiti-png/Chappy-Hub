@@ -1,10 +1,10 @@
 {
-  "version": "0.13.1",
-  "commit": "aea4a22c104e3dda85cd13d9a388a9f5eefc384b",
+  "version": "0.13.2",
+  "commit": "ed1c25ac5125ab040f3b07070feb9fb03ed1db50",
   "files": {
     "app/update_ui.py": "84fe38b585686ad1c104087779be16eccd57165a92853df6cee937ddd99d6daf",
     "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e",
-    "app/browser/chatgpt_adapter.py": "c0addf4d29d805f46973571f66faa0dac5adc9b1e34b1db0ca0e58c680115bd4",
+    "app/browser/chatgpt_adapter.py": "a03b92cbd8bd7293f7f957f55fd8ac405463653df5584651f51ea5f70eb63a42",
     "app/library/activity_history.py": "ea750cf98c8250ce4a79c60c377aea96515317f10f1c9806ddd1a1a3e95efb1a",
     "app/library/backup_manager.py": "c2fb813fcbf1826f62fed3ef6b7e35485d87e0f28194837a0bfcf568f1d14c7f",
     "app/library/chat_manager.py": "aa22956ecc1dbcf960219830de7dccf3467dd9628d3dcd335c996ac1ed6bf550",
@@ -15,6 +15,7 @@
     "app/presets/manager.py": "d6bfe643be68cf0d4f49465a3f5d36dcec955cd7a0189c43e8ddc26b86baf448",
     "app/self_development.py": "87c5a823d14e378ac4c6b0bd1931c1b799b7179c8c34c7ac73efff5d8be94727",
     "app/storage/atomic.py": "bafbb571e2c5e847f4663c742bf1e658c59b90cca41b2dbc6e635a18b5baf0d4",
-    "app/storage/settings.py": "dd97ed6ce979d70d177edd6b0484115e30ae22e0ec82b88e1019a372e00506de"
+    "app/storage/settings.py": "dd97ed6ce979d70d177edd6b0484115e30ae22e0ec82b88e1019a372e00506de",
+    "app/browser/composer_lab.py": "d3a6eb486a1772a13ac5e72c0f806bebbe869a918d07cbf0314b732af466d530"
   }
 }

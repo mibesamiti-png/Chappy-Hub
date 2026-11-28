@@ -18,5 +18,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest -v dev_update_test
-      - run: python -m compileall -q app main.py hub_update.py
+      - run: python -m unittest -v dev_update_test dev_update_transaction_test
+      - run: python -m compileall -q app main.py hub_update.py hub_update_transaction.py

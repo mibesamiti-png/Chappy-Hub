@@ -3055,6 +3055,9 @@ class ControlPanel(QWidget):
             320
         )
         diagnostics_layout.addWidget(
+            self.composer_capture_label
+        )
+        diagnostics_layout.addWidget(
             self.diagnose_btn
         )
         diagnostics_layout.addWidget(
@@ -3821,6 +3824,15 @@ class ControlPanel(QWidget):
         layout.addWidget(
             label
         )
+
+        from app.browser.composer_lab import CAPTURE_LABELS
+        self.composer_capture_label = QComboBox()
+        for key, label in CAPTURE_LABELS:
+            self.composer_capture_label.addItem(label, key)
+        self.composer_capture_label.setToolTip(
+            "Composer Labの手動テスト条件。画面から自動推定しません。"
+        )
+        layout.addWidget(self.composer_capture_label)
 
         self.diagnose_btn = QPushButton(
             "ChatGPT画面を診断"

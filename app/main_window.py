@@ -1966,11 +1966,12 @@ class MainWindow(QMainWindow):
         self.control_panel.set_status(
             "ChatGPT画面を診断中…"
         )
+        label = self.control_panel.composer_capture_label.currentData()
         self.adapter.diagnose(
-            self._on_diagnostics
+            lambda info: self._on_diagnostics(info, label)
         )
 
-    def _on_diagnostics(self, info: dict):
+    def _on_diagnostics(self, info: dict, label="unspecified"):
         report = dict(
             info
             if isinstance(
@@ -2290,7 +2291,7 @@ class MainWindow(QMainWindow):
             ),
         }
 
-        report["composer_lab_history"] = self._composer_lab_history.capture(report)
+        report["composer_lab_history"] = self._composer_lab_history.capture(report, label)
 
         self.control_panel.show_diagnostics(
             json.dumps(

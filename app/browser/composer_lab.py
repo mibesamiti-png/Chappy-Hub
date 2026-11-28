@@ -96,6 +96,20 @@ def _count(value):
     return value if type(value) is int and 0 <= value <= 1000000 else None
 
 
+
+# Labels are user-declared test conditions, never automatically inferred.
+CAPTURE_LABELS = (
+    ("unspecified", "状態ラベルなし"),
+    ("existing_empty", "既存チャット・入力欄が空"),
+    ("existing_typed", "既存チャット・文字入力済み"),
+    ("sidebar_closed", "サイドバーを閉じた状態"),
+    ("sidebar_open", "サイドバーを開いた状態"),
+    ("new_chat", "新規チャット"),
+    ("generating", "回答中"),
+    ("completed", "回答完了後"),
+    ("attachment", "ファイル添付状態"),
+)
+
 class ComposerLabHistory:
     """Bounded in-memory comparison; no automatic capture or persistence."""
 
@@ -103,7 +117,7 @@ class ComposerLabHistory:
         self._rows = deque(maxlen=8)
         self._sequence = 0
 
-    def capture(self, report):
+    def capture(self, report, label="unspecified"):
         report = _obj(report)
         lab = _obj(report.get("composer_lab"))
         if report.get("ok") is not True or lab.get("schema") != 2 or lab.get("read_only") is not True:
@@ -143,6 +157,7 @@ class ComposerLabHistory:
         self._sequence += 1
         self._rows.append({
             "capture": self._sequence,
+            "user_label": label if isinstance(label, str) and label in dict(CAPTURE_LABELS) else "unspecified",
             "page_kind": page_kind,
             "generating": completion.get("generating") is True,
             "legacy_editor_found": completion.get("editor_found") is True,

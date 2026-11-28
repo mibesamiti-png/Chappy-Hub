@@ -12,3 +12,7 @@ Observed 2026-11-28: a visible focused textbox under a MAIN ancestor at depth 51
 ## Phase 3: manual session comparison
 
 Each explicit existing diagnostic action appends a compact metadata-only snapshot to `composer_lab_history`. The most recent eight successful captures are retained in memory; restarting clears them. No page URL, title, message text or input value is retained by the new history. Candidate numbers are local to each capture. Home/new versus existing is a URL-path observation, not a guarantee of new-chat state. Sidebar open/closed and attachment conditions are user-observed, not inferred. No background sampling or interaction. Production recognition remains unchanged.
+
+## Phase 4: manual test-condition labels
+
+The diagnostic control includes a fixed condition dropdown. A label is captured at the moment the explicit diagnostic action is invoked and retained with its session snapshot. It is user-declared, not an automatic detection of input content or attachment presence. No input value or attachment name is read by the new feature. Unknown labels are normalized to unspecified. Existing recognition and interaction paths are unchanged.

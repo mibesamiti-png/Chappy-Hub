@@ -107,6 +107,20 @@ console.log('Composer Lab synthetic checks passed');
         self.assertTrue(history[-1]["generating"])
         self.assertEqual(ComposerLabHistory().snapshot()["captures"], [])
 
+    def test_capture_labels(self):
+        from app.browser.composer_lab import ComposerLabHistory, CAPTURE_LABELS
+        h = ComposerLabHistory()
+        report = {"ok": True, "composer_lab": {"schema": 2, "read_only": True,
+                   "candidates": []}}
+        for key, _ in CAPTURE_LABELS:
+            h.capture(report, key)
+        self.assertEqual([r["user_label"] for r in h.snapshot()["captures"]],
+                         [key for key, _ in CAPTURE_LABELS][1:])
+        h.capture(report, "private arbitrary text")
+        self.assertEqual(h.snapshot()["captures"][-1]["user_label"], "unspecified")
+        h.capture(report, ["attachment"])
+        self.assertEqual(h.snapshot()["captures"][-1]["user_label"], "unspecified")
+
     def test_diagnostic_only(self):
         tree=ast.parse((ROOT/"app/browser/chatgpt_adapter.py").read_text(encoding="utf-8"))
         cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="ChatGPTAdapter")

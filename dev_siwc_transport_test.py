@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from app.siwc_protocol import ProtocolError
 from app.siwc_login import Session
-from app.siwc_transport import completed_response, infer_once, answer_text, unexpected_response
+from app.siwc_transport import completed_response, infer_once, answer_text, unexpected_response, parse_http_response
 
 
 def event(data):
@@ -65,3 +65,24 @@ class TransportTests(unittest.TestCase):
             self.assertIn("HTTP=200", result)
             self.assertIn(expected, result)
             self.assertNotIn("secret", result)
+
+    def test_missing_header_valid_sse(self):
+        stream = io.BytesIO(event({"type":"response.completed","response":{"status":"completed","output":[]}}))
+        stream.headers = Message()
+        self.assertEqual(parse_http_response(stream,time.monotonic()+5)["status"],"completed")
+
+    def test_missing_header_non_sse_and_partial(self):
+        for body, expected in (
+            (b"", "body=empty"),
+            (b"<html>secret</html>", "markup_candidate"),
+            (b'{"error":{"code":"unknown-secret"}}', "json_error_other"),
+            (b'{"object":"response","status":"completed"}', "json_response"),
+            (event({"type":"response.output_text.delta","delta":"secret"}), "without completion"),
+            (b"private-secret", "body=other"),
+        ):
+            stream = io.BytesIO(body)
+            stream.headers = Message()
+            with self.assertRaises(ProtocolError) as exc:
+                parse_http_response(stream,time.monotonic()+5)
+            self.assertIn(expected,str(exc.exception))
+            self.assertNotIn("secret",str(exc.exception))

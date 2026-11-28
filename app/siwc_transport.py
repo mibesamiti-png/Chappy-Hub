@@ -15,13 +15,16 @@ KNOWN_ERRORS = {
 }
 
 
-def completed_response(stream, deadline):
+def completed_response(stream, deadline, first_line=None):
     """Parse complete SSE frames, preserving the final output for future tool replay."""
     parts, size = [], 0
     while True:
         if time.monotonic() >= deadline:
             raise ProtocolError("stream deadline exceeded")
-        raw = stream.readline(MAX_LINE + 1)
+        if first_line is not None:
+            raw, first_line = first_line, None
+        else:
+            raw = stream.readline(MAX_LINE + 1)
         size += len(raw)
         if len(raw) > MAX_LINE or size > MAX_STREAM:
             raise ProtocolError("stream size limit exceeded")
@@ -85,6 +88,47 @@ def unexpected_response(stream):
     return "expected SSE response; HTTP=" + status + "; content_type=" + category + "; body=" + detail
 
 
+def parse_http_response(stream, deadline):
+    if stream.headers.get_content_type() == "text/event-stream":
+        return completed_response(stream, deadline)
+    if stream.headers.get("Content-Type") is not None:
+        raise ProtocolError(unexpected_response(stream))
+    # A missing header is not proof of a failed stream. Inspect only the
+    # first line and require the normal validated SSE completion event.
+    raw = stream.readline(MAX_LINE + 1)
+    if len(raw) > MAX_LINE:
+        raise ProtocolError("missing Content-Type; body=line_too_large")
+    if not raw:
+        raise ProtocolError("missing Content-Type; body=empty")
+    line = raw.lstrip()
+    if raw.startswith((b"data:", b"event:", b":", b"id:", b"retry:")):
+        try:
+            return completed_response(stream, deadline, first_line=raw)
+        except ProtocolError as exc:
+            raise ProtocolError("missing Content-Type; body=sse_candidate; " + str(exc)) from None
+    if line.startswith((b"{", b"[")):
+        # Do not accept JSON as completion in this streaming-only flow.
+        detail = "json_candidate"
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                err = obj.get("error")
+                if isinstance(err, dict):
+                    code = err.get("code")
+                    detail = code if isinstance(code, str) and code in KNOWN_ERRORS else "json_error_other"
+                elif obj.get("object") == "response":
+                    detail = "json_response"
+        except (ValueError, UnicodeError):
+            pass
+    elif line.startswith(b"<"):
+        detail = "markup_candidate"
+    elif not line:
+        detail = "blank_first_line"
+    else:
+        detail = "other"
+    raise ProtocolError("missing Content-Type; body=" + detail)
+
+
 def infer_once(session, request):
     if time.time() >= session.expires_at or not has_plan_grant(session.scope):
         raise ProtocolError("session expired or permission missing")
@@ -103,9 +147,7 @@ def infer_once(session, request):
     })
     try:
         with build_opener(NoRedirect()).open(req, timeout=90) as stream:
-            if stream.headers.get_content_type() != "text/event-stream":
-                raise ProtocolError(unexpected_response(stream))
-            return completed_response(stream, time.monotonic() + 180)
+            return parse_http_response(stream, time.monotonic() + 180)
     except HTTPError as exc:
         raise ProtocolError("Responses HTTP status %d" % exc.code) from None
     except (URLError, OSError):

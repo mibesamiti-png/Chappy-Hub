@@ -29,3 +29,7 @@ GitHub MCP CI 46119062400 passed both OSes: actual pinned official MCP process r
 ## First live account result
 
 User reported successful official authorization and model catalog (10 entries), then one gpt-6.1-terra request stopped at the non-SSE content type guard. No evidence of a completed inference; response status/media/body were not retained. Add fixed-category status/media diagnostics and whitelisted JSON classifications without printing headers, tokens or raw bodies. Do not relax SSE completion or automatically retry. The documented public endpoint and store=false/stream=true remain unchanged. No production manifest change.
+
+## Second live probe
+
+User reported HTTP 200, missing Content-Type, body uninspected, model gpt-6.1-terra. The first diagnostic CI (46121099690) passed. This does not establish a successful inference or identify the server response body. For a missing header only, classify a bounded initial line and attempt normal SSE completion validation if it begins with an SSE field/comment. Empty, JSON, markup, other and incomplete streams remain failures; do not print body or headers. Same public endpoint, same request and no retry. Actual missing-header behavior is not yet verified; next candidate CI pending.

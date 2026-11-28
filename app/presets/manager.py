@@ -1,4 +1,4 @@
-from app.storage.atomic import atomic_text
+from app.storage.atomic import guarded_text
 import json
 from pathlib import Path
 
@@ -59,12 +59,12 @@ class PresetManager:
     def _load(self):
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else list(DEFAULT_PRESETS)
+            return data if isinstance(data, list) and all(isinstance(x, dict) for x in data) else list(DEFAULT_PRESETS)
         except Exception:
             return list(DEFAULT_PRESETS)
 
     def _save(self, items):
-        atomic_text(self.path, 
+        guarded_text(self.path, 
             json.dumps(items, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )

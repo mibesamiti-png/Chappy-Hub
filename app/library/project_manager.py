@@ -1,4 +1,4 @@
-from app.storage.atomic import atomic_text
+from app.storage.atomic import guarded_text
 import json
 from datetime import datetime
 from pathlib import Path
@@ -85,7 +85,7 @@ class ProjectManager:
             return []
 
     def save(self, items):
-        atomic_text(self.path, 
+        guarded_text(self.path, 
             json.dumps(items, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )

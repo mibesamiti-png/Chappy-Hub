@@ -1,6 +1,7 @@
-from app.storage.atomic import atomic_bytes
 import json
-import shutil
+import tempfile
+import os
+from app.storage.atomic import atomic_bytes, validate_library_json
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -35,17 +36,26 @@ class BackupManager:
             "files": [],
         }
 
-        with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as zf:
-            for filename in DATA_FILES:
-                src = self.data_dir / filename
-                if src.exists() and src.is_file():
-                    zf.write(src, f"data/{filename}")
-                    manifest["files"].append(filename)
-
-            zf.writestr(
-                "manifest.json",
-                json.dumps(manifest, ensure_ascii=False, indent=2),
-            )
+        fd, name = tempfile.mkstemp(prefix=".hub-backup-", suffix=".tmp", dir=destination.parent)
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(name, "w", zipfile.ZIP_DEFLATED) as zf:
+                for filename in DATA_FILES:
+                    src = self.data_dir / filename
+                    if src.exists() and src.is_file():
+                        zf.write(src, f"data/{filename}")
+                        manifest["files"].append(filename)
+    
+                zf.writestr(
+                    "manifest.json",
+                    json.dumps(manifest, ensure_ascii=False, indent=2),
+                )
+    
+            with open(name, "rb+") as stream:
+                os.fsync(stream.fileno())
+            os.replace(name, destination)
+        finally:
+            Path(name).unlink(missing_ok=True)
 
         return manifest
 
@@ -69,31 +79,40 @@ class BackupManager:
         source = Path(source)
         manifest = self.inspect_zip(source)
 
-        restored = []
         pending = []
         with zipfile.ZipFile(source, "r") as zf:
             for filename in DATA_FILES:
                 archive_name = f"data/{filename}"
-                if archive_name not in zf.namelist():
+                matches = [entry for entry in zf.infolist() if entry.filename == archive_name]
+                if not matches:
                     continue
-
-                raw = zf.read(archive_name)
-
-                # JSON破損チェック
-                value = json.loads(raw.decode("utf-8"))
-                expected = dict if filename in ("settings.json", "download_folders.json", "manual_queue.json") else list
-                if not isinstance(value, expected):
-                    raise ValueError(f"不正なJSON形式: {filename}")
-                pending.append((filename, raw))
-
-        for filename, raw in pending:
-            atomic_bytes(self.data_dir / filename, raw)
-            restored.append(filename)
-
-        return {
-            "manifest": manifest,
-            "restored": restored,
-        }
+                if len(matches) != 1 or matches[0].file_size > 32 * 1024 * 1024:
+                    raise ValueError(f"Invalid archive entry: {filename}")
+                raw = zf.read(matches[0])
+                destination = self.data_dir / filename
+                validate_library_json(destination, raw)
+                pending.append((destination, raw))
+        # Snapshot every target before writing any. Only restore completed writes.
+        before = {p: p.read_bytes() if p.exists() else None for p, _ in pending}
+        restored = []
+        try:
+            for destination, raw in pending:
+                atomic_bytes(destination, raw)
+                restored.append(destination)
+        except Exception as original:
+            failures = []
+            for p in reversed(restored):
+                try:
+                    if before[p] is None:
+                        p.unlink(missing_ok=True)
+                    else:
+                        atomic_bytes(p, before[p])
+                except Exception as exc:
+                    failures.append(f"{p.name}: {exc}")
+            if failures:
+                raise RuntimeError("復元失敗・ロールバック不完全。復元前のバックアップを確認してください: " + "; ".join(failures)) from original
+            raise
+        return {"manifest": manifest, "restored": [p.name for p in restored]}
 
     def create_automatic_backup(self, backup_dir: Path):
         backup_dir = Path(backup_dir)

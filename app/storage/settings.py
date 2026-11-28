@@ -1,4 +1,4 @@
-from app.storage.atomic import atomic_text
+from app.storage.atomic import guarded_text
 import json
 from pathlib import Path
 
@@ -32,7 +32,7 @@ class SettingsManager:
             return dict(DEFAULT_SETTINGS)
 
     def save(self, settings: dict):
-        atomic_text(self.path, 
+        guarded_text(self.path, 
             json.dumps(settings, ensure_ascii=False, indent=2),
             encoding="utf-8"
         )

@@ -1,3 +1,5 @@
+# CHAPPY_HUB_TARGET: app/automation/controller.py
+# CHAPPY_HUB_RESTART: true
 import logging
 from datetime import datetime, timedelta
 
@@ -31,6 +33,13 @@ class AutomationController(QObject):
 
         self.prompt = ""
         self.sequence = []
+
+        self.automation_mode = "repeat"
+        self.handoff_bootstrap_prompt = ""
+        self.handoff_rule = ""
+        self._handoff_pending_baseline_count = 0
+        self._handoff_pending_baseline_fingerprint = "none"
+
         self.current_count = 0
         self.max_count = 0
 
@@ -77,6 +86,9 @@ class AutomationController(QObject):
         cooldown_seconds=2.0,
         timeout_minutes=30,
         sequence=None,
+        automation_mode="repeat",
+        handoff_bootstrap_prompt="",
+        handoff_rule="",
         auto_recover=True,
         max_retries=3,
         retry_delay_seconds=8.0,
@@ -87,6 +99,23 @@ class AutomationController(QObject):
 
         self.prompt = prompt
         self.sequence = list(sequence or [])
+
+        self.automation_mode = str(
+            automation_mode
+            or "repeat"
+        )
+        self.handoff_bootstrap_prompt = str(
+            handoff_bootstrap_prompt
+            or ""
+        ).strip()
+        self.handoff_rule = str(
+            handoff_rule
+            or ""
+        ).strip()
+
+        self._handoff_pending_baseline_count = 0
+        self._handoff_pending_baseline_fingerprint = "none"
+
         self.max_count = (
             len(self.sequence)
             if self.sequence
@@ -599,6 +628,30 @@ class AutomationController(QObject):
 
         self.state = AutomationState.SENDING
 
+        self._baseline_assistant_count = (
+            assistant_count
+        )
+        self._baseline_assistant_fingerprint = (
+            assistant_fp
+        )
+
+        if self.automation_mode == "handoff":
+            self._handoff_pending_baseline_count = (
+                assistant_count
+            )
+            self._handoff_pending_baseline_fingerprint = (
+                assistant_fp
+            )
+
+            self.status_changed.emit(
+                "回答末尾の引継ぎ指示を読み取り中…"
+            )
+
+            self.adapter.extract_handoff_prompt(
+                self._on_handoff_extracted
+            )
+            return
+
         next_prompt = (
             self.sequence[
                 self.current_count
@@ -607,12 +660,126 @@ class AutomationController(QObject):
             else self.prompt
         )
 
+        self._send_next_prompt(
+            next_prompt,
+            source=(
+                "順番送信"
+                if self.sequence
+                else "繰り返し送信"
+            ),
+        )
+
+    def _handoff_instruction_text(self):
+        if self.handoff_rule:
+            return self.handoff_rule
+
+        return (
+            "この作業を進めたあと、回答の最後に必ず、"
+            "次にこの作業を担当するChatGPTへそのまま渡せる"
+            "具体的な指示文を次の形式で1つだけ書いてください。\n"
+            "<<<CHAPPY_NEXT>>>\n"
+            "ここに次のChatGPTへの具体的な指示\n"
+            "<<<END_CHAPPY_NEXT>>>\n"
+            "指示には、現在どこまで進んだか・未完了点・"
+            "次に何をするかが分かる情報を含めてください。"
+            "この囲みの外には次回用の指示を書かないでください。"
+        )
+
+    def _decorate_handoff_prompt(
+        self,
+        prompt,
+    ):
+        prompt = str(
+            prompt
+            or ""
+        ).strip()
+
+        rule = self._handoff_instruction_text().strip()
+
+        if not prompt:
+            prompt = (
+                "ここまでの作業状況を踏まえて、"
+                "次に最も必要な作業を1段階進めてください。"
+            )
+
+        return (
+            prompt
+            + "\n\n---\n"
+            + rule
+        )
+
+    def _on_handoff_extracted(
+        self,
+        result,
+    ):
+        if (
+            not self.running
+            or self.paused
+        ):
+            return
+
+        found = bool(
+            isinstance(
+                result,
+                dict,
+            )
+            and result.get(
+                "ok"
+            )
+            and result.get(
+                "found"
+            )
+            and str(
+                result.get(
+                    "prompt",
+                    "",
+                )
+            ).strip()
+        )
+
+        if found:
+            raw_prompt = str(
+                result.get(
+                    "prompt",
+                    "",
+                )
+            ).strip()
+            source = "回答の引継ぎ指示"
+        else:
+            raw_prompt = (
+                self.handoff_bootstrap_prompt
+                or self.prompt
+                or (
+                    "ここまでの作業状況を踏まえて、"
+                    "次に最も必要な作業を1段階進めてください。"
+                )
+            )
+            source = "引継ぎ開始指示"
+
+            self.status_changed.emit(
+                "引継ぎブロックが無かったため、"
+                "開始指示で次の回答を誘導します"
+            )
+
         self._baseline_assistant_count = (
-            assistant_count
+            self._handoff_pending_baseline_count
         )
         self._baseline_assistant_fingerprint = (
-            assistant_fp
+            self._handoff_pending_baseline_fingerprint
         )
+
+        self._send_next_prompt(
+            self._decorate_handoff_prompt(
+                raw_prompt
+            ),
+            source=source,
+        )
+
+    def _send_next_prompt(
+        self,
+        prompt,
+        source,
+    ):
         self._waiting_for_own_response = True
         self._response_started = False
 
@@ -622,8 +789,13 @@ class AutomationController(QObject):
             f"{self.max_count}"
         )
 
+        self._pending_send_source = str(
+            source
+            or ""
+        )
+
         self.adapter.send_prompt(
-            next_prompt,
+            prompt,
             self._on_send_finished,
         )
 
@@ -669,9 +841,16 @@ class AutomationController(QObject):
             ),
             "status": "送信",
             "detail": (
-                "順番送信"
-                if self.sequence
-                else "繰り返し送信"
+                getattr(
+                    self,
+                    "_pending_send_source",
+                    "",
+                )
+                or (
+                    "順番送信"
+                    if self.sequence
+                    else "繰り返し送信"
+                )
             ),
         })
 

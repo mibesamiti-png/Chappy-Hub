@@ -1,7 +1,19 @@
+# CHAPPY_HUB_TARGET: app/control_panel.py
+# CHAPPY_HUB_RESTART: true
+# CHAPPY_SEARCH_FILTER_COUNT: search type filter, clear button, and live result count
+# CHAPPY_SEARCH_KEYBOARD_NAV: Up/Down navigation and auto-hide after opening a result
+# CHAPPY_SEARCH_KEYBOARD_REUSE: Enter opens selected/first result; Esc/close hides reusable search window
+# CHAPPY_SEARCH_WINDOW_TAB_ORDER: search opens as separate window; Home first; Debug last; name-based tab navigation
+# CHAPPY_SELFDEV_LAUNCH_PREVIEW: show exact one-click payload and expose launch-button lock API
+# CHAPPY_SELFDEV_TAB: dedicated self-development tab with one-click launch UI
+# CHAPPY_DIAGNOSTICS_DEBUG_TAB: focused report stays in Debug tab
+# CHAPPY_GLOBAL_RECOVERY_UI: remove DL debug; global recovery; project details in Settings
+# CHAPPY_QT_OWNERSHIP_FIX: create recovery settings widgets once; never move them from Debug
+# CHAPPY_UI_SETTINGS_CLEANUP: diagnostics->Debug; notification/patch/recovery/target->Settings
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Signal, Qt
+from PySide6.QtCore import Signal, Qt, QEvent
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -492,7 +504,7 @@ class ProjectDialog(QDialog):
 
         mode_row = QHBoxLayout()
         mode_row.addWidget(
-            QLabel("指示の登録方法")
+            QLabel("送信方法")
         )
 
         self.automation_mode_combo = QComboBox()
@@ -501,8 +513,12 @@ class ProjectDialog(QDialog):
             "repeat",
         )
         self.automation_mode_combo.addItem(
-            "指示を順番に登録",
+            "指示を順番に送る",
             "sequence",
+        )
+        self.automation_mode_combo.addItem(
+            "チャッピー引継ぎ",
+            "handoff",
         )
         mode_row.addWidget(
             self.automation_mode_combo,
@@ -576,6 +592,50 @@ class ProjectDialog(QDialog):
         )
         self.automation_stack.addWidget(
             sequence_page
+        )
+
+        handoff_page = QWidget()
+        handoff_layout = QVBoxLayout(
+            handoff_page
+        )
+        handoff_layout.setContentsMargins(
+            0, 0, 0, 0
+        )
+
+        handoff_layout.addWidget(
+            QLabel(
+                "回答末尾の <<<CHAPPY_NEXT>>> を次の指示として使います。"
+            )
+        )
+
+        self.handoff_bootstrap_edit = QPlainTextEdit(
+            item.get(
+                "handoff_bootstrap_prompt",
+                'ここまでの作業状況を踏まえて、次に最も必要な作業を1段階進めてください。',
+            )
+        )
+        self.handoff_bootstrap_edit.setMaximumHeight(
+            80
+        )
+        handoff_layout.addWidget(
+            self.handoff_bootstrap_edit
+        )
+
+        self.handoff_rule_edit = QPlainTextEdit(
+            item.get(
+                "handoff_rule",
+                'この作業を進めたあと、回答の最後に必ず、次にこの作業を担当するChatGPTへそのまま渡せる具体的な指示文を次の形式で1つだけ書いてください。\n<<<CHAPPY_NEXT>>>\nここに次のChatGPTへの具体的な指示\n<<<END_CHAPPY_NEXT>>>\n指示には、現在どこまで進んだか・未完了点・次に何をするかが分かる情報を含めてください。',
+            )
+        )
+        self.handoff_rule_edit.setMaximumHeight(
+            125
+        )
+        handoff_layout.addWidget(
+            self.handoff_rule_edit
+        )
+
+        self.automation_stack.addWidget(
+            handoff_page
         )
 
         automation_layout.addWidget(
@@ -933,11 +993,18 @@ class ProjectDialog(QDialog):
                     value
                 )
 
-        # Preserve titles only for URLs still present in the dialog.
+        # v0.10.0系の回帰バグ修正:
+        # 関連チャット表示名を保持する辞書を作ってから返す。
+        # ここが抜けていたため、プロジェクトの追加・編集・
+        # 固定チャットからのプロジェクト化が保存時に
+        # NameErrorで停止していた。
         chat_titles = {
-            url: self.initial_chat_titles[url]
-            for url in chat_urls
-            if self.initial_chat_titles.get(url)
+            url: str(title).strip()
+            for url, title in self.initial_chat_titles.items()
+            if (
+                url in chat_urls
+                and str(title).strip()
+            )
         }
 
         return {
@@ -959,6 +1026,12 @@ class ProjectDialog(QDialog):
             "automation_mode": self.automation_mode_combo.currentData(),
             "default_prompt": self.prompt_edit.toPlainText().strip(),
             "prompt_sequence": sequence,
+            "handoff_bootstrap_prompt": (
+                self.handoff_bootstrap_edit.toPlainText().strip()
+            ),
+            "handoff_rule": (
+                self.handoff_rule_edit.toPlainText().strip()
+            ),
             "repeat_count": self.repeat_spin.value(),
             "stable_seconds": self.stable_spin.value(),
             "cooldown_seconds": self.cooldown_spin.value(),
@@ -1213,6 +1286,7 @@ class ControlPanel(QWidget):
     resume_requested = Signal()
     send_once_requested = Signal(str)
     diagnose_requested = Signal()
+    handoff_debug_requested = Signal()
 
     reload_requested = Signal()
     back_requested = Signal()
@@ -1261,12 +1335,59 @@ class ControlPanel(QWidget):
         self.setMaximumWidth(720)
 
         main = QVBoxLayout(self)
-        main.addWidget(
-            QLabel(
-                "<b>Chappy Control</b>　"
-                "<small>F8: 停止 / Ctrl+K: 横断検索</small>"
-            )
+
+        control_header = QHBoxLayout()
+        control_title = QLabel(
+            "<b>チャッピーコントロール</b>　"
+            "<small>F8: 停止 / Ctrl+K: 横断検索</small>"
         )
+        control_header.addWidget(control_title, 1)
+
+        self.notify_answer_check = QCheckBox(
+            "回答完了で通知音",
+            self,
+        )
+        self.notify_answer_check.setToolTip(
+            "現在のチャットで、新しいメッセージを送った後の回答が完了した時だけ通知音を鳴らします。"
+        )
+
+        # Settings-owned persistent widgets.
+        # Create these exactly once with ControlPanel ownership.
+        # Do not create them inside a temporary/hidden Debug group and
+        # then move them between layouts; PySide6 can otherwise leave a
+        # wrapper whose underlying C++ widget was already deleted.
+        self.recovery_auto_retry_timeout_check = QCheckBox(
+            "配信タイムアウトを常に自動復旧",
+            self,
+        )
+        self.recovery_auto_retry_timeout_check.setChecked(
+            True
+        )
+
+        self.recovery_auto_continue_interrupted_check = QCheckBox(
+            "接続中断が続いたら常に「続けて」を自動送信",
+            self,
+        )
+        self.recovery_auto_continue_interrupted_check.setChecked(
+            True
+        )
+
+        self.recovery_interrupted_delay_spin = QSpinBox(
+            self
+        )
+        self.recovery_interrupted_delay_spin.setRange(
+            3,
+            60,
+        )
+        self.recovery_interrupted_delay_spin.setValue(
+            8
+        )
+        self.recovery_interrupted_delay_spin.setSuffix(
+            " 秒"
+        )
+
+        # Notification setting is shown in the Settings tab.
+        main.addLayout(control_header)
 
         nav = QHBoxLayout()
         self.back_btn = QPushButton("←")
@@ -1300,37 +1421,135 @@ class ControlPanel(QWidget):
         self._build_backup_tab()
         self._build_diagnostics_tab()
         self._build_help_tab()
+        self._build_debug_tab()
         self._build_dashboard_tab()
+        self._build_self_development_tab()
+        self._build_settings_tab()
 
-        # v0.06.8: 使わない機能をUIから除外。
-        # データ自体は削除せず保持するため、後から復活可能。
-        for hidden_index in (1, 4, 5, 6):
-            self.tabs.setTabVisible(hidden_index, False)
+        # Visible tabs are ordered by name, not by construction index.
+        # Home is always first and Debug is always the last visible tab.
+        self._configure_main_tabs()
 
         self._wire()
         self.refresh_all()
-        self.tabs.setCurrentIndex(self.tabs.count() - 1)
+
+        if hasattr(
+            self,
+            "home_tab",
+        ):
+            self.tabs.setCurrentWidget(
+                self.home_tab
+            )
 
     # ------------------------------------------------------------
     # Search
     # ------------------------------------------------------------
     def _build_search_tab(self):
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        # Search used to occupy a main tab. Keep one persistent non-modal
+        # window instead, so Home can open search without stealing tab space.
+        self.search_window = QDialog(
+            self
+        )
+        self.search_window.setWindowTitle(
+            "Chappy Hub 横断検索"
+        )
+        self.search_window.setModal(
+            False
+        )
+        self.search_window.setAttribute(
+            Qt.WA_DeleteOnClose,
+            False,
+        )
+        self.search_window.resize(
+            720,
+            560,
+        )
+
+        window_layout = QVBoxLayout(
+            self.search_window
+        )
+
+        title = QLabel(
+            "<b>固定チャット・プロジェクト横断検索</b>"
+        )
+        window_layout.addWidget(
+            title
+        )
+
+        search_top = QHBoxLayout()
 
         self.global_search = QLineEdit()
         self.global_search.setPlaceholderText(
             "固定チャット・プロジェクトをまとめて検索..."
         )
-        layout.addWidget(
-            self.global_search
+        search_top.addWidget(
+            self.global_search,
+            1,
+        )
+
+        self.search_type_combo = QComboBox()
+        self.search_type_combo.addItem(
+            "すべて",
+            "all",
+        )
+        self.search_type_combo.addItem(
+            "固定チャット",
+            "chat",
+        )
+        self.search_type_combo.addItem(
+            "プロジェクト",
+            "project",
+        )
+        search_top.addWidget(
+            self.search_type_combo
+        )
+
+        self.search_clear_btn = QPushButton(
+            "クリア"
+        )
+        self.search_clear_btn.setToolTip(
+            "検索文字を消して全件表示へ戻します。"
+        )
+        search_top.addWidget(
+            self.search_clear_btn
+        )
+
+        window_layout.addLayout(
+            search_top
+        )
+
+        search_hint = QLabel(
+            "種類で絞り込み可能 / "
+            "Enter: 選択中または先頭の結果を開く / "
+            "Esc: 検索ウィンドウを閉じる"
+        )
+        search_hint.setWordWrap(
+            True
+        )
+        window_layout.addWidget(
+            search_hint
+        )
+
+        self.search_result_count_label = QLabel(
+            "検索結果: 0件"
+        )
+        window_layout.addWidget(
+            self.search_result_count_label
         )
 
         self.search_result_list = QListWidget()
         self.search_result_list.setAlternatingRowColors(
             True
         )
-        layout.addWidget(
+
+        self.global_search.installEventFilter(
+            self
+        )
+        self.search_result_list.installEventFilter(
+            self
+        )
+
+        window_layout.addWidget(
             self.search_result_list,
             1,
         )
@@ -1348,12 +1567,184 @@ class ControlPanel(QWidget):
         row.addWidget(
             self.search_copy_btn
         )
-        layout.addLayout(row)
-
-        self.tabs.addTab(
-            tab,
-            "Search",
+        window_layout.addLayout(
+            row
         )
+
+    def eventFilter(
+        self,
+        watched,
+        event,
+    ):
+        if (
+            event.type()
+            == QEvent.KeyPress
+            and watched
+            in (
+                getattr(
+                    self,
+                    "global_search",
+                    None,
+                ),
+                getattr(
+                    self,
+                    "search_result_list",
+                    None,
+                ),
+            )
+        ):
+            key = event.key()
+
+            if key == Qt.Key_Escape:
+                if hasattr(
+                    self,
+                    "search_window",
+                ):
+                    self.search_window.hide()
+                return True
+
+            if watched is getattr(
+                self,
+                "global_search",
+                None,
+            ):
+                if (
+                    key == Qt.Key_Down
+                    and self.search_result_list.count() > 0
+                ):
+                    row = max(
+                        0,
+                        self.search_result_list.currentRow(),
+                    )
+                    self.search_result_list.setCurrentRow(
+                        row
+                    )
+                    self.search_result_list.setFocus()
+                    return True
+
+                if (
+                    key == Qt.Key_Up
+                    and self.search_result_list.count() > 0
+                ):
+                    row = self.search_result_list.currentRow()
+
+                    if row < 0:
+                        row = (
+                            self.search_result_list.count()
+                            - 1
+                        )
+
+                    self.search_result_list.setCurrentRow(
+                        row
+                    )
+                    self.search_result_list.setFocus()
+                    return True
+
+            elif watched is getattr(
+                self,
+                "search_result_list",
+                None,
+            ):
+                if (
+                    key == Qt.Key_Up
+                    and self.search_result_list.currentRow() <= 0
+                ):
+                    self.global_search.setFocus()
+                    self.global_search.selectAll()
+                    return True
+
+        return super().eventFilter(
+            watched,
+            event,
+        )
+
+    def open_search_window(
+        self,
+    ):
+        self.refresh_global_search()
+
+        if not self.search_window.isVisible():
+            self.search_window.show()
+
+        self.search_window.raise_()
+        self.search_window.activateWindow()
+
+        self.global_search.setFocus()
+        self.global_search.selectAll()
+
+    def _show_tab_by_name(
+        self,
+        label,
+    ):
+        for index in range(
+            self.tabs.count()
+        ):
+            if (
+                self.tabs.tabText(
+                    index
+                )
+                == label
+            ):
+                self.tabs.setCurrentIndex(
+                    index
+                )
+                return True
+
+        return False
+
+    def _configure_main_tabs(
+        self,
+    ):
+        # Avoid numeric-index coupling. New tabs can be added later without
+        # making an unrelated feature disappear or open the wrong page.
+        visible_order = [
+            "ホーム",
+            "固定チャット",
+            "プロジェクト",
+            "自己開発",
+            "設定",
+            "デバッグ",
+        ]
+
+        bar = self.tabs.tabBar()
+
+        for target_index, label in enumerate(
+            visible_order
+        ):
+            current_index = -1
+
+            for index in range(
+                self.tabs.count()
+            ):
+                if (
+                    self.tabs.tabText(
+                        index
+                    )
+                    == label
+                ):
+                    current_index = index
+                    break
+
+            if current_index >= 0:
+                bar.moveTab(
+                    current_index,
+                    target_index,
+                )
+
+        visible_labels = set(
+            visible_order
+        )
+
+        for index in range(
+            self.tabs.count()
+        ):
+            self.tabs.setTabVisible(
+                index,
+                self.tabs.tabText(
+                    index
+                )
+                in visible_labels,
+            )
 
     # ------------------------------------------------------------
     # Auto (legacy placeholder)
@@ -1574,9 +1965,6 @@ class ControlPanel(QWidget):
 
         project_actions = QHBoxLayout()
 
-        self.project_open_chat_btn = QPushButton(
-            "関連チャットを開く"
-        )
         self.project_open_path_btn = QPushButton(
             "ファイル/フォルダ"
         )
@@ -1595,7 +1983,6 @@ class ControlPanel(QWidget):
         )
 
         for button in (
-            self.project_open_chat_btn,
             self.project_open_path_btn,
             self.project_add_btn,
             self.project_edit_btn,
@@ -1886,7 +2273,7 @@ class ControlPanel(QWidget):
         layout.addLayout(download_row)
 
         auto_group = QGroupBox(
-            "開いている会話の指示キュー（手動送信）"
+            "選択中プロジェクトの自動継続"
         )
         auto_layout = QVBoxLayout(
             auto_group
@@ -1894,7 +2281,7 @@ class ControlPanel(QWidget):
 
         mode_row = QHBoxLayout()
         mode_row.addWidget(
-            QLabel("指示の登録方法")
+            QLabel("送信方法")
         )
 
         self.auto_mode_combo = QComboBox()
@@ -1903,8 +2290,12 @@ class ControlPanel(QWidget):
             "repeat",
         )
         self.auto_mode_combo.addItem(
-            "指示を順番に登録",
+            "指示を順番に送る",
             "sequence",
+        )
+        self.auto_mode_combo.addItem(
+            "チャッピー引継ぎ",
+            "handoff",
         )
         mode_row.addWidget(
             self.auto_mode_combo,
@@ -1961,22 +2352,64 @@ class ControlPanel(QWidget):
             sequence_page
         )
 
+        handoff_page = QWidget()
+        handoff_layout = QVBoxLayout(
+            handoff_page
+        )
+        handoff_layout.setContentsMargins(
+            0, 0, 0, 0
+        )
+
+        handoff_hint = QLabel(
+            "回答末尾の <<<CHAPPY_NEXT>>> ～ "
+            "<<<END_CHAPPY_NEXT>>> を次の指示として使います。"
+        )
+        handoff_hint.setWordWrap(
+            True
+        )
+        handoff_layout.addWidget(
+            handoff_hint
+        )
+
+        handoff_layout.addWidget(
+            QLabel("引継ぎ開始指示")
+        )
+        self.handoff_bootstrap_edit = QPlainTextEdit()
+        self.handoff_bootstrap_edit.setMaximumHeight(
+            82
+        )
+        self.handoff_bootstrap_edit.setPlainText(
+            'ここまでの作業状況を踏まえて、次に最も必要な作業を1段階進めてください。'
+        )
+        handoff_layout.addWidget(
+            self.handoff_bootstrap_edit
+        )
+
+        handoff_layout.addWidget(
+            QLabel("毎回自動で付ける引継ぎルール")
+        )
+        self.handoff_rule_edit = QPlainTextEdit()
+        self.handoff_rule_edit.setMaximumHeight(
+            135
+        )
+        self.handoff_rule_edit.setPlainText(
+            'この作業を進めたあと、回答の最後に必ず、次にこの作業を担当するChatGPTへそのまま渡せる具体的な指示文を次の形式で1つだけ書いてください。\n<<<CHAPPY_NEXT>>>\nここに次のChatGPTへの具体的な指示\n<<<END_CHAPPY_NEXT>>>\n指示には、現在どこまで進んだか・未完了点・次に何をするかが分かる情報を含めてください。'
+        )
+        handoff_layout.addWidget(
+            self.handoff_rule_edit
+        )
+
+        self.auto_input_stack.addWidget(
+            handoff_page
+        )
+
         auto_layout.addWidget(
             self.auto_input_stack
         )
 
         detail_row = QHBoxLayout()
-        self.auto_details_btn = QPushButton(
-            "詳細設定 ▶"
-        )
-        self.auto_details_btn.setCheckable(
-            True
-        )
         self.project_save_auto_btn = QPushButton(
             "この設定を保存"
-        )
-        detail_row.addWidget(
-            self.auto_details_btn
         )
         detail_row.addStretch(1)
         detail_row.addWidget(
@@ -2129,12 +2562,10 @@ class ControlPanel(QWidget):
             self.no_activity_spin,
         )
 
-        # 旧設定はデータ互換のため保持するが、手動キューでは使用しない。
-        for row in range(1, details_form.rowCount()):
-            details_form.setRowVisible(row, False)
-        self.auto_details_btn.hide()
-        self.auto_details_widget.setVisible(True)
-        auto_layout.addWidget(self.auto_details_widget)
+        self.auto_details_widget.setVisible(
+            True
+        )
+        # Detailed automation controls are displayed in Settings.
 
         status_row = QHBoxLayout()
         self.progress_label = QLabel(
@@ -2160,16 +2591,16 @@ class ControlPanel(QWidget):
         run_row = QHBoxLayout()
 
         self.start_btn = QPushButton(
-            "キュー登録"
+            "▶ 開始"
         )
         self.pause_btn = QPushButton(
-            "次をコピー"
+            "Ⅱ 一時停止"
         )
         self.resume_btn = QPushButton(
-            "処理済み"
+            "▷ 再開"
         )
         self.stop_btn = QPushButton(
-            "キュー削除"
+            "■ 停止"
         )
 
         self.pause_btn.setEnabled(
@@ -2195,15 +2626,9 @@ class ControlPanel(QWidget):
         auto_layout.addLayout(
             run_row
         )
-        self.queue_target_label = QLabel("対象会話：未登録")
-        self.queue_target_label.setWordWrap(True)
-        auto_layout.addWidget(self.queue_target_label)
-        queue_help = QLabel("開いている会話ごとにキューを保存。次をコピー → 手動送信 → 処理済み。自動送信はしません。")
-        queue_help.setWordWrap(True)
-        auto_layout.addWidget(queue_help)
 
         self.send_once_btn = QPushButton(
-            "今の指示をコピー"
+            "今の指示を1回だけ送信"
         )
         auto_layout.addWidget(
             self.send_once_btn
@@ -2441,123 +2866,12 @@ class ControlPanel(QWidget):
     # ------------------------------------------------------------
     # 使い方
     # ------------------------------------------------------------
-    def _build_help_tab(self):
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        title = QLabel("<b>Chappy Hub の使い方</b>")
-        layout.addWidget(title)
-
-        help_text = QPlainTextEdit()
-        help_text.setReadOnly(True)
-        help_text.setPlainText(
-            "■ 固定チャット\n"
-            "フォルダごとによく使う会話を整理できます。\n"
-            "左のチェックでお気に入り、右クリックでプロジェクト化できます。\n"
-            "「今開いているチャットを登録」で現在URLを自動入力します。\n\n"
-
-            "■ プロジェクト\n"
-            "関連チャット・ファイル・自動継続を1つにまとめる場所です。\n"
-            "一覧をダブルクリックすると関連チャットを開きます。\n"
-            "追加時は現在開いているChatGPT URLが自動で入ります。\n\n"
-
-            "・関連チャットを開く\n"
-            "その開発で使っているChatGPTの会話を開きます。\n\n"
-
-            "・ファイル/フォルダを開く\n"
-            "PC内の.py、仕様書、プロジェクトフォルダなどを開きます。\n\n"
-
-            "・繰り返し指示\n"
-            "毎回まったく同じ文章を送る機能です。\n"
-            "例: 「そのまま開発を続けてー！」を5回。\n\n"
-
-            "・手順セット\n"
-            "回答ごとに違う文章を順番に送ります。\n"
-            "例:\n"
-            "  1回目 問題点を整理して\n"
-            "  2回目 修正して\n"
-            "  3回目 テストして\n"
-            "  4回目 さらに改善して\n\n"
-
-            "■ 自動継続\n"
-            "プロジェクト画面に統合されています。\n"
-            "「同じ指示を繰り返す / 指示を順番に送る」を選ぶと、"
-            "片方の入力欄だけ表示されます。\n"
-            "回数・安定待ち・待機・タイムアウトは「詳細設定」にあります。\n"
-            "F8で停止できます。\n\n"
-
-            "■ 検索\n"
-            "固定チャット・プロジェクトをまとめて探します。\n"
-            "Ctrl+Kでも開けます。\n\n"
-
-            "■ ダウンロード\n"
-            "ChatGPT内のファイルリンクを押すと保存先ダイアログが開きます。\n\n"
-
-            "■ バックアップ\n"
-            "Chappy Hubに登録したデータをZIPへ保存・復元します。\n"
-        )
-        layout.addWidget(help_text, 1)
-
-        self.tabs.addTab(tab, "使い方")
 
     # ------------------------------------------------------------
     # Dashboard
     # ------------------------------------------------------------
-    def refresh_dashboard(self):
-        if not hasattr(self, "dashboard_projects"):
-            return
-
-        self.dashboard_projects.clear()
-        self.dashboard_next_actions.clear()
-
-        projects = self.project_manager.all()
-
-        active = [
-            (i, item)
-            for i, item in enumerate(projects)
-            if item.get("status", "Active") == "Active"
-        ]
-        active.sort(
-            key=lambda x: (
-                not bool(x[1].get("favorite", False)),
-                -int(x[1].get("progress", 0)),
-                x[1].get("name", "").lower(),
-            )
-        )
-
-        for i, item in active[:8]:
-            text = (
-                f"{'★ ' if item.get('favorite') else ''}"
-                f"{item.get('name', '')} — "
-                f"{item.get('progress', 0)}%"
-            )
-            li = QListWidgetItem(text)
-            li.setData(Qt.UserRole, i)
-            self.dashboard_projects.addItem(li)
-
-            if item.get("next_action"):
-                ni = QListWidgetItem(
-                    f"{item.get('name', '')}: {item.get('next_action', '')}"
-                )
-                ni.setData(Qt.UserRole, i)
-                self.dashboard_next_actions.addItem(ni)
 
 
-    def _open_dashboard_project(self, item):
-        idx = item.data(Qt.UserRole)
-        if idx is None:
-            return
-
-        self.project_favorites_only.setChecked(False)
-        self.project_status_filter.setCurrentIndex(0)
-        self.refresh_projects()
-        self.tabs.setCurrentIndex(3)
-
-        for row in range(self.project_list.count()):
-            candidate = self.project_list.item(row)
-            if candidate.data(Qt.UserRole) == idx:
-                self.project_list.setCurrentRow(row)
-                break
 
     # ------------------------------------------------------------
     # Preset
@@ -2609,64 +2923,276 @@ class ControlPanel(QWidget):
     # ------------------------------------------------------------
     # 使い方
     # ------------------------------------------------------------
-    def _build_help_tab(self):
+
+    # ------------------------------------------------------------
+    # Debug Center
+    # ------------------------------------------------------------
+    def _build_debug_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
-        title = QLabel("<b>Chappy Hub の使い方</b>")
+        title = QLabel("<b>ChatGPT操作デバッグ</b>")
         layout.addWidget(title)
 
-        help_text = QPlainTextEdit()
-        help_text.setReadOnly(True)
-        help_text.setPlainText(
-            "■ 固定チャット\n"
-            "フォルダごとによく使う会話を整理できます。\n"
-            "左のチェックでお気に入り、右クリックでプロジェクト化できます。\n"
-            "「今開いているチャットを登録」で現在URLを自動入力します。\n\n"
-
-            "■ プロジェクト\n"
-            "関連チャット・ファイル・自動継続を1つにまとめる場所です。\n"
-            "一覧をダブルクリックすると関連チャットを開きます。\n"
-            "追加時は現在開いているChatGPT URLが自動で入ります。\n\n"
-
-            "・関連チャットを開く\n"
-            "その開発で使っているChatGPTの会話を開きます。\n\n"
-
-            "・ファイル/フォルダを開く\n"
-            "PC内の.py、仕様書、プロジェクトフォルダなどを開きます。\n\n"
-
-            "・繰り返し指示\n"
-            "毎回まったく同じ文章を送る機能です。\n"
-            "例: 「そのまま開発を続けてー！」を5回。\n\n"
-
-            "・手順セット\n"
-            "回答ごとに違う文章を順番に送ります。\n"
-            "例:\n"
-            "  1回目 問題点を整理して\n"
-            "  2回目 修正して\n"
-            "  3回目 テストして\n"
-            "  4回目 さらに改善して\n\n"
-
-            "■ 自動継続\n"
-            "プロジェクト画面に統合されています。\n"
-            "「同じ指示を繰り返す / 指示を順番に送る」を選ぶと、"
-            "片方の入力欄だけ表示されます。\n"
-            "回数・安定待ち・待機・タイムアウトは「詳細設定」にあります。\n"
-            "F8で停止できます。\n\n"
-
-            "■ 検索\n"
-            "固定チャット・プロジェクトをまとめて探します。\n"
-            "Ctrl+Kでも開けます。\n\n"
-
-            "■ ダウンロード\n"
-            "ChatGPT内のファイルリンクを押すと保存先ダイアログが開きます。\n\n"
-
-            "■ バックアップ\n"
-            "Chappy Hubに登録したデータをZIPへ保存・復元します。\n"
+        note = QLabel(
+            "「次のステップ」を押すたびに1段階だけ実行します。"
+            " 検出・実マウス・Qtイベントを別々に確認できます。"
         )
-        layout.addWidget(help_text, 1)
+        note.setWordWrap(True)
+        layout.addWidget(note)
 
-        self.tabs.addTab(tab, "使い方")
+        timeout_group = QGroupBox("1. 配信タイムアウト → 再試行")
+        timeout_layout = QVBoxLayout(timeout_group)
+
+        self.timeout_debug_label = QLabel(
+            "タイムアウト: Step 0 / 待機中"
+        )
+        self.timeout_debug_label.setWordWrap(True)
+        timeout_layout.addWidget(self.timeout_debug_label)
+
+        timeout_row = QHBoxLayout()
+        self.timeout_debug_next_btn = QPushButton("次のステップ")
+        self.timeout_debug_reset_btn = QPushButton("リセット")
+        timeout_row.addWidget(self.timeout_debug_next_btn)
+        timeout_row.addWidget(self.timeout_debug_reset_btn)
+        timeout_layout.addLayout(timeout_row)
+        layout.addWidget(timeout_group)
+
+        interrupted_group = QGroupBox("2. 接続中断 → 「続けて」")
+        interrupted_layout = QVBoxLayout(interrupted_group)
+
+        self.interrupted_debug_label = QLabel(
+            "接続中断: Step 0 / 待機中"
+        )
+        self.interrupted_debug_label.setWordWrap(True)
+        interrupted_layout.addWidget(
+            self.interrupted_debug_label
+        )
+
+        interrupted_row = QHBoxLayout()
+        self.interrupted_debug_next_btn = QPushButton("次のステップ")
+        self.interrupted_debug_reset_btn = QPushButton("リセット")
+        interrupted_row.addWidget(
+            self.interrupted_debug_next_btn
+        )
+        interrupted_row.addWidget(
+            self.interrupted_debug_reset_btn
+        )
+        interrupted_layout.addLayout(interrupted_row)
+        layout.addWidget(interrupted_group)
+
+        handoff_group = QGroupBox(
+            "3. チャッピー引継ぎ抽出"
+        )
+        handoff_layout = QVBoxLayout(
+            handoff_group
+        )
+
+        self.handoff_debug_label = QLabel(
+            "引継ぎ抽出: 待機中"
+        )
+        self.handoff_debug_label.setWordWrap(
+            True
+        )
+        handoff_layout.addWidget(
+            self.handoff_debug_label
+        )
+
+        self.handoff_debug_preview = QPlainTextEdit()
+        self.handoff_debug_preview.setReadOnly(
+            True
+        )
+        self.handoff_debug_preview.setMaximumHeight(
+            120
+        )
+        self.handoff_debug_preview.setPlaceholderText(
+            "<<<CHAPPY_NEXT>>> の中身がここへ表示されます"
+        )
+        handoff_layout.addWidget(
+            self.handoff_debug_preview
+        )
+
+        handoff_row = QHBoxLayout()
+        self.handoff_debug_test_btn = QPushButton(
+            "抽出テスト"
+        )
+        self.handoff_debug_copy_btn = QPushButton(
+            "抽出結果をコピー"
+        )
+        handoff_row.addWidget(
+            self.handoff_debug_test_btn
+        )
+        handoff_row.addWidget(
+            self.handoff_debug_copy_btn
+        )
+        handoff_layout.addLayout(
+            handoff_row
+        )
+
+        layout.addWidget(
+            handoff_group
+        )
+
+        diagnostics_group = QGroupBox(
+            "4. ChatGPT画面診断"
+        )
+        diagnostics_layout = QVBoxLayout(
+            diagnostics_group
+        )
+
+        diagnostics_note = QLabel(
+            "回答完了判定・最新回答ターン・Python添付認識を中心に診断します。"
+            "巨大なページDOM全文ではなく、必要な範囲だけ表示します。"
+        )
+        diagnostics_note.setWordWrap(
+            True
+        )
+        diagnostics_layout.addWidget(
+            diagnostics_note
+        )
+
+        self.diagnostics_edit.setMaximumHeight(
+            320
+        )
+        diagnostics_layout.addWidget(
+            self.diagnose_btn
+        )
+        diagnostics_layout.addWidget(
+            self.diagnostics_edit
+        )
+        diagnostics_layout.addWidget(
+            self.copy_diagnostics_btn
+        )
+        layout.addWidget(
+            diagnostics_group
+        )
+        self.debug_diagnostics_group = (
+            diagnostics_group
+        )
+
+        layout.addStretch(1)
+
+        self.tabs.addTab(tab, "デバッグ")
+
+    def set_timeout_debug_status(self, text):
+        self.timeout_debug_label.setText(
+            "タイムアウト: " + str(text)
+        )
+
+    def set_interrupted_debug_status(self, text):
+        self.interrupted_debug_label.setText(
+            "接続中断: " + str(text)
+        )
+
+    def set_handoff_debug_result(
+        self,
+        result,
+    ):
+        result = (
+            result
+            if isinstance(
+                result,
+                dict,
+            )
+            else {}
+        )
+
+        if not result.get(
+            "ok"
+        ):
+            self.handoff_debug_label.setText(
+                "引継ぎ抽出: エラー / "
+                + str(
+                    result.get(
+                        "error",
+                        "不明",
+                    )
+                )
+            )
+            self.handoff_debug_preview.clear()
+            return
+
+        if not result.get(
+            "found"
+        ):
+            self.handoff_debug_label.setText(
+                "引継ぎ抽出: マーカー未検出 / "
+                + str(
+                    result.get(
+                        "reason",
+                        "",
+                    )
+                )
+            )
+            self.handoff_debug_preview.clear()
+            return
+
+        prompt = str(
+            result.get(
+                "prompt",
+                "",
+            )
+        )
+
+        self.handoff_debug_label.setText(
+            "引継ぎ抽出: PASS / "
+            + str(
+                len(
+                    prompt
+                )
+            )
+            + " 文字"
+        )
+        self.handoff_debug_preview.setPlainText(
+            prompt
+        )
+
+    def recovery_auto_retry_timeout(self):
+        return self.recovery_auto_retry_timeout_check.isChecked()
+
+    def recovery_auto_continue_interrupted(self):
+        return self.recovery_auto_continue_interrupted_check.isChecked()
+
+    def recovery_interrupted_delay_seconds(self):
+        return int(
+            self.recovery_interrupted_delay_spin.value()
+        )
+
+    def set_recovery_auto_retry_timeout(self, enabled):
+        self.recovery_auto_retry_timeout_check.setChecked(
+            bool(enabled)
+        )
+
+    def set_recovery_auto_continue_interrupted(self, enabled):
+        self.recovery_auto_continue_interrupted_check.setChecked(
+            bool(enabled)
+        )
+
+    def set_recovery_interrupted_delay_seconds(self, value):
+        self.recovery_interrupted_delay_spin.setValue(
+            max(
+                3,
+                min(
+                    60,
+                    int(value),
+                ),
+            )
+        )
+
+    def _make_home_group(self, title, expanded=False):
+        group = QGroupBox(title)
+        group.setCheckable(True)
+        group.setChecked(bool(expanded))
+
+        outer = QVBoxLayout(group)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(4, 4, 4, 4)
+        outer.addWidget(content)
+
+        content.setVisible(bool(expanded))
+        group.toggled.connect(content.setVisible)
+        return group, content_layout
 
     # ------------------------------------------------------------
     # Dashboard
@@ -2685,12 +3211,12 @@ class ControlPanel(QWidget):
 
         layout.addWidget(QLabel("作業中のプロジェクト"))
         self.dashboard_projects = QListWidget()
-        self.dashboard_projects.setMaximumHeight(180)
+        self.dashboard_projects.setMaximumHeight(150)
         layout.addWidget(self.dashboard_projects)
 
         layout.addWidget(QLabel("次にやること"))
         self.dashboard_next_actions = QListWidget()
-        self.dashboard_next_actions.setMaximumHeight(150)
+        self.dashboard_next_actions.setMaximumHeight(105)
         layout.addWidget(self.dashboard_next_actions)
 
         quick = QHBoxLayout()
@@ -2705,7 +3231,531 @@ class ControlPanel(QWidget):
             quick.addWidget(button)
         layout.addLayout(quick)
 
+        selfdev_group, selfdev_layout = self._make_home_group(
+            "自己開発モード（実験）",
+            expanded=True,
+        )
+        self.home_selfdev_group = selfdev_group
+
+        self.self_dev_enabled_check = QCheckBox(
+            "自己開発モードを有効にする"
+        )
+        self.self_dev_enabled_check.setToolTip(
+            "現在のチャットで生成されたPython更新ファイルを自動取得・検査・適用し、"
+            "正常起動を確認できた場合だけ次の改善指示を送ります。"
+        )
+        selfdev_layout.addWidget(
+            self.self_dev_enabled_check
+        )
+
+        limits_row = QHBoxLayout()
+        limits_row.addWidget(
+            QLabel("最大改善回数")
+        )
+        self.self_dev_max_cycles_spin = QSpinBox()
+        self.self_dev_max_cycles_spin.setRange(
+            1,
+            10,
+        )
+        self.self_dev_max_cycles_spin.setValue(
+            3
+        )
+        limits_row.addWidget(
+            self.self_dev_max_cycles_spin
+        )
+
+        self.self_dev_allow_new_files_check = QCheckBox(
+            "新規.py追加を許可"
+        )
+        self.self_dev_allow_new_files_check.setChecked(
+            False
+        )
+        limits_row.addWidget(
+            self.self_dev_allow_new_files_check
+        )
+        limits_row.addStretch(
+            1
+        )
+        selfdev_layout.addLayout(
+            limits_row
+        )
+
+        self.self_dev_continue_prompt = QPlainTextEdit()
+        self.self_dev_continue_prompt.setMaximumHeight(
+            92
+        )
+        self.self_dev_continue_prompt.setPlaceholderText(
+            "更新成功後に自動送信する指示"
+        )
+        self.self_dev_continue_prompt.setPlainText(
+            "続けてChappy Hubを改善して。"
+            "1回につき改善点を1〜2個に絞って、"
+            "変更したPythonファイルをダウンロード可能なファイルとして出力して。"
+            "各ファイル先頭に "
+            "# CHAPPY_HUB_TARGET: 対象パス と "
+            "# CHAPPY_HUB_RESTART: true を付けて、"
+            "既存機能を壊していないか確認してから出力して。"
+        )
+        selfdev_layout.addWidget(
+            self.self_dev_continue_prompt
+        )
+
+        overview_box = QGroupBox(
+            "自己開発の現在状態"
+        )
+        overview_layout = QVBoxLayout(
+            overview_box
+        )
+
+        self.self_dev_phase_label = QLabel(
+            "● 停止中"
+        )
+        self.self_dev_phase_label.setWordWrap(
+            True
+        )
+        self.self_dev_phase_label.setStyleSheet(
+            "font-size: 15px; font-weight: 700; "
+            "padding: 7px; border: 1px solid #777; "
+            "border-radius: 6px;"
+        )
+        overview_layout.addWidget(
+            self.self_dev_phase_label
+        )
+
+        self.self_dev_progress_label = QLabel(
+            "改善回数: 0 / 3"
+        )
+        self.self_dev_progress_label.setWordWrap(
+            True
+        )
+        overview_layout.addWidget(
+            self.self_dev_progress_label
+        )
+
+        self.self_dev_target_label = QLabel(
+            "自己開発対象: 未設定"
+        )
+        self.self_dev_target_label.setWordWrap(
+            True
+        )
+        self.self_dev_target_label.setTextInteractionFlags(
+            Qt.TextSelectableByMouse
+        )
+        overview_layout.addWidget(
+            self.self_dev_target_label
+        )
+
+        self.self_dev_page_match_label = QLabel(
+            "現在ページ: 対象未設定"
+        )
+        self.self_dev_page_match_label.setWordWrap(
+            True
+        )
+        overview_layout.addWidget(
+            self.self_dev_page_match_label
+        )
+
+        self.self_dev_heartbeat_label = QLabel(
+            "監視ハートビート: 停止中"
+        )
+        self.self_dev_heartbeat_label.setWordWrap(
+            True
+        )
+        overview_layout.addWidget(
+            self.self_dev_heartbeat_label
+        )
+
+        self.self_dev_bind_current_btn = QPushButton(
+            "このチャットを自己開発対象にする"
+        )
+        self.self_dev_bind_current_btn.setToolTip(
+            "現在開いているChatGPTチャットのURLとタイトルを、"
+            "自己開発対象として保存します。"
+        )
+        # Target binding action is intentionally kept out of Home.
+        # It is placed in the dedicated Self Development tab.
+
+        self.self_dev_last_activity_label = QLabel(
+            "最終動作: まだありません"
+        )
+        self.self_dev_last_activity_label.setWordWrap(
+            True
+        )
+        overview_layout.addWidget(
+            self.self_dev_last_activity_label
+        )
+
+        self.self_dev_status_label = QLabel(
+            "詳細: 停止中"
+        )
+        self.self_dev_status_label.setWordWrap(
+            True
+        )
+        overview_layout.addWidget(
+            self.self_dev_status_label
+        )
+
+        selfdev_layout.addWidget(
+            overview_box
+        )
+
+        safety_note = QLabel(
+            "安全策: Python限定 / 最大6ファイル・各2MB / 適用前バックアップ / "
+            "起動確認失敗時は自動ロールバック。requirements変更やファイル削除は行いません。"
+        )
+        safety_note.setWordWrap(
+            True
+        )
+        selfdev_layout.addWidget(
+            safety_note
+        )
+
+        layout.addWidget(
+            selfdev_group
+        )
+
+        backup_group, backup_layout = self._make_home_group(
+            "バックアップ",
+            expanded=False,
+        )
+        backup_note = QLabel(
+            "設定・固定チャット・プロジェクト等をZIPへ保存・復元します。"
+        )
+        backup_note.setWordWrap(True)
+        backup_layout.addWidget(backup_note)
+        backup_layout.addWidget(self.export_backup_btn)
+        backup_layout.addWidget(self.import_backup_btn)
+        backup_layout.addWidget(self.open_backup_folder_btn)
+        layout.addWidget(backup_group)
+
+        help_group, help_layout = self._make_home_group(
+            "使い方",
+            expanded=False,
+        )
+        self.help_text.setMaximumHeight(220)
+        help_layout.addWidget(self.help_text)
+        layout.addWidget(help_group)
+
+        layout.addStretch(1)
+        self.home_tab = tab
         self.tabs.addTab(tab, "ホーム")
+
+    # ------------------------------------------------------------
+    # Self Development
+    # ------------------------------------------------------------
+    def _build_self_development_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        title = QLabel(
+            "<b>自己開発モード</b>"
+        )
+        layout.addWidget(
+            title
+        )
+
+        note = QLabel(
+            "現在のChatGPTチャットを自己開発対象にして、"
+            "最新のCHAPPY_NEXTとChappy Hub更新テンプレート一式を"
+            "まとめて送信できます。"
+        )
+        note.setWordWrap(
+            True
+        )
+        layout.addWidget(
+            note
+        )
+
+        launch_box = QGroupBox(
+            "自己開発を開始"
+        )
+        launch_layout = QVBoxLayout(
+            launch_box
+        )
+
+        self.self_dev_launch_btn = QPushButton(
+            "▶ 自己開発を起動"
+        )
+        self.self_dev_launch_btn.setToolTip(
+            "最新CHAPPY_NEXTを確認し、"
+            "更新ルールと次回CHAPPY_NEXT生成ルールを付けて"
+            "現在のチャットへ自動送信します。"
+        )
+        self.self_dev_launch_btn.setMinimumHeight(
+            42
+        )
+        launch_layout.addWidget(
+            self.self_dev_launch_btn
+        )
+
+        launch_hint = QLabel(
+            "送信内容: 最新CHAPPY_NEXT"
+            " → 無ければ保存済みCHAPPY_NEXT"
+            " → 無ければ固定の改善指示"
+            " ＋ 更新ファイル出力ルール"
+            " ＋ 次回CHAPPY_NEXT生成ルール"
+        )
+        launch_hint.setWordWrap(
+            True
+        )
+        launch_layout.addWidget(
+            launch_hint
+        )
+
+        preview_label = QLabel(
+            "<b>今回送信する内容プレビュー</b>"
+        )
+        launch_layout.addWidget(
+            preview_label
+        )
+
+        self.self_dev_launch_source_label = QLabel(
+            "指示元: まだ選択されていません"
+        )
+        self.self_dev_launch_source_label.setWordWrap(
+            True
+        )
+        launch_layout.addWidget(
+            self.self_dev_launch_source_label
+        )
+
+        self.self_dev_launch_preview = QPlainTextEdit()
+        self.self_dev_launch_preview.setReadOnly(
+            True
+        )
+        self.self_dev_launch_preview.setPlaceholderText(
+            "「自己開発を起動」を押すと、"
+            "実際に送るCHAPPY_NEXT＋テンプレ一式を表示します。"
+        )
+        self.self_dev_launch_preview.setMaximumHeight(
+            190
+        )
+        launch_layout.addWidget(
+            self.self_dev_launch_preview
+        )
+
+        launch_actions = QHBoxLayout()
+        launch_actions.addWidget(
+            self.self_dev_bind_current_btn
+        )
+        launch_actions.addStretch(
+            1
+        )
+        launch_layout.addLayout(
+            launch_actions
+        )
+
+        layout.addWidget(
+            launch_box
+        )
+
+        # These controls are created only once by _build_dashboard_tab().
+        # Adding the existing group to this layout moves it out of Home
+        # without recreating Qt widgets or changing their signal ownership.
+        layout.addWidget(
+            self.home_selfdev_group
+        )
+
+        layout.addStretch(
+            1
+        )
+
+        self.self_development_tab = tab
+        self.tabs.addTab(
+            tab,
+            "自己開発"
+        )
+
+    def set_self_dev_launch_enabled(
+        self,
+        enabled,
+        text=None,
+    ):
+        button = getattr(
+            self,
+            "self_dev_launch_btn",
+            None,
+        )
+        if button is None:
+            return
+
+        button.setEnabled(
+            bool(
+                enabled
+            )
+        )
+
+        button.setText(
+            str(
+                text
+            )
+            if text
+            else (
+                "▶ 自己開発を起動"
+                if enabled
+                else "自己開発を実行中…"
+            )
+        )
+
+    def set_self_dev_launch_preview(
+        self,
+        text,
+        *,
+        source="",
+    ):
+        preview = getattr(
+            self,
+            "self_dev_launch_preview",
+            None,
+        )
+        source_label = getattr(
+            self,
+            "self_dev_launch_source_label",
+            None,
+        )
+
+        if source_label is not None:
+            source_label.setText(
+                "指示元: "
+                + (
+                    str(
+                        source
+                    )
+                    if source
+                    else "未確定"
+                )
+            )
+
+        if preview is not None:
+            preview.setPlainText(
+                str(
+                    text
+                    or ""
+                )
+            )
+
+    # ------------------------------------------------------------
+    # Settings
+    # ------------------------------------------------------------
+    def _build_settings_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        title = QLabel(
+            "<b>Chappy Hub 設定</b>"
+        )
+        layout.addWidget(
+            title
+        )
+
+        general_group = QGroupBox(
+            "通知"
+        )
+        general_layout = QVBoxLayout(
+            general_group
+        )
+        general_layout.addWidget(
+            self.notify_answer_check
+        )
+        layout.addWidget(
+            general_group
+        )
+
+        patch_group = QGroupBox(
+            "更新パッチ"
+        )
+        patch_layout = QVBoxLayout(
+            patch_group
+        )
+        self.patch_drop_hint = QLabel(
+            "修正版 .py をChappy Hubへドラッグ＆ドロップすると、"
+            "構文検査 → バックアップ → 自動適用します。"
+            "必要な更新では再起動します。"
+        )
+        self.patch_drop_hint.setWordWrap(
+            True
+        )
+        self.patch_status_label = QLabel(
+            "更新パッチ: 待機中"
+        )
+        self.patch_status_label.setWordWrap(
+            True
+        )
+        patch_layout.addWidget(
+            self.patch_drop_hint
+        )
+        patch_layout.addWidget(
+            self.patch_status_label
+        )
+        layout.addWidget(
+            patch_group
+        )
+
+        project_auto_group = QGroupBox(
+            "プロジェクト自動継続・詳細設定"
+        )
+        project_auto_layout = QVBoxLayout(
+            project_auto_group
+        )
+        project_auto_note = QLabel(
+            "回数・安定待ち・送信後待機・タイムアウト・"
+            "生成エラー復旧などの詳細設定です。"
+        )
+        project_auto_note.setWordWrap(
+            True
+        )
+        project_auto_layout.addWidget(
+            project_auto_note
+        )
+        project_auto_layout.addWidget(
+            self.auto_details_widget
+        )
+        layout.addWidget(
+            project_auto_group
+        )
+
+        recovery_group = QGroupBox(
+            "ChatGPT 常時復旧"
+        )
+        recovery_layout = QFormLayout(
+            recovery_group
+        )
+
+        # These widgets are persistent ControlPanel children created in
+        # __init__. Settings is their only layout owner.
+        recovery_layout.addRow(
+            self.recovery_auto_retry_timeout_check
+        )
+        recovery_layout.addRow(
+            self.recovery_auto_continue_interrupted_check
+        )
+        recovery_layout.addRow(
+            "接続中断の待機時間",
+            self.recovery_interrupted_delay_spin,
+        )
+        layout.addWidget(
+            recovery_group
+        )
+
+        note = QLabel(
+            "診断・配信タイムアウト・接続中断・引継ぎ抽出テストは"
+            "「デバッグ」タブにまとめています。"
+        )
+        note.setWordWrap(
+            True
+        )
+        layout.addWidget(
+            note
+        )
+
+        layout.addStretch(
+            1
+        )
+        self.settings_tab = tab
+        self.tabs.addTab(
+            tab,
+            "設定"
+        )
 
     # ------------------------------------------------------------
     # Backup
@@ -2854,11 +3904,17 @@ class ControlPanel(QWidget):
             )
         )
 
+        self.handoff_debug_test_btn.clicked.connect(
+            self.handoff_debug_requested.emit
+        )
+        self.handoff_debug_copy_btn.clicked.connect(
+            lambda: QApplication.clipboard().setText(
+                self.handoff_debug_preview.toPlainText()
+            )
+        )
+
         self.auto_mode_combo.currentIndexChanged.connect(
             self._on_auto_mode_changed
-        )
-        self.auto_details_btn.toggled.connect(
-            self._toggle_auto_details
         )
         self.project_save_auto_btn.clicked.connect(
             self.save_current_project_automation
@@ -2869,6 +3925,18 @@ class ControlPanel(QWidget):
 
         self.global_search.textChanged.connect(
             self.refresh_global_search
+        )
+        self.search_type_combo.currentIndexChanged.connect(
+            self.refresh_global_search
+        )
+        self.search_clear_btn.clicked.connect(
+            self.clear_global_search
+        )
+        self.global_search.returnPressed.connect(
+            self.open_search_result_from_keyboard
+        )
+        self.search_result_list.itemActivated.connect(
+            lambda _item: self.open_search_result()
         )
         self.search_open_btn.clicked.connect(
             self.open_search_result
@@ -2925,9 +3993,6 @@ class ControlPanel(QWidget):
         )
         self.project_list.customContextMenuRequested.connect(
             self._project_context_menu
-        )
-        self.project_open_chat_btn.clicked.connect(
-            self.open_project_chat
         )
         self.project_open_path_btn.clicked.connect(
             self.open_project_path
@@ -3077,13 +4142,17 @@ class ControlPanel(QWidget):
             self.refresh_dashboard
         )
         self.dashboard_search_btn.clicked.connect(
-            lambda: self.tabs.setCurrentIndex(0)
+            self.open_search_window
         )
         self.dashboard_auto_btn.clicked.connect(
-            lambda: self.tabs.setCurrentIndex(3)
+            lambda: self._show_tab_by_name(
+                "プロジェクト"
+            )
         )
         self.dashboard_projects_btn.clicked.connect(
-            lambda: self.tabs.setCurrentIndex(3)
+            lambda: self._show_tab_by_name(
+                "プロジェクト"
+            )
         )
         self.dashboard_projects.itemDoubleClicked.connect(
             self._open_dashboard_project
@@ -3108,21 +4177,68 @@ class ControlPanel(QWidget):
     # Search
     # ------------------------------------------------------------
     def focus_global_search(self):
-        self.tabs.setCurrentIndex(
+        self.open_search_window()
+
+    def open_search_result_from_keyboard(
+        self,
+    ):
+        if (
+            self.search_result_list.currentItem()
+            is None
+            and self.search_result_list.count() > 0
+        ):
+            self.search_result_list.setCurrentRow(
+                0
+            )
+
+        self.open_search_result()
+
+    def clear_global_search(
+        self,
+    ):
+        self.global_search.clear()
+        self.search_type_combo.setCurrentIndex(
             0
         )
+        self.refresh_global_search()
         self.global_search.setFocus()
-        self.global_search.selectAll()
 
     def refresh_global_search(self, *_):
         query = self.global_search.text().strip()
 
-        self.search_results = build_search_results(
+        results = build_search_results(
             query,
             self.chat_manager.all(),
             self.project_manager.all(),
             [],
             [],
+        )
+
+        search_type = str(
+            self.search_type_combo.currentData()
+            or "all"
+        )
+
+        if search_type != "all":
+            results = [
+                result
+                for result in results
+                if result.get(
+                    "type"
+                )
+                == search_type
+            ]
+
+        self.search_results = results
+
+        self.search_result_count_label.setText(
+            "検索結果: "
+            + str(
+                len(
+                    self.search_results
+                )
+            )
+            + "件"
         )
 
         self.search_result_list.clear()
@@ -3162,6 +4278,14 @@ class ControlPanel(QWidget):
                 item
             )
 
+        if (
+            self.search_result_list.count() > 0
+            and self.search_result_list.currentRow() < 0
+        ):
+            self.search_result_list.setCurrentRow(
+                0
+            )
+
     def _selected_search_result(self):
         item = self.search_result_list.currentItem()
 
@@ -3181,11 +4305,25 @@ class ControlPanel(QWidget):
 
         return None
 
+    def _hide_search_window_after_open(
+        self,
+    ):
+        window = getattr(
+            self,
+            "search_window",
+            None,
+        )
+
+        if window is not None:
+            window.hide()
+
     def open_search_result(self):
         result = self._selected_search_result()
 
         if not result:
             return
+
+        opened = False
 
         if result["type"] == "chat":
             items = self.chat_manager.all()
@@ -3198,6 +4336,7 @@ class ControlPanel(QWidget):
                         "",
                     )
                 )
+                opened = True
 
         elif result["type"] == "project":
             self.project_favorites_only.setChecked(
@@ -3206,8 +4345,8 @@ class ControlPanel(QWidget):
             self.project_status_filter.setCurrentIndex(0)
             self.refresh_projects()
 
-            self.tabs.setCurrentIndex(
-                3
+            self._show_tab_by_name(
+                "プロジェクト"
             )
             target = result["payload"]
 
@@ -3224,6 +4363,7 @@ class ControlPanel(QWidget):
                     self.project_list.setCurrentRow(
                         row
                     )
+                    opened = True
                     break
 
         elif result["type"] == "memo":
@@ -3232,8 +4372,8 @@ class ControlPanel(QWidget):
             )
             self.refresh_memos()
 
-            self.tabs.setCurrentIndex(
-                5
+            self._show_tab_by_name(
+                "メモ"
             )
 
             memo_id = result["payload"]
@@ -3251,6 +4391,7 @@ class ControlPanel(QWidget):
                     self.memo_list.setCurrentRow(
                         row
                     )
+                    opened = True
                     break
 
         elif result["type"] == "person":
@@ -3260,8 +4401,8 @@ class ControlPanel(QWidget):
             )
             self.refresh_people()
 
-            self.tabs.setCurrentIndex(
-                4
+            self._show_tab_by_name(
+                "人物"
             )
 
             person_id = result["payload"]
@@ -3279,7 +4420,11 @@ class ControlPanel(QWidget):
                     self.people_list.setCurrentRow(
                         row
                     )
+                    opened = True
                     break
+
+        if opened:
+            self._hide_search_window_after_open()
 
     def copy_search_result(self):
         result = self._selected_search_result()
@@ -3296,11 +4441,19 @@ class ControlPanel(QWidget):
     # Auto / Project-integrated automation
     # ------------------------------------------------------------
     def _emit_start(self):
+        self.save_current_project_automation(
+            silent=True
+        )
+
         sequence = []
         prompt = ""
 
-        if self.automation_mode() == "sequence":
+        mode = self.automation_mode()
+
+        if mode == "sequence":
             sequence = self.sequence()
+        elif mode == "handoff":
+            prompt = self.handoff_bootstrap_prompt()
         else:
             prompt = self.prompt()
 
@@ -3315,6 +4468,9 @@ class ControlPanel(QWidget):
             "retry_delay_seconds": self.retry_delay_seconds(),
             "no_activity_seconds": self.no_activity_seconds(),
             "sequence": sequence,
+            "automation_mode": mode,
+            "handoff_bootstrap_prompt": self.handoff_bootstrap_prompt(),
+            "handoff_rule": self.handoff_rule(),
         })
 
     def _on_auto_mode_changed(self, index):
@@ -3322,33 +4478,36 @@ class ControlPanel(QWidget):
             max(
                 0,
                 min(
-                    1,
+                    2,
                     int(index),
                 ),
             )
         )
-        is_repeat = (
-            self.automation_mode()
-            == "repeat"
-        )
+
+        mode = self.automation_mode()
+
         self.repeat_spin.setEnabled(
-            is_repeat
+            mode in (
+                "repeat",
+                "handoff",
+            )
         )
 
+        if mode == "sequence":
+            send_once_text = "手順セットの先頭を1回送信"
+        elif mode == "handoff":
+            send_once_text = "引継ぎ開始指示を1回送信"
+        else:
+            send_once_text = "今の指示を1回だけ送信"
+
         self.send_once_btn.setText(
-            "今の指示をコピー"
-            if is_repeat
-            else "手順セットの先頭をコピー"
+            send_once_text
         )
 
     def _toggle_auto_details(self, checked):
+        # Compatibility shim. Project automation details now live in Settings.
         self.auto_details_widget.setVisible(
-            checked
-        )
-        self.auto_details_btn.setText(
-            "詳細設定 ▼"
-            if checked
-            else "詳細設定 ▶"
+            True
         )
 
     def automation_mode(self):
@@ -3385,14 +4544,58 @@ class ControlPanel(QWidget):
             if x.strip()
         ]
 
+    def handoff_bootstrap_prompt(self):
+        return self.handoff_bootstrap_edit.toPlainText().strip()
+
+    def set_handoff_bootstrap_prompt(
+        self,
+        value,
+    ):
+        self.handoff_bootstrap_edit.setPlainText(
+            str(
+                value
+                or ""
+            )
+        )
+
+    def handoff_rule(self):
+        return self.handoff_rule_edit.toPlainText().strip()
+
+    def set_handoff_rule(
+        self,
+        value,
+    ):
+        self.handoff_rule_edit.setPlainText(
+            str(
+                value
+                or ""
+            )
+        )
+
     def current_send_once_text(self):
-        if self.automation_mode() == "sequence":
+        mode = self.automation_mode()
+
+        if mode == "sequence":
             sequence = self.sequence()
             return (
                 sequence[0]
                 if sequence
                 else ""
             )
+
+        if mode == "handoff":
+            prompt = self.handoff_bootstrap_prompt()
+            rule = self.handoff_rule()
+
+            if rule:
+                return (
+                    prompt
+                    + "\n\n---\n"
+                    + rule
+                )
+
+            return prompt
+
         return self.prompt()
 
     def repeat_count(self):
@@ -3506,6 +4709,18 @@ class ControlPanel(QWidget):
                 )
             )
         )
+        self.set_handoff_bootstrap_prompt(
+            item.get(
+                "handoff_bootstrap_prompt",
+                'ここまでの作業状況を踏まえて、次に最も必要な作業を1段階進めてください。',
+            )
+        )
+        self.set_handoff_rule(
+            item.get(
+                "handoff_rule",
+                'この作業を進めたあと、回答の最後に必ず、次にこの作業を担当するChatGPTへそのまま渡せる具体的な指示文を次の形式で1つだけ書いてください。\n<<<CHAPPY_NEXT>>>\nここに次のChatGPTへの具体的な指示\n<<<END_CHAPPY_NEXT>>>\n指示には、現在どこまで進んだか・未完了点・次に何をするかが分かる情報を含めてください。',
+            )
+        )
         self.set_repeat_count(
             item.get(
                 "repeat_count",
@@ -3579,6 +4794,8 @@ class ControlPanel(QWidget):
                 "automation_mode": self.automation_mode(),
                 "default_prompt": self.prompt().strip(),
                 "prompt_sequence": self.sequence(),
+                "handoff_bootstrap_prompt": self.handoff_bootstrap_prompt(),
+                "handoff_rule": self.handoff_rule(),
                 "repeat_count": self.repeat_count(),
                 "stable_seconds": self.stable_seconds(),
                 "cooldown_seconds": self.cooldown_seconds(),
@@ -3644,16 +4861,32 @@ class ControlPanel(QWidget):
             paused
         )
 
-    def show_diagnostics(
-        self,
-        text,
-    ):
+    def show_diagnostics(self, text):
         self.diagnostics_edit.setPlainText(
             text
         )
-        self.tabs.setCurrentIndex(
-            8
-        )
+
+        for index in range(
+            self.tabs.count()
+        ):
+            if (
+                self.tabs.tabText(
+                    index
+                )
+                == "デバッグ"
+            ):
+                self.tabs.setCurrentIndex(
+                    index
+                )
+                break
+
+        if hasattr(
+            self,
+            "debug_diagnostics_group",
+        ):
+            self.debug_diagnostics_group.setVisible(
+                True
+            )
 
     # ------------------------------------------------------------
     # Chats
@@ -4042,6 +5275,259 @@ class ControlPanel(QWidget):
             index
         )
 
+    def notify_answer_enabled(self):
+        return self.notify_answer_check.isChecked()
+
+    def set_notify_answer_enabled(self, enabled):
+        self.notify_answer_check.setChecked(bool(enabled))
+
+    def set_patch_status(self, text):
+        if hasattr(self, "patch_status_label"):
+            self.patch_status_label.setText(
+                "更新パッチ: " + str(text)
+            )
+
+    def self_dev_enabled(self):
+        return self.self_dev_enabled_check.isChecked()
+
+    def set_self_dev_enabled(
+        self,
+        enabled,
+    ):
+        self.self_dev_enabled_check.setChecked(
+            bool(enabled)
+        )
+
+    def self_dev_max_cycles(self):
+        return int(
+            self.self_dev_max_cycles_spin.value()
+        )
+
+    def set_self_dev_max_cycles(
+        self,
+        value,
+    ):
+        self.self_dev_max_cycles_spin.setValue(
+            max(
+                1,
+                min(
+                    10,
+                    int(value),
+                ),
+            )
+        )
+
+    def self_dev_allow_new_files(self):
+        return self.self_dev_allow_new_files_check.isChecked()
+
+    def set_self_dev_allow_new_files(
+        self,
+        enabled,
+    ):
+        self.self_dev_allow_new_files_check.setChecked(
+            bool(enabled)
+        )
+
+    def self_dev_continue_text(self):
+        return self.self_dev_continue_prompt.toPlainText().strip()
+
+    def set_self_dev_continue_text(
+        self,
+        text,
+    ):
+        self.self_dev_continue_prompt.setPlainText(
+            str(text or "")
+        )
+
+    def set_self_dev_target(
+        self,
+        title,
+        url="",
+    ):
+        title = str(
+            title
+            or ""
+        ).strip()
+        url = str(
+            url
+            or ""
+        ).strip()
+
+        if not title and not url:
+            text = "自己開発対象: 未設定"
+        elif title and url:
+            text = (
+                "自己開発対象: "
+                + title
+                + "\n"
+                + url
+            )
+        else:
+            text = (
+                "自己開発対象: "
+                + (
+                    title
+                    or url
+                )
+            )
+
+        self.self_dev_target_label.setText(
+            text
+        )
+
+    def set_self_dev_overview(
+        self,
+        phase,
+        cycle,
+        max_cycles,
+        *,
+        current_matches=None,
+        last_activity="",
+        heartbeat="",
+    ):
+        phase = str(
+            phase
+            or "停止中"
+        )
+
+        phase_styles = {
+            "停止中": (
+                "● 停止中",
+                "#777",
+            ),
+            "待機中": (
+                "● 待機中",
+                "#3b82f6",
+            ),
+            "回答監視中": (
+                "● 回答監視中",
+                "#2563eb",
+            ),
+            "回答解析中": (
+                "● 回答解析中",
+                "#7c3aed",
+            ),
+            "ダウンロード中": (
+                "● ダウンロード中",
+                "#7c3aed",
+            ),
+            "適用中": (
+                "● 更新を適用中",
+                "#d97706",
+            ),
+            "再起動確認中": (
+                "● 再起動・正常起動確認中",
+                "#d97706",
+            ),
+            "次の指示準備中": (
+                "● 次の改善指示を準備中",
+                "#0891b2",
+            ),
+            "完了": (
+                "● 自己開発完了",
+                "#15803d",
+            ),
+            "エラー": (
+                "● エラー停止",
+                "#b91c1c",
+            ),
+        }
+
+        label_text, border = phase_styles.get(
+            phase,
+            (
+                "● " + phase,
+                "#777",
+            ),
+        )
+
+        self.self_dev_phase_label.setText(
+            label_text
+        )
+        self.self_dev_phase_label.setStyleSheet(
+            "font-size: 15px; font-weight: 700; "
+            "padding: 7px; "
+            f"border: 2px solid {border}; "
+            "border-radius: 6px;"
+        )
+
+        self.self_dev_progress_label.setText(
+            "改善回数: "
+            + str(
+                int(
+                    cycle
+                    or 0
+                )
+            )
+            + " / "
+            + str(
+                int(
+                    max_cycles
+                    or 0
+                )
+            )
+        )
+
+        if current_matches is True:
+            match_text = "現在ページ: ✓ 自己開発対象チャット"
+        elif current_matches is False:
+            match_text = "現在ページ: ✕ 対象とは別のチャット"
+        else:
+            match_text = "現在ページ: 対象未設定"
+
+        self.self_dev_page_match_label.setText(
+            match_text
+        )
+
+        self.self_dev_heartbeat_label.setText(
+            (
+                "監視ハートビート: "
+                + str(
+                    heartbeat
+                )
+            )
+            if heartbeat
+            else "監視ハートビート: 停止中"
+        )
+
+        if last_activity:
+            self.self_dev_last_activity_label.setText(
+                "最終動作: "
+                + str(
+                    last_activity
+                )
+            )
+
+    def set_self_dev_debug_status(
+        self,
+        text,
+    ):
+        label = getattr(
+            self,
+            "self_dev_debug_label",
+            None,
+        )
+        if label is not None:
+            label.setText(
+                "DLデバッグ: "
+                + str(
+                    text
+                )
+            )
+
+    def set_self_dev_status(
+        self,
+        text,
+    ):
+        if hasattr(
+            self,
+            "self_dev_status_label",
+        ):
+            self.self_dev_status_label.setText(
+                "詳細: "
+                + str(text)
+            )
+
     def set_download_status(self, text, percent=None):
         if hasattr(self, "download_status_label"):
             self.download_status_label.setText(
@@ -4244,11 +5730,14 @@ class ControlPanel(QWidget):
                     self.project_manager.all()
                 ) - 1
                 self.refresh_all()
-                self.tabs.setCurrentIndex(
-                    3
+                self._show_tab_by_name(
+                    "プロジェクト"
                 )
                 self._select_project_by_index(
                     target
+                )
+                self.set_status(
+                    "固定チャットからプロジェクトを作成しました"
                 )
 
     # ------------------------------------------------------------
@@ -5824,11 +7313,14 @@ class ControlPanel(QWidget):
                     self.project_manager.all()
                 ) - 1
                 self.refresh_all()
-                self.tabs.setCurrentIndex(
-                    3
+                self._show_tab_by_name(
+                    "プロジェクト"
                 )
                 self._select_project_by_index(
                     target
+                )
+                self.set_status(
+                    "プロジェクトを追加しました"
                 )
 
     def edit_project(self):
@@ -5863,6 +7355,9 @@ class ControlPanel(QWidget):
                 self.refresh_all()
                 self._select_project_by_index(
                     idx
+                )
+                self.set_status(
+                    "プロジェクトを更新しました"
                 )
 
     def delete_project(self):
@@ -5927,8 +7422,8 @@ class ControlPanel(QWidget):
                     "",
                 )
             )
-            self.tabs.setCurrentIndex(
-                3
+            self._show_tab_by_name(
+                "プロジェクト"
             )
 
     def load_project_sequence(self):
@@ -5947,8 +7442,8 @@ class ControlPanel(QWidget):
                     )
                 )
             )
-            self.tabs.setCurrentIndex(
-                3
+            self._show_tab_by_name(
+                "プロジェクト"
             )
 
     def show_project_notes(self, *_):
@@ -6716,9 +8211,9 @@ class ControlPanel(QWidget):
         title = QLabel("<b>Chappy Hub の使い方</b>")
         layout.addWidget(title)
 
-        help_text = QPlainTextEdit()
-        help_text.setReadOnly(True)
-        help_text.setPlainText(
+        self.help_text = QPlainTextEdit()
+        self.help_text.setReadOnly(True)
+        self.help_text.setPlainText(
             "■ 固定チャット\n"
             "フォルダごとによく使う会話を整理できます。\n"
             "左のチェックでお気に入り、右クリックでプロジェクト化できます。\n"
@@ -6728,9 +8223,6 @@ class ControlPanel(QWidget):
             "関連チャット・ファイル・自動継続を1つにまとめる場所です。\n"
             "一覧をダブルクリックすると関連チャットを開きます。\n"
             "追加時は現在開いているChatGPT URLが自動で入ります。\n\n"
-
-            "・関連チャットを開く\n"
-            "その開発で使っているChatGPTの会話を開きます。\n\n"
 
             "・ファイル/フォルダを開く\n"
             "PC内の.py、仕様書、プロジェクトフォルダなどを開きます。\n\n"
@@ -6747,11 +8239,16 @@ class ControlPanel(QWidget):
             "  3回目 テストして\n"
             "  4回目 さらに改善して\n\n"
 
+            "■ 自己開発\n"
+            "専用の「自己開発」タブから起動できます。\n"
+            "「自己開発を起動」を押すと、最新のCHAPPY_NEXTと"
+            "更新テンプレート一式をまとめて現在チャットへ送信します。\n\n"
+
             "■ 自動継続\n"
             "プロジェクト画面に統合されています。\n"
             "「同じ指示を繰り返す / 指示を順番に送る」を選ぶと、"
             "片方の入力欄だけ表示されます。\n"
-            "回数・安定待ち・待機・タイムアウトは「詳細設定」にあります。\n"
+            "回数・安定待ち・待機・タイムアウトは「設定」タブにあります。\n"
             "F8で停止できます。\n\n"
 
             "■ 検索\n"
@@ -6764,7 +8261,7 @@ class ControlPanel(QWidget):
             "■ バックアップ\n"
             "Chappy Hubに登録したデータをZIPへ保存・復元します。\n"
         )
-        layout.addWidget(help_text, 1)
+        layout.addWidget(self.help_text, 1)
 
         self.tabs.addTab(tab, "使い方")
 
@@ -6852,7 +8349,9 @@ class ControlPanel(QWidget):
         self.project_favorites_only.setChecked(False)
         self.project_status_filter.setCurrentIndex(0)
         self.refresh_projects()
-        self.tabs.setCurrentIndex(3)
+        self._show_tab_by_name(
+            "プロジェクト"
+        )
 
         for row in range(self.project_list.count()):
             candidate = self.project_list.item(row)

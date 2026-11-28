@@ -1,4 +1,4 @@
-from app.storage.atomic import atomic_text
+from app.storage.atomic import guarded_text
 import json
 from pathlib import Path
 
@@ -24,7 +24,7 @@ class ChatManager:
             "chat_folders.json"
         )
         if not self.folders_path.exists():
-            atomic_text(self.folders_path, 
+            guarded_text(self.folders_path, 
                 "[]",
                 encoding="utf-8",
             )
@@ -68,7 +68,7 @@ class ChatManager:
         self,
         items,
     ):
-        atomic_text(self.path, 
+        guarded_text(self.path, 
             json.dumps(
                 items,
                 ensure_ascii=False,
@@ -174,7 +174,7 @@ class ChatManager:
             if folder and folder not in clean:
                 clean.append(folder)
 
-        atomic_text(self.folders_path, 
+        guarded_text(self.folders_path, 
             json.dumps(
                 clean,
                 ensure_ascii=False,

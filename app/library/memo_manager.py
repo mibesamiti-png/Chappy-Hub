@@ -1,4 +1,4 @@
-from app.storage.atomic import atomic_text
+from app.storage.atomic import guarded_text
 import json
 from datetime import datetime
 from pathlib import Path
@@ -26,12 +26,12 @@ class MemoManager:
     def all(self):
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
+            return data if isinstance(data, list) and all(isinstance(x, dict) for x in data) else []
         except Exception:
             return []
 
     def save(self, items):
-        atomic_text(self.path, 
+        guarded_text(self.path, 
             json.dumps(items, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )

@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 
 BASE = "https://raw.githubusercontent.com/mibesamiti-png/Chappy-Hub/"
-MANIFEST = BASE + "main/update-manifest.json"
+MANIFEST = BASE + "recovered-update-channel/recovered-update-manifest.json"
 VERSION_FILE = "hub_version.txt"
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 8 * 1024 * 1024

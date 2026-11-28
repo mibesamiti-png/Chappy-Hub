@@ -5,6 +5,8 @@ on:
     paths:
       - 'app/github_mcp_bridge.py'
       - 'app/github_repository_tools.py'
+      - 'app/github_write_probe.py'
+      - 'dev_siwc_write_probe.py'
       - 'dev_github_mcp_*'
       - 'dev_siwc_github_probe.py'
       - 'dev_siwc_github_probe_test.py'
@@ -30,7 +32,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install mcp==1.30.0
-      - run: python -m unittest -v dev_github_mcp_bridge_test dev_siwc_github_probe_test dev_github_mcp_repository_test
+      - run: python -m unittest -v dev_github_mcp_bridge_test dev_siwc_github_probe_test dev_github_mcp_repository_test dev_github_mcp_write_test
       - name: Download and verify official pinned native server
         shell: pwsh
         run: |

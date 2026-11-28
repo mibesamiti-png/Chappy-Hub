@@ -1,7 +1,7 @@
 {
-  "version": "0.12.1",
-  "commit": "bae5239264606f90a3ceb537dc4c2abfa86213c4",
+  "version": "0.12.2",
+  "commit": "e6b205ef949f4a056e1da7013c35d5fafa297512",
   "files": {
-    "app/main_window.py": "fc839ed588c23348eb825693ee07ca1baaca2c6fbb980cb746491d0e79298763"
+    "app/main_window.py": "96cc3647e2b16f94fa7e2ef4e5ee58fe6fc1d682107c4d95761eb3f0679c29b6"
   }
 }

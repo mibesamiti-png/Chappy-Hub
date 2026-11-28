@@ -1,0 +1,53 @@
+name: GitHub official MCP bridge
+on:
+  push:
+    branches: ['recovered-update-channel']
+    paths:
+      - 'app/github_mcp_bridge.py'
+      - 'dev_github_mcp_*'
+      - 'tests/fixtures/github_mcp_read_probe.txt'
+      - '.github/workflows/github-mcp-bridge.yml'
+permissions:
+  contents: read
+jobs:
+  bridge:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install mcp==1.30.0
+      - run: python -m unittest -v dev_github_mcp_bridge_test
+      - name: Download and verify official pinned native server
+        shell: pwsh
+        run: |
+          $base = "https://github.com/github/github-mcp-server/releases/download/v2.1.0"
+          if ($IsWindows) {
+            $asset = "github-mcp-server_Windows_x86_64.zip"
+            $expected = "ddce274916ebf31346dee71a0ed3345e80cd36b060a0bfb8160db0afc411e9d3"
+            $exe = "github-mcp-server.exe"
+          } else {
+            $asset = "github-mcp-server_Linux_x86_64.tar.gz"
+            $expected = "a442f9db287cea01008bcb55fe6bc0292270301046c3edbd1a8b22d6e4157b2b"
+            $exe = "github-mcp-server"
+          }
+          $dir = Join-Path $env:RUNNER_TEMP "github-mcp-pinned"
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $archive = Join-Path $dir $asset
+          Invoke-WebRequest -Uri "$base/$asset" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw "Release digest mismatch" }
+          if ($IsWindows) { Expand-Archive -Path $archive -DestinationPath $dir } else { tar -xzf $archive -C $dir; if ($LASTEXITCODE -ne 0) { throw "tar failed" } }
+          $files = @(Get-ChildItem -Path $dir -Recurse -File -Filter $exe)
+          if ($files.Count -ne 1) { throw "Expected one official executable" }
+          "MCP_EXE=$($files[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Real GitHub MCP read-only remote fixture
+        shell: pwsh
+        env:
+          GITHUB_PERSONAL_ACCESS_TOKEN: ${{ github.token }}
+        run: python dev_github_mcp_smoke.py "$env:MCP_EXE"

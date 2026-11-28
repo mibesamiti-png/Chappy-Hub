@@ -24,3 +24,6 @@ The CI packaging job builds the nine-file allowlisted patch only after all four 
 
 ## Startup auto-update (phase 5)
 The optional launcher patch enables source-only automatic updates at application launch, under the same OS lock as the app. The existing manual update command remains. Offline launch (`run.bat --offline`) or the local marker `.hub-auto-update-disabled` skips network checks. Interrupted updates recover and skip the next automatic attempt; other update errors fall back to the installed version only if recovery succeeds. No background updater is installed. The launcher itself is outside the old update allowlist and therefore needs one final manual patch.
+
+## GUI update checks
+A QTimer checks every 10 minutes via an isolated, read-only QProcess. Manual checking offers explicit restart; run.bat receives exit code 42, releases the old process lock and starts a forced update. No replacement while the browser is running. Cache-busting query on the manifest avoids ordinary stale CDN results. The cause of the reported startup failure is not yet established; inspect startup_log.txt. v0.12.3 bootstrap is a one-time upgrade for launcher changes and new UI modules.

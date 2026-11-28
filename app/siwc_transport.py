@@ -55,6 +55,36 @@ def completed_response(stream, deadline):
                 raise ProtocolError("terminal event: " + kind)
 
 
+def unexpected_response(stream):
+    # Report only fixed categories and known error codes, never raw headers/body.
+    media = stream.headers.get_content_type() if stream.headers.get("Content-Type") else "missing"
+    allowed = {"application/json", "application/problem+json", "text/plain",
+               "text/html", "application/octet-stream", "application/x-ndjson",
+               "application/jsonl", "text/event-stream", "missing"}
+    category = media if media in allowed else "other"
+    status = stream.getcode()
+    status = str(status) if type(status) is int and 100 <= status <= 599 else "unknown"
+    detail = "uninspected"
+    if media in ("application/json", "application/problem+json"):
+        detail = "invalid_or_oversized_json"
+        try:
+            body = stream.read(65537)
+            if len(body) <= 65536:
+                obj = json.loads(body)
+                detail = "json_other"
+                if isinstance(obj, dict):
+                    err = obj.get("error")
+                    if isinstance(err, dict):
+                        code = err.get("code")
+                        detail = code if isinstance(code, str) and code in KNOWN_ERRORS else "json_error_other"
+                    elif obj.get("object") == "response":
+                        state = obj.get("status")
+                        detail = "json_response_" + state if state in ("completed","failed","incomplete","in_progress","queued") else "json_response_other"
+        except (ValueError, OSError):
+            pass
+    return "expected SSE response; HTTP=" + status + "; content_type=" + category + "; body=" + detail
+
+
 def infer_once(session, request):
     if time.time() >= session.expires_at or not has_plan_grant(session.scope):
         raise ProtocolError("session expired or permission missing")
@@ -74,7 +104,7 @@ def infer_once(session, request):
     try:
         with build_opener(NoRedirect()).open(req, timeout=90) as stream:
             if stream.headers.get_content_type() != "text/event-stream":
-                raise ProtocolError("expected SSE response")
+                raise ProtocolError(unexpected_response(stream))
             return completed_response(stream, time.monotonic() + 180)
     except HTTPError as exc:
         raise ProtocolError("Responses HTTP status %d" % exc.code) from None

@@ -1,11 +1,12 @@
 import io
+from email.message import Message
 import json
 import time
 import unittest
 from unittest.mock import patch
 from app.siwc_protocol import ProtocolError
 from app.siwc_login import Session
-from app.siwc_transport import completed_response, infer_once, answer_text
+from app.siwc_transport import completed_response, infer_once, answer_text, unexpected_response
 
 
 def event(data):
@@ -43,3 +44,24 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 infer_once(s,{"model":"x","input":[],"store":False,"stream":True,"background":True})
             opener.assert_not_called()
+
+    def test_non_sse_diagnostics_redacted(self):
+        class Reply(io.BytesIO):
+            def __init__(self, media, body):
+                super().__init__(body)
+                self.headers = Message()
+                if media is not None:
+                    self.headers["Content-Type"] = media
+            def getcode(self):
+                return 200
+        for media, body, expected in (
+            ("application/json", b'{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"secret"}}', "subscription_sharing_usage_limit_exceeded"),
+            ("application/json", b'{"object":"response","status":"completed","output":["secret"]}', "json_response_completed"),
+            ("text/html", b"secret", "text/html"),
+            (None, b"secret", "missing"),
+            ("application/private-secret", b"secret", "other"),
+        ):
+            result = unexpected_response(Reply(media, body))
+            self.assertIn("HTTP=200", result)
+            self.assertIn(expected, result)
+            self.assertNotIn("secret", result)

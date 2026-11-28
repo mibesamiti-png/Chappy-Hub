@@ -33,3 +33,7 @@ User reported successful official authorization and model catalog (10 entries), 
 ## Second live probe
 
 User reported HTTP 200, missing Content-Type, body uninspected, model gpt-6.1-terra. The first diagnostic CI (46121099690) passed. This does not establish a successful inference or identify the server response body. For a missing header only, classify a bounded initial line and attempt normal SSE completion validation if it begins with an SSE field/comment. Empty, JSON, markup, other and incomplete streams remain failures; do not print body or headers. Same public endpoint, same request and no retry. Actual missing-header behavior is not yet verified; next candidate CI pending.
+
+## Live inference gate and next roundtrip
+
+User reported gpt-6.1-terra auth/catalog/inference/exact_match all true with missing-header candidate b1a77b6; CI 46121305111 passed. This establishes one live text inference for that account/model, not all models. Next opt-in probe uses at most two official Responses requests and the already-verified pinned native GitHub MCP server. Reads one fixed public fixture only, requires exact marker from real MCP content before forwarding only fixture text, preserves returned reasoning/function items for stateless replay, never prints credentials or writes to GitHub. Separate GitHub read-only token entered via getpass; existing ChatGPT connector is not reused. Actual end-to-end function invocation still unverified. Existing release untouched.

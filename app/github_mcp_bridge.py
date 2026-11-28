@@ -6,6 +6,7 @@ automatic approvals, arbitrary command execution, or writes are exposed.
 import json
 import re
 from copy import deepcopy
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 import os
@@ -133,30 +134,38 @@ async def one_read_roundtrip(initial_request, infer, bridge, invoke, approve):
     return final
 
 
-async def real_mcp_smoke(executable, owner, repo, ref, path, token):
-    """Opt-in integration test. Uses official native executable and a read token."""
+@asynccontextmanager
+async def open_read_bridge(executable, owner, repo, ref, token):
+    """Open only the official native read-only MCP tool session."""
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     import anyio
     exe = Path(executable).resolve()
     if not exe.is_file() or not token:
         raise ProtocolError("official executable and explicit GitHub token required")
-    # Do not inherit OpenAI secrets; SDK adds its safe default environment.
     params = StdioServerParameters(command=str(exe),
         args=["stdio","--read-only","--tools="+TOOL],
         env={"GITHUB_PERSONAL_ACCESS_TOKEN":token})
     bridge = GitHubReadBridge(owner,repo,ref)
     with open(os.devnull,"w") as errlog:
-        with anyio.fail_after(60):
-            async with stdio_client(params,errlog=errlog) as (read,write):
-                async with ClientSession(read,write,read_timeout_seconds=timedelta(seconds=25)) as session:
+        async with stdio_client(params,errlog=errlog) as (read,write):
+            async with ClientSession(read,write,read_timeout_seconds=timedelta(seconds=25)) as session:
+                with anyio.fail_after(45):
                     await session.initialize()
                     catalog = await session.list_tools()
-                    if catalog.nextCursor or [t.name for t in catalog.tools] != [TOOL]:
-                        raise ProtocolError("unexpected tool catalog")
-                    bridge.bind([t.model_dump(by_alias=True,mode="json") for t in catalog.tools])
-                    async def invoke(name,args):
-                        return (await session.call_tool(name,args)).model_dump(by_alias=True,mode="json")
-                    return await bridge.execute({"type":"function_call","namespace":NAMESPACE,"name":TOOL,
-                        "status":"completed","call_id":"ci_read","arguments":json.dumps({"path":path})},
-                        invoke,lambda args: args == {"owner":owner,"repo":repo,"ref":ref,"path":path})
+                if catalog.nextCursor or [t.name for t in catalog.tools] != [TOOL]:
+                    raise ProtocolError("unexpected tool catalog")
+                bridge.bind([t.model_dump(by_alias=True,mode="json") for t in catalog.tools])
+                async def invoke(name,args):
+                    return (await session.call_tool(name,args)).model_dump(by_alias=True,mode="json")
+                yield bridge, invoke
+
+
+async def real_mcp_smoke(executable, owner, repo, ref, path, token):
+    """Opt-in integration test. Uses official native executable and a read token."""
+    import anyio
+    with anyio.fail_after(60):
+        async with open_read_bridge(executable,owner,repo,ref,token) as (bridge, invoke):
+            return await bridge.execute({"type":"function_call","namespace":NAMESPACE,"name":TOOL,
+                "status":"completed","call_id":"ci_read","arguments":json.dumps({"path":path})},
+                invoke,lambda args: args == {"owner":owner,"repo":repo,"ref":ref,"path":path})

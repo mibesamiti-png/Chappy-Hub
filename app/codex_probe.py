@@ -12,6 +12,21 @@ class ProbeError(RuntimeError):
     pass
 
 
+
+def native_executable(value):
+    """Validate an explicitly chosen installed executable; no shell wrapper."""
+    import os
+    import pathlib
+    if not isinstance(value, str) or not value.strip():
+        raise ProbeError("missing executable")
+    path = pathlib.Path(value).resolve()
+    if not path.is_file() or path.suffix.lower() in (".cmd", ".bat", ".ps1"):
+        raise ProbeError("native executable required")
+    if os.name == "nt" and path.suffix.lower() != ".exe":
+        raise ProbeError("native executable required")
+    return path
+
+
 class CodexProbe:
     """Bounded JSONL stdio handshake; only allow read-only startup RPCs."""
     def __init__(self, argv, timeout=15):
@@ -117,7 +132,7 @@ class CodexProbe:
         kind = account.get("type") if isinstance(account, dict) else None
         if kind not in ("chatgpt", "apiKey"):
             kind = "none_or_other"
-        catalog = self._request("model/list", {"limit": 100})
+        catalog = self._request("model/list", {"limit": 100, "includeHidden": False})
         rows = catalog.get("data")
         if not isinstance(rows, list):
             raise ProbeError("invalid model catalog")

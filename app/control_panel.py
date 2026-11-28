@@ -3069,6 +3069,9 @@ class ControlPanel(QWidget):
         offline_test_btn = QPushButton("オフライン操作テストを開く")
         offline_test_btn.clicked.connect(self._open_offline_interaction_lab)
         diagnostics_layout.addWidget(offline_test_btn)
+        codex_probe_btn = QPushButton("公式Codex接続テストを開く")
+        codex_probe_btn.clicked.connect(self._open_codex_probe)
+        diagnostics_layout.addWidget(codex_probe_btn)
         layout.addWidget(
             diagnostics_group
         )
@@ -3079,6 +3082,14 @@ class ControlPanel(QWidget):
         layout.addStretch(1)
 
         self.tabs.addTab(tab, "デバッグ")
+
+    def _open_codex_probe(self):
+        from app.codex_probe_dialog import CodexProbeDialog
+        dialog = CodexProbeDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _open_offline_interaction_lab(self):
         from app.browser.offline_interaction import OfflineInteractionDialog

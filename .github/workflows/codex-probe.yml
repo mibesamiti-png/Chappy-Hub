@@ -4,6 +4,9 @@ on:
     branches: ['recovered-update-channel']
     paths:
       - 'app/codex_probe.py'
+      - 'app/codex_probe_dialog.py'
+      - 'app/control_panel.py'
+      - 'dev_codex_probe_dialog_test.py'
       - 'dev_codex_probe.py'
       - 'dev_codex_probe_test.py'
       - '.github/workflows/codex-probe.yml'
@@ -22,5 +25,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: python -m compileall -q app/codex_probe.py dev_codex_probe.py
-      - run: python -m unittest -v dev_codex_probe_test
+      - run: python -m pip install PySide6-Essentials==6.8.3
+      - run: python -m compileall -q app/codex_probe.py app/codex_probe_dialog.py app/control_panel.py dev_codex_probe.py
+      - run: python -m unittest -v dev_codex_probe_test dev_codex_probe_dialog_test
+        env:
+          QT_QPA_PLATFORM: offscreen

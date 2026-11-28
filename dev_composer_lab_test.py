@@ -47,6 +47,33 @@ assert.equal(r.candidates[1].legacy_score,-99999);
 document.querySelectorAll=()=>Array.from({length:42},()=>file);
 const capped=composerLabSnapshot(bundle);
 assert.equal(capped.sampled,40);assert.equal(capped.truncated,true);
+// Reproduce the actual measured 51-level MAIN ancestor.
+const layout=node('MAIN',{class:'sidebar-layout'});
+let parent=layout;
+for(let i=0;i<50;i++) parent=node(i===0?'FORM':'DIV',{},parent);
+const deep=node('DIV',{role:'textbox'},parent,true,true);
+const nav=node('NAV',{},layout);
+const sidebar=node('DIV',{class:'sidebar-layout'},nav);
+const sideEditor=node('DIV',{role:'textbox'},sidebar,true,true);
+const searchRegion=node('DIV',{role:'search'},layout);
+const searchBox=node('INPUT',{type:'search'},searchRegion,true);
+const dialog=node('DIV',{role:'dialog'},layout);
+const modalBox=node('TEXTAREA',{},dialog,true);
+const hiddenBox=node('DIV',{role:'textbox'},parent,false,true);
+const disabledBox=node('DIV',{role:'textbox'},parent,true,true);
+disabledBox.disabled=true;
+document.querySelectorAll=()=>[deep,sideEditor,searchBox,modalBox,hiddenBox,disabledBox];
+document.activeElement=deep;
+const audit=composerLabSnapshot({editor:null,candidates:[{element:deep,score:-99999}]});
+assert.equal(audit.schema,2);
+assert.equal(audit.candidates[0].excluded[0].depth,51);
+assert.equal(audit.candidates[0].exclusion_audit.classification,'main_layout_substring_only');
+for(const i of [1,2,3]) assert.equal(audit.candidates[i].exclusion_audit.classification,'region_or_other_rule');
+assert.equal(audit.candidates[1].exclusion_audit.semantic_regions[0].tag,'NAV');
+assert.equal(audit.candidates[2].exclusion_audit.layout_and_region_overlap,true);
+assert.equal(audit.candidates[4].methods.H_editable_visible,false);
+assert.equal(audit.candidates[5].methods.H_editable_visible,false);
+assert.equal(audit.candidates[0].legacy_score,-99999);
 console.log('Composer Lab synthetic checks passed');
 """
         subprocess.run(["node","-e", fixture+COMPOSER_LAB_JS+checks],check=True)

@@ -105,6 +105,55 @@ class QtOfflineInteractionTests(unittest.TestCase):
         QTest.keyClicks(self.target(), text)
         QTest.qWait(50)
 
+    def test_packaged_manual_dialog(self):
+        import json
+        from app.browser.offline_interaction import OfflineInteractionDialog
+        dialog = OfflineInteractionDialog()
+        dialog.show()
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        self.wait_until(dialog.capture_btn.isEnabled, timeout=20)
+        self.assertTrue(dialog.profile.isOffTheRecord())
+        self.assertIsNot(dialog.profile, self.profile)
+
+        def js(expression):
+            result = []
+            dialog.page.runJavaScript("JSON.stringify((" + expression + "))", result.append)
+            self.wait_until(lambda: bool(result))
+            return json.loads(result[0])
+
+        def click_fixture(element_id):
+            x, y = js("(function(){const r=document.getElementById(" + repr(element_id) +
+                      ").getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2];})()")
+            widget = dialog.view.focusProxy()
+            self.assertIsNotNone(widget)
+            QTest.mouseClick(widget, Qt.MouseButton.LeftButton,
+                             Qt.KeyboardModifier.NoModifier,
+                             widget.mapFromGlobal(dialog.view.mapToGlobal(QPoint(round(x),round(y)))))
+            QTest.qWait(50)
+
+        click_fixture("sample-editor")
+        self.wait_until(lambda: js("document.activeElement.id") == "sample-editor")
+        clipboard = self.app.clipboard()
+        clipboard.setText("テスト入力")
+        try:
+            QTest.keyClick(dialog.view.focusProxy(), Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+            self.wait_until(lambda: js("window.fixtureStats().currentMatch"))
+        finally:
+            clipboard.clear()
+        click_fixture("disabled-action")
+        click_fixture("sample-action")
+        self.wait_until(lambda: js("window.fixtureStats().click") == 1)
+        dialog.capture_btn.click()
+        self.wait_until(dialog.copy_btn.isEnabled)
+        report = json.loads(dialog.report.toPlainText())
+        self.assertTrue(all(report["checks"].values()))
+        self.assertNotIn("テスト入力", dialog.report.toPlainText())
+        dialog.reset_btn.click()
+        self.wait_until(dialog.capture_btn.isEnabled)
+        self.assertEqual(js("window.fixtureStats().click"), 0)
+        self.assertFalse(dialog.copy_btn.isEnabled())
+
     def test_I_focus(self):
         self.focus_editor()
         self.assertGreaterEqual(self.stats()["focus"], 1)

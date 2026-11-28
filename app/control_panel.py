@@ -3066,6 +3066,9 @@ class ControlPanel(QWidget):
         diagnostics_layout.addWidget(
             self.copy_diagnostics_btn
         )
+        offline_test_btn = QPushButton("オフライン操作テストを開く")
+        offline_test_btn.clicked.connect(self._open_offline_interaction_lab)
+        diagnostics_layout.addWidget(offline_test_btn)
         layout.addWidget(
             diagnostics_group
         )
@@ -3076,6 +3079,14 @@ class ControlPanel(QWidget):
         layout.addStretch(1)
 
         self.tabs.addTab(tab, "デバッグ")
+
+    def _open_offline_interaction_lab(self):
+        from app.browser.offline_interaction import OfflineInteractionDialog
+        dialog = OfflineInteractionDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def set_timeout_debug_status(self, text):
         self.timeout_debug_label.setText(

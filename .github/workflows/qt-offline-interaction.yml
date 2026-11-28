@@ -5,6 +5,8 @@ on:
     paths:
       - 'tests/fixtures/offline_interaction.html'
       - 'dev_qt_offline_interaction_test.py'
+      - 'app/browser/offline_interaction.py'
+      - 'app/control_panel.py'
       - '.github/workflows/qt-offline-interaction.yml'
 permissions:
   contents: read
@@ -22,6 +24,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install PySide6==6.8.3
+      - run: python -m compileall -q app/browser/offline_interaction.py app/control_panel.py
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb xauth libxcb-cursor0 libegl1 libgl1 libxkbcommon-x11-0 libnss3 libasound2t64 libgbm1 libxcb-xinerama0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-render-util0 libxcb-shape0 libxcb-util1 libxcb-xfixes0 libxcb-randr0 libx11-xcb1 libxcb-glx0 libxcb-sync1 libxcb-xkb1 libdbus-1-3 libxrender1 libxi6 libsm6 libice6 libfontconfig1 libfreetype6
       - if: runner.os == 'Linux'

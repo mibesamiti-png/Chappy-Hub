@@ -13,3 +13,7 @@ Playwright I–P passed on Windows and Ubuntu 24.04 after pinning the Linux runn
 ### First Qt CI failure and corrective action
 
 Windows: all eight tests errored during setup because the JavaScript callback returned a string rather than a Python mapping. Use explicit JSON serialization/deserialization for fixture measurements. Linux: xcb platform initialization failed even after the initial dependency installation; extend dependencies and add ldd preflight and plugin diagnostics. Exact missing Linux library not yet confirmed. No assertions removed or application code changed.
+
+## Phase 7: packaged manual offline dialog
+
+The Debug tab opens a separate manual dialog with its own off-the-record Qt WebEngine profile. The page is embedded synthetic HTML, CSP blocks external resources, and a request interceptor denies all schemes other than about/data. Users manually type the fixed sample text and click a local record button, then explicitly capture a report with counters and boolean checks only. A disabled-button zero-event result alone does not prove an attempt was made. No automatic actions, live page access, message submission, or recovery modifications. The CI integration test exercises the actual packaged dialog in an isolated Qt session. Real installed-client validation remains separate.

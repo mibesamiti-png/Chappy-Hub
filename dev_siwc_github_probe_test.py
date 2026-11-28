@@ -37,3 +37,17 @@ class LiveProbeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ProtocolError):
                 await run_roundtrip(None,[{"slug":"x","display_name":"X"}],"x",b,invoke,{"requests":0})
         self.assertEqual(infer.call_count,1)
+
+
+class TokenInputTests(unittest.TestCase):
+    def test_normalize(self):
+        from dev_siwc_github_probe import normalize_token
+        self.assertEqual(normalize_token("  synthetic-token \n"), "synthetic-token")
+
+    def test_invalid_and_cancel_redacted(self):
+        from dev_siwc_github_probe import normalize_token
+        from app.siwc_protocol import ProtocolError
+        for value in (None, "", " ", "synthetic secret", "synthetic\x00secret", "日本語"):
+            with self.assertRaises(ProtocolError) as exc:
+                normalize_token(value)
+            self.assertNotIn("synthetic", str(exc.exception))

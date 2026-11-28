@@ -1,7 +1,6 @@
 """Explicit two-request SIWC + GitHub MCP read test. No writes or retries."""
 import argparse
 import asyncio
-from getpass import getpass
 import json
 import sys
 import time
@@ -16,6 +15,75 @@ REPO = "Chappy-Hub"
 REF = "refs/heads/recovered-update-channel"
 PATH = "tests/fixtures/siwc_github_roundtrip.txt"
 EXPECTED = "CHAPPY_GITHUB_READ_OK_7D3C54B1"
+
+
+def normalize_token(value):
+    if value is None:
+        raise ProtocolError("cancelled")
+    token = value.strip()
+    if not token or any(c.isspace() or not c.isascii() or not c.isprintable() for c in token):
+        raise ProtocolError("invalid or missing GitHub token")
+    return token
+
+
+def prompt_github_token():
+    """Local masked Tk dialog with normal clipboard paste; no disk or logs."""
+    import tkinter as tk
+    from tkinter import ttk
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        raise ProtocolError("GitHub token window unavailable") from None
+    result = [None]
+    try:
+        root.title("Chappy Hub - GitHub token")
+        root.resizable(False, False)
+        root.attributes("-topmost", True)
+        frame = ttk.Frame(root, padding=18)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="GitHub read-only access token").pack(anchor="w")
+        ttk.Label(frame, text="Paste with Ctrl+V or the Paste button. Not saved.").pack(anchor="w", pady=(5, 12))
+        entry = ttk.Entry(frame, width=55, show="*")
+        entry.pack(fill="x")
+        status = ttk.Label(frame, text="")
+        status.pack(anchor="w", pady=(5, 5))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+
+        def paste():
+            entry.focus_set()
+            entry.event_generate("<<Paste>>")
+
+        def submit(event=None):
+            try:
+                result[0] = normalize_token(entry.get())
+            except ProtocolError:
+                status.configure(text="Enter a valid token without spaces.")
+                entry.focus_set()
+                return
+            entry.delete(0, "end")
+            root.quit()
+
+        def cancel(event=None):
+            entry.delete(0, "end")
+            root.quit()
+
+        ttk.Button(buttons, text="Paste", command=paste).pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=cancel).pack(side="right")
+        ttk.Button(buttons, text="Start test", command=submit).pack(side="right", padx=6)
+        root.protocol("WM_DELETE_WINDOW", cancel)
+        root.bind("<Return>", submit)
+        root.bind("<Escape>", cancel)
+        root.update_idletasks()
+        x = max(0, (root.winfo_screenwidth()-root.winfo_reqwidth())//2)
+        y = max(0, (root.winfo_screenheight()-root.winfo_reqheight())//2)
+        root.geometry("+%d+%d"%(x,y))
+        root.lift()
+        entry.focus_force()
+        root.mainloop()
+        return normalize_token(result[0])
+    finally:
+        root.destroy()
 
 
 async def run_roundtrip(session, catalog, model, bridge, invoke, report):
@@ -96,9 +164,8 @@ def main():
         if input("Approve this two-request test? [y/N] ").strip().lower()!="y":
             raise ProtocolError("cancelled")
         report["stage"]="github_token"
-        token=getpass("GitHub read-only token (hidden; never paste into chat): ").strip()
-        if not token:
-            raise ProtocolError("missing GitHub token")
+        print("Opening local masked GitHub token window...", flush=True)
+        token=prompt_github_token()
         async def run():
             report["stage"]="mcp_start"
             async with open_read_bridge(args.mcp_exe,OWNER,REPO,REF,token) as (bridge,invoke):

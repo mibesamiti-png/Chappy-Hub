@@ -37,3 +37,7 @@ User reported HTTP 200, missing Content-Type, body uninspected, model gpt-6.1-te
 ## Live inference gate and next roundtrip
 
 User reported gpt-6.1-terra auth/catalog/inference/exact_match all true with missing-header candidate b1a77b6; CI 46121305111 passed. This establishes one live text inference for that account/model, not all models. Next opt-in probe uses at most two official Responses requests and the already-verified pinned native GitHub MCP server. Reads one fixed public fixture only, requires exact marker from real MCP content before forwarding only fixture text, preserves returned reasoning/function items for stateless replay, never prints credentials or writes to GitHub. Separate GitHub read-only token entered via getpass; existing ChatGPT connector is not reused. Actual end-to-end function invocation still unverified. Existing release untouched.
+
+## Windows token input follow-up
+
+User reached model selection and explicit approval, but Windows console hidden getpass input was not usable after multiple paste attempts. Exact cause not established; no completed GitHub roundtrip report. Replace console token input only with an explicit Tk masked input window, standard Ctrl+V/Paste button, Start test and Cancel. No token saved, printed, passed on command line or sent to GPT. Existing two-request and fixed public fixture scope remains unchanged. Token validation tests cover cancellation and malformed inputs; actual window display and clipboard interaction require user PC verification. No release manifest change.

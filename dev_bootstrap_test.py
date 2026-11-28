@@ -10,7 +10,7 @@ class BootstrapTests(unittest.TestCase):
             path = build(ROOT, Path(temp) / "patch.zip")
             with ZipFile(path) as z:
                 self.assertEqual(set(z.namelist()), set(FILES))
-                self.assertEqual(z.read("hub_version.txt").strip(), b"0.12.0")
+                self.assertEqual(z.read("hub_version.txt").strip(), b"0.12.3")
                 for name in z.namelist():
                     self.assertFalse(name.startswith((".venv/", "data/", "logs/", "backups/")))
                     if name.endswith(".py"):

@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -80,7 +81,7 @@ def current(root):
 
 def get_manifest():
     try:
-        data = read_url(MANIFEST, 128 * 1024)
+        data = read_url(MANIFEST + '?check=' + str(time.time_ns()), 128 * 1024)
     except HTTPError as exc:
         if exc.code == 404:
             return None

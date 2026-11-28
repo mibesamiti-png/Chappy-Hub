@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.web_panel import WebPanel
+from app.update_ui import UpdateUI
 from app.control_panel import ControlPanel
 from app.browser.chatgpt_adapter import ChatGPTAdapter
 from app.library.manual_queue import ManualQueue, chat_key
@@ -76,7 +77,7 @@ class MainWindow(QMainWindow):
         )
 
         self.setWindowTitle(f"Chappy Hub v{installed_version(self.project_root.resolve())}")
-        self.statusBar().showMessage("v0.12.2: 自動更新の動作確認版", 8000)
+        self.update_ui = UpdateUI(self, self.project_root)
 
         self.web_panel = WebPanel(
             self.data_dir / "browser_profile"
@@ -1083,3 +1084,5 @@ class MainWindow(QMainWindow):
             )
 
         super().closeEvent(event)
+        if event.isAccepted():
+            self.update_ui.stop()

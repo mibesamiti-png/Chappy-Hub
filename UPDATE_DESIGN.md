@@ -18,3 +18,6 @@ The isolated transaction module validates staged sources, saves a bounded recove
 - update.bat applies verified updates only after the user closes Chappy Hub and answers y. Startup only checks for updates; no silent source replacement.
 - This bootstrap revision must be installed once manually; future source-only updates do not change the launcher, requirements or virtual environment. No release manifest is published yet.
 - Tests cover cross-process exclusion, recovery before import, and approval/cancellation. Windows GUI, actual network release and power-loss durability still require verification.
+
+## Bootstrap distribution (phase 4)
+The CI packaging job builds the nine-file allowlisted patch only after all four unit-test jobs succeed. The patch is for existing v0.11.0 installs and requires the app to be closed before copying. The GUI reads the local version marker. The existing virtual environment and user state are not included in the archive. No production manifest is published at this stage.

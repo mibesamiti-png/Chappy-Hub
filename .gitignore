@@ -23,3 +23,5 @@ startup_log.txt
 /.hub-update-pending.json
 /.hub-update-last.json
 .hub-tmp-*
+
+/.hub-update.lock

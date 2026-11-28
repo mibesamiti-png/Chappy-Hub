@@ -13,6 +13,8 @@ FILES = (
     "hub_version.txt",
     "update.bat",
     "app/main_window.py",
+    "app/update_ui.py",
+    "app/update_check.py",
     "BOOTSTRAP_README.md",
 )
 

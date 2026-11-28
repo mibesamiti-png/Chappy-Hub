@@ -1,4 +1,5 @@
 """Qt WebEngine interaction tests on a standalone, offline HTML fixture."""
+import json
 import pathlib
 import time
 import unittest
@@ -48,9 +49,13 @@ class QtOfflineInteractionTests(unittest.TestCase):
 
     def js(self, expression):
         result = []
-        self.page.runJavaScript(expression, result.append)
+        # Qt 6.8's callback does not reliably convert JS objects/arrays.
+        # Serialize the fixture-only result before crossing the Qt boundary.
+        self.page.runJavaScript("JSON.stringify((" + expression + "))", result.append)
         self.wait_until(lambda: bool(result))
-        return result[0]
+        self.assertIsInstance(result[0], str)
+        self.assertTrue(result[0], "Empty JavaScript result")
+        return json.loads(result[0])
 
     def setUp(self):
         self.view.resize(1000, 800)

@@ -1,0 +1,28 @@
+name: Offline interaction fixture
+on:
+  push:
+    branches: ['recovered-update-channel']
+    paths:
+      - 'tests/fixtures/offline_interaction.html'
+      - 'dev_offline_interaction_test.py'
+      - '.github/workflows/offline-interaction.yml'
+permissions:
+  contents: read
+jobs:
+  offline-browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install playwright==1.51.0
+      - if: runner.os == 'Linux'
+        run: python -m playwright install --with-deps chromium
+      - if: runner.os == 'Windows'
+        run: python -m playwright install chromium
+      - run: python -m unittest -v dev_offline_interaction_test

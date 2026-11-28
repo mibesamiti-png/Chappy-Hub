@@ -1,0 +1,7 @@
+# Offline interaction fixture — phase 5
+
+Purpose: exercise browser-level focus, keyboard input, editing, button events, disabled controls, CSS viewport coordinates, and a single explicit click against a standalone synthetic HTML page. It is intentionally not a clone of a live service. The test page uses only local counters and contains no submit form or external endpoint. Browser context is offline, all requests are aborted, and page CSP denies external resources and form actions.
+
+Run: install Playwright 1.51.0 and its Chromium browser, then run `python -m unittest -v dev_offline_interaction_test`.
+
+Tests I–P are browser-level checks in headless Chromium, not tests of Chappy Hub's Qt WebEngine integration, Windows native input, OS coordinate mapping, actual website interaction, or general duplicate-click prevention. The single-click test only checks the fixture emits one local event. The viewport test measures CSS coordinates only. Japanese text insertion is not an IME test. No changes to application recognition, sending, recovery, or client updater are included.

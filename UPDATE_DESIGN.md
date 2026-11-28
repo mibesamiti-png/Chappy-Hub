@@ -10,3 +10,11 @@
 
 ## Transaction core (phase 2)
 The isolated transaction module validates staged sources, saves a bounded recovery journal before replacement, atomically replaces individual files, and commits the version last. Ordinary errors roll back; interrupted updates can be recovered using the pending journal before launch. The latest backup is retained. The caller must hold an exclusive lock; this module is not wired to the launcher yet. Power-loss durability and Windows live-app locking remain unverified.
+
+## Launch integration (phase 3)
+- run.bat uses the existing virtual environment, reports free space before installation, checks for a release and starts through hub_launch.py.
+- A cross-process OS lock protects the source directory from overlapping launches and updates. A lock file remains after closing; the OS releases its lock automatically.
+- Recovery runs before importing app modules. Direct main.py execution uses the same guard.
+- update.bat applies verified updates only after the user closes Chappy Hub and answers y. Startup only checks for updates; no silent source replacement.
+- This bootstrap revision must be installed once manually; future source-only updates do not change the launcher, requirements or virtual environment. No release manifest is published yet.
+- Tests cover cross-process exclusion, recovery before import, and approval/cancellation. Windows GUI, actual network release and power-loss durability still require verification.

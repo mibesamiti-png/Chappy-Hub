@@ -18,5 +18,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest -v dev_update_test dev_update_transaction_test dev_hub_launch_test
+      - run: python -m unittest -v dev_update_test dev_update_transaction_test dev_hub_launch_test dev_bootstrap_test
       - run: python -m compileall -q app main.py hub_update.py hub_update_transaction.py hub_launch.py
+  bootstrap:
+    needs: updater
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python build_bootstrap.py Chappy-Hub-v0.12.0-bootstrap.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chappy-Hub-v0.12.0-bootstrap
+          path: Chappy-Hub-v0.12.0-bootstrap.zip
+          if-no-files-found: error

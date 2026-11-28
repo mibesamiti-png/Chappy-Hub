@@ -1,6 +1,6 @@
 {
-  "version": "0.13.6",
-  "commit": "6938c1f20ada593bee3ce4929b25be4676564f98",
+  "version": "0.13.7",
+  "commit": "cf42ff3bfecb07c80df553b377c55a62ffe187d3",
   "files": {
     "app/update_ui.py": "84fe38b585686ad1c104087779be16eccd57165a92853df6cee937ddd99d6daf",
     "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e",
@@ -18,6 +18,6 @@
     "app/storage/settings.py": "dd97ed6ce979d70d177edd6b0484115e30ae22e0ec82b88e1019a372e00506de",
     "app/browser/composer_lab.py": "aeed34f2f7fbd0e76f7144da0ccabbac99f67f028afc525f417a7385105624aa",
     "app/control_panel.py": "9eda6f5335d1a4464c3a733c53db1c4338bc62fd041e53548b0000d4e97eb45d",
-    "app/browser/offline_interaction.py": "d76039506b3d0203a5803cb3e11e816ece3b8081e962ce84b0fd8e39ffecb54e"
+    "app/browser/offline_interaction.py": "ed3abc29f241b417d15a93fbf2ce9fc8fc4c3fde52f20a3dba5f09c047b66a54"
   }
 }

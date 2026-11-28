@@ -71,3 +71,24 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             return {"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}
         self.assertEqual(await turn([],"read","model",[{"slug":"model"}],infer,[(bridge,invoke)],lambda *_:True),"done")
         self.assertEqual(len(calls),2)
+
+
+    def test_restore_selected_and_empty_conversation(self):
+        v=Vault()
+        a=ConversationBook(v,"a")
+        first=a.create("first")
+        second=a.create("empty")
+        self.assertEqual(ConversationBook(v,"a").selected(),second)
+        self.assertEqual(ConversationBook(v,"a").history(second),[])
+        a.select(first)
+        self.assertEqual(ConversationBook(v,"a").selected(),first)
+        self.assertIsNone(ConversationBook(v,"b").selected())
+
+    def test_legacy_book_and_failed_creation(self):
+        v=Vault({"host_id":"test","books":{"a":{"old":{"name":"old","messages":[]}}}})
+        a=ConversationBook(v,"a")
+        self.assertEqual(a.selected(),"old")
+        with patch.object(v,"save",side_effect=ProtocolError("save failed")):
+            with self.assertRaises(ProtocolError):a.create("not saved")
+        self.assertEqual(list(a.chats),["old"])
+        self.assertEqual(a.selected(),"old")

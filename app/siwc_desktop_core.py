@@ -40,6 +40,10 @@ class ConversationBook:
         self.vault=vault
         state=vault.load()
         self.state=state
+        self.key=key
+        self.selections=state.setdefault("selected_conversations",{})
+        if not isinstance(self.selections,dict):
+            raise ProtocolError("invalid chat selection store")
         books=state.setdefault("books",{})
         self.chats=books.setdefault(key,{})
         if not isinstance(self.chats,dict):
@@ -51,8 +55,31 @@ class ConversationBook:
             raise ProtocolError("invalid session name")
         cid=uuid.uuid4().hex
         self.chats[cid]={"name":name,"messages":[]}
-        self.vault.save(self.state)
+        previous=self.selections.get(self.key)
+        self.selections[self.key]=cid
+        try:
+            self.vault.save(self.state)
+        except Exception:
+            del self.chats[cid]
+            if previous is None:self.selections.pop(self.key,None)
+            else:self.selections[self.key]=previous
+            raise
         return cid
+
+    def selected(self):
+        cid=self.selections.get(self.key)
+        return cid if cid in self.chats else next(iter(self.chats),None)
+
+    def select(self,cid):
+        if cid not in self.chats:raise ProtocolError("unknown conversation")
+        previous=self.selections.get(self.key)
+        if cid==previous:return
+        self.selections[self.key]=cid
+        try:self.vault.save(self.state)
+        except Exception:
+            if previous is None:self.selections.pop(self.key,None)
+            else:self.selections[self.key]=previous
+            raise
 
     def history(self,cid):
         return deepcopy(self.chats[cid]["messages"])

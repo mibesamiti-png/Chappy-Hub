@@ -57,3 +57,7 @@ User's live create (2740365e59fa98a2587dac5cbcb961738a2d971f) and update (d6147f
 ## Desktop work-branch writes
 
 Added opt-in existing chappy-work/* branch single text file create/update and draft PR creation, with exact per-operation approval in a scrollable GUI, no workflow edits, no merge, no branch creation, no retry. Independent REST readback checks contents and blob SHA or draft PR metadata; credentials are scoped by the user and never persisted by the GitHub GUI. Read/write bridge tests are synthetic at this new boundary; general write/PR and refresh GUI remain live-unverified. Existing fixed probe succeeded, but is not evidence of the new generalized GUI. No automatic release.
+
+## Japanese GUI and local restoration
+
+User reported English UI, missing newly created conversation, and unclear continuation. Source review: no local list load at startup and Tk Listbox was disabled during account worker, so mutations could be ignored. Actual local data not inspected; no data loss established. Added Japanese controls, explicit total-turn label and explanation, local-only startup restoration before model loading, temporary enabling for list mutation, account-scoped selected conversation ID, rollback of failed creation, and legacy book compatibility. No auto network request at startup. No change to request budgets or write permissions. CI 46129302012 was successful for previous candidate, new tests pending; Windows GUI behavior requires user verification.

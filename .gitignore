@@ -1,0 +1,21 @@
+# Local Python/runtime data
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+startup_log.txt
+.env
+.env.*
+!.env.example
+/browser_profile/
+/backups/
+/logs/
+/downloads/
+/.hub-update/
+# Runtime data must never be staged; already tracked samples need separate review.
+/data/*.json
+*.sqlite
+*.sqlite3
+*.db

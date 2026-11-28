@@ -12,7 +12,8 @@ set "VENV_PY=%VENV%\Scripts\python.exe"
 >>"%LOG%" echo.
 
 echo ==========================================
-echo Chappy Hub v0.11.0
+echo Chappy Hub
+if exist "%~dp0hub_version.txt" type "%~dp0hub_version.txt"
 echo ==========================================
 echo.
 
@@ -58,6 +59,7 @@ REM ============================================================
 REM Create venv if missing
 REM ============================================================
 if not exist "%VENV_PY%" (
+    %SYS_PY% "%~dp0hub_update.py" disk
     call :create_venv
     if errorlevel 1 exit /b 1
 )
@@ -113,6 +115,7 @@ echo [3/5] Checking PySide6...
 "%VENV_PY%" -c "import PySide6; print(PySide6.__version__)" >>"%LOG%" 2>&1
 
 if errorlevel 1 (
+    "%VENV_PY%" "%~dp0hub_update.py" disk
     echo PySide6 is not installed yet.
     echo [4/5] Installing required libraries...
     echo This can take a few minutes on the first run.
@@ -154,11 +157,14 @@ echo [5/5] Checking Qt WebEngine resources...
 >>"%LOG%" echo --- End probe ---
 >>"%LOG%" echo.
 
+echo Checking for Chappy Hub updates...
+"%VENV_PY%" "%~dp0hub_launch.py" check
+if errorlevel 1 echo [WARN] Update check unavailable. Starting installed version.
 echo Starting Chappy Hub...
 echo.
->>"%LOG%" echo Launching main.py...
+>>"%LOG%" echo Launching through hub_launch.py...
 
-"%VENV_PY%" "%~dp0main.py" >>"%LOG%" 2>&1
+"%VENV_PY%" "%~dp0hub_launch.py" launch >>"%LOG%" 2>&1
 set "APP_EXIT=!errorlevel!"
 
 if not "!APP_EXIT!"=="0" (

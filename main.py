@@ -1,3 +1,9 @@
+# Direct launches use the same update lock and recovery as run.bat.
+if __name__ == "__main__":
+    import hub_launch
+    if not hub_launch.launch_active():
+        raise SystemExit(hub_launch.main(["launch"]))
+
 import os
 import sys
 from pathlib import Path

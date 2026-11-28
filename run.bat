@@ -12,7 +12,8 @@ set "VENV_PY=%VENV%\Scripts\python.exe"
 >>"%LOG%" echo.
 
 echo ==========================================
-echo Chappy Hub v0.11.0
+echo Chappy Hub
+if exist "%~dp0hub_version.txt" type "%~dp0hub_version.txt"
 echo ==========================================
 echo.
 

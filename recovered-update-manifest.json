@@ -1,6 +1,6 @@
 {
-  "version": "0.13.2",
-  "commit": "ed1c25ac5125ab040f3b07070feb9fb03ed1db50",
+  "version": "0.13.3",
+  "commit": "85ddbbb4334ea4b18a1e2051051b006f1ce454ef",
   "files": {
     "app/update_ui.py": "84fe38b585686ad1c104087779be16eccd57165a92853df6cee937ddd99d6daf",
     "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e",
@@ -16,6 +16,6 @@
     "app/self_development.py": "87c5a823d14e378ac4c6b0bd1931c1b799b7179c8c34c7ac73efff5d8be94727",
     "app/storage/atomic.py": "bafbb571e2c5e847f4663c742bf1e658c59b90cca41b2dbc6e635a18b5baf0d4",
     "app/storage/settings.py": "dd97ed6ce979d70d177edd6b0484115e30ae22e0ec82b88e1019a372e00506de",
-    "app/browser/composer_lab.py": "d3a6eb486a1772a13ac5e72c0f806bebbe869a918d07cbf0314b732af466d530"
+    "app/browser/composer_lab.py": "5aabd91e7307853bc0271dd065b4923ebf534202ff823de760f040fa7bde1015"
   }
 }

@@ -9,7 +9,7 @@ class TestUpdater(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         (self.root / "app").mkdir()
-        (self.root / "app/a.py").write_text("x=1\n")
+        (self.root / "app/a.py").write_bytes(b"x=1\n")
         (self.root / "data").mkdir()
         (self.root / "data/chats.json").write_text("private")
         self.data = b"x=2\n"

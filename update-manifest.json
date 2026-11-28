@@ -1,9 +1,10 @@
 {
-  "version": "0.12.4",
-  "commit": "4b88213f030be4edb206249caec4035f31e99245",
+  "version": "0.12.5",
+  "commit": "bdc4ed64328d97c7a9f90face2b678bb94718d1a",
   "files": {
     "app/main_window.py": "089c617931bbae46f473edaa77c8f3a768de30fb76cc650d76d7220ff97abfc7",
     "app/update_ui.py": "84fe38b585686ad1c104087779be16eccd57165a92853df6cee937ddd99d6daf",
-    "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e"
+    "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e",
+    "app/control_panel.py": "57a6a46d8c6e439876ab6f3cb1c07080edb016e960996612df26936228f9ed3a"
   }
 }

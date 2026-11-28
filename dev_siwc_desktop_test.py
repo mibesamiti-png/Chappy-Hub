@@ -50,3 +50,24 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             return {"status":"completed","output":[{"type":"function_call","name":"unknown","call_id":"a"}]}
         with self.assertRaises(ProtocolError):
             await turn([],"hello","model",[{"slug":"model"}],infer)
+
+
+    async def test_real_bridge_contract_simulated_roundtrip(self):
+        import json
+        from app.github_mcp_bridge import GitHubReadBridge
+        bridge=GitHubReadBridge("owner","repo","refs/heads/dev")
+        bridge.bind([{"name":"get_file_contents","inputSchema":{"type":"object","properties":{
+            k:{} for k in ("owner","repo","ref","path")},"required":["owner","repo","path"]}}])
+        calls=[]
+        async def invoke(name,args):
+            self.assertEqual(args["path"],"file.txt")
+            return {"content":[{"type":"text","text":"verified fixture"}]}
+        async def infer(req):
+            calls.append(req)
+            if len(calls)==1:
+                return {"status":"completed","output":[{"type":"function_call","name":"get_file_contents",
+                    "namespace":"github","status":"completed","call_id":"id","arguments":json.dumps({"path":"file.txt"})}]}
+            self.assertIn("verified fixture",req["input"][-1]["output"])
+            return {"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}
+        self.assertEqual(await turn([],"read","model",[{"slug":"model"}],infer,[(bridge,invoke)],lambda *_:True),"done")
+        self.assertEqual(len(calls),2)

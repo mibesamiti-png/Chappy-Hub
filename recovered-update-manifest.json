@@ -1,0 +1,8 @@
+{
+  "version": "0.13.0",
+  "commit": "bdc4ed64328d97c7a9f90face2b678bb94718d1a",
+  "files": {
+    "app/update_ui.py": "84fe38b585686ad1c104087779be16eccd57165a92853df6cee937ddd99d6daf",
+    "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e"
+  }
+}

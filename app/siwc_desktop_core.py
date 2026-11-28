@@ -165,3 +165,24 @@ async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,wr
             if write_base is not None:
                 readers.append(await stack.enter_async_context(open_project_write_tools(exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token)))
         return await turn(history,prompt,model,catalog,infer,readers,approve,stopped)
+
+
+def run_sequence(prompt,count,early_done,execute,save,stopped,progress):
+    """Synchronous orchestration; only completed, durably saved turns count."""
+    if type(count) is not int or not 1<=count<=3 or type(early_done) is not bool:
+        raise ProtocolError("invalid continuation settings")
+    completed=0
+    current=prompt
+    for index in range(count):
+        if stopped():return completed,"stopped"
+        progress(index+1,count)
+        answer=execute(current)
+        save(current,answer)
+        completed+=1
+        if stopped():return completed,"stopped"
+        if early_done and answer.rstrip().endswith("[DONE]"):
+            return completed,"done"
+        current=("承認された範囲内で、既存の作業を続けてください。完了したら [DONE] で終了してください。"
+                 if early_done else
+                 "承認された範囲内で作業を続けてください。すでに完了している場合は新しい作業を開始せず、結果の確認または要約だけを行ってください。")
+    return completed,"limit"

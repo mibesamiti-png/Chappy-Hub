@@ -11,7 +11,7 @@ import msvcrt
 from dev_siwc_live_probe import WindowsVault
 from app.siwc_login import Session,receive_code,exchange,list_models
 from app.siwc_protocol import ProtocolError
-from app.siwc_desktop_core import account_key,ensure_session,ConversationBook,live_turn
+from app.siwc_desktop_core import account_key,ensure_session,ConversationBook,live_turn,run_sequence
 
 class App:
     def __init__(self,root,vault,history_vault):
@@ -46,7 +46,10 @@ class App:
         self.stopbutton=ttk.Button(bar,text="停止（実行中の通信後）",command=self.stop.set);self.stopbutton.pack(side="left",padx=4)
         ttk.Label(bar,text="自動継続：合計ターン数").pack(side="left",padx=6)
         self.count=ttk.Combobox(bar,state="readonly",values=("1","2","3"),width=3);self.count.set("1");self.count.pack(side="left")
-        ttk.Label(right,text="1＝通常送信／2・3＝自動で継続（完了時は早期停止）").pack(anchor="w",pady=(2,0))
+        self.early_done=tk.BooleanVar(value=False)
+        self.earlycheck=ttk.Checkbutton(right,text="AIの完了判定で早期停止",variable=self.early_done)
+        self.earlycheck.pack(anchor="w",pady=(2,0))
+        ttk.Label(right,text="1＝通常送信／2・3＝指定回数まで継続（エラー・手動停止を除く）").pack(anchor="w",pady=(2,0))
         cfg=ttk.LabelFrame(root,text="GitHub連携（書き込みは chappy-work/* のみ）",padding=8);cfg.pack(fill="x",padx=8,pady=8)
         self.repo=tk.StringVar(value="mibesamiti-png/Chappy-Hub")
         self.branch=tk.StringVar(value="recovered-update-channel")
@@ -61,7 +64,7 @@ class App:
         self.writecheck=ttk.Checkbutton(writebar,text="作業ブランチの書き込み・Draft PRを許可",variable=self.write_enabled);self.writecheck.pack(side="left")
         ttk.Label(writebar,text="PRの送信先：").pack(side="left",padx=5)
         self.baseentry=ttk.Entry(writebar,textvariable=self.writebase,width=24);self.baseentry.pack(side="left")
-        self.controls=[self.writecheck,self.baseentry,self.login,self.connect,self.new,self.send,self.enable,self.repoentry,self.branchentry,self.tokenbutton,self.sessions,self.prompt]
+        self.controls=[self.earlycheck,self.writecheck,self.baseentry,self.login,self.connect,self.new,self.send,self.enable,self.repoentry,self.branchentry,self.tokenbutton,self.sessions,self.prompt]
         root.protocol("WM_DELETE_WINDOW",self.close)
         root.after(100,self.poll)
         root.after_idle(self.restore_local)
@@ -105,7 +108,7 @@ class App:
         try:
             while True:
                 kind,data=self.events.get_nowait()
-                if kind=="error":self.status.set(data);messagebox.showerror("停止・エラー",data)
+                if kind=="error":self.status.set(self.status.get()+"／"+data);messagebox.showerror("停止・エラー",data)
                 elif kind=="account":
                     session,self.catalog=data
                     self.book=ConversationBook(self.history_vault,account_key(session))
@@ -209,6 +212,7 @@ class App:
         if not prompt:return
         model=self.catalog[self.model.current()]["slug"]
         count=int(self.count.get())
+        early_done=bool(self.early_done.get())
         github=None
         if self.enabled.get():
             parts=self.repo.get().strip().split("/")
@@ -222,8 +226,9 @@ class App:
                 messagebox.showerror("書き込みモード","GitHubを有効にし、既存の chappy-work/<name> ブランチを選んでください。");return
             write_base=self.writebase.get().strip()
             if not write_base:messagebox.showerror("書き込みモード","PRの送信先を指定してください。");return
+        mode="AIの完了判定で早期停止" if early_done else "指定回数まで実行"
         if not messagebox.askyesno("実行確認",f"最大{count}ターン／GPTへの最大{count*(4 if github else 1)}リクエスト。\n"
-                                    "完了（[DONE]）、エラー、停止操作で終了します。GitHub操作は個別に承認します。"):
+                                    f"方式：{mode}。エラー・手動停止で終了。GitHub操作は個別に承認します。"):
             return
         cid=self.cid;book=self.book;catalog=list(self.catalog)
         def approve(name,args):
@@ -233,15 +238,23 @@ class App:
                 if self.stop.is_set():return False
             return bool(answer and answer[0])
         def work():
-            current=prompt
-            for n in range(count):
-                if self.stop.is_set():break
-                self.events.put(("status",f"実行中：{n+1}/{count}ターン"))
-                answer=asyncio.run(live_turn(self.vault,book.history(cid),current,model,catalog,github,approve,self.stop.is_set,write_base))
+            completed=0
+            def execute(current):
+                return asyncio.run(live_turn(self.vault,book.history(cid),current,model,catalog,github,approve,self.stop.is_set,write_base))
+            def save(current,answer):
+                nonlocal completed
                 book.commit(cid,current,answer)
-                self.events.put(("history",f"保存済み：{n+1}/{count}ターン"))
-                if answer.rstrip().endswith("[DONE]") or self.stop.is_set():break
-                current="承認された範囲内で、既存の作業を続けてください。完了したら [DONE] で終了してください。"
+                completed+=1
+                self.events.put(("history",f"保存済み：{completed}/{count}ターン"))
+            def progress(n,total):
+                self.events.put(("status",f"実行中：{n}/{total}ターン"))
+            try:
+                n,reason=run_sequence(prompt,count,early_done,execute,save,self.stop.is_set,progress)
+            except Exception:
+                self.events.put(("status",f"中断：{completed}/{count}ターン保存済み"))
+                raise
+            labels={"limit":"指定回数に到達","done":"AIが完了を報告","stopped":"手動停止"}
+            self.events.put(("status",f"終了：{n}/{count}ターン（{labels[reason]}）"))
         self.start(work)
 
 def main():

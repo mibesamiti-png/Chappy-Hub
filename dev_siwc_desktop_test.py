@@ -92,3 +92,25 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ProtocolError):a.create("not saved")
         self.assertEqual(list(a.chats),["old"])
         self.assertEqual(a.selected(),"old")
+
+
+    def test_fixed_count_ignores_done_and_early_mode_stops(self):
+        from app.siwc_desktop_core import run_sequence
+        for early,expected,reason in ((False,3,"limit"),(True,1,"done")):
+            saved=[];progress=[]
+            result=run_sequence("start",3,early,lambda _:"answer [DONE]",
+                lambda p,a:saved.append((p,a)),lambda:False,lambda n,t:progress.append(n))
+            self.assertEqual(result,(expected,reason))
+            self.assertEqual(len(saved),expected)
+            self.assertEqual(progress,list(range(1,expected+1)))
+            if not early:self.assertIn("新しい作業を開始せず",saved[1][0])
+
+    def test_sequence_manual_stop_and_error(self):
+        from app.siwc_desktop_core import run_sequence
+        saved=[]
+        result=run_sequence("start",3,False,lambda _:"answer",
+            lambda p,a:saved.append(a),lambda:len(saved)==1,lambda *_:None)
+        self.assertEqual(result,(1,"stopped"))
+        def fail(_):raise ProtocolError("fixture error")
+        with self.assertRaises(ProtocolError):
+            run_sequence("start",3,False,fail,lambda *_:self.fail("unexpected save"),lambda:False,lambda *_:None)

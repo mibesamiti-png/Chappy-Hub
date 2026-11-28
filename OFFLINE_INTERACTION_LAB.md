@@ -39,3 +39,7 @@ CI evidence: Composer Lab run 46109231488 passed both jobs; Qt run 46109231464 p
 **Decision:** close the bounded manual offline operation research. The second installed-client run satisfies its five fixture checks. No more fixture expansion or client update is required for this milestone. The production browser recognition, automatic send/retry paths and actual service interaction remain unchanged and unverified. For manual real-page acceptance, a user may independently type and submit one test message using the ordinary interface and confirm its response; this is not an automated operation or a claim of successful live integration. Do not treat offline results as evidence of live sending capability.
 
 The record contains counters and boolean observations only, no personal message content or URLs.
+
+## Phase 9: one-shot artificial page self-test
+
+Add one explicit start button to the separate offline dialog. A parameterless function embedded in the synthetic page writes its fixed sample `続けてー`, dispatches one synthetic input event and records one local click. It refuses dirty or previously used fixtures, locks until reset, and returns counters/boolean checks. This exercises DOM event handling, not native keyboard input, pointer injection, real website interaction, or unattended message submission. It has no reusable target or live-page adapter. Existing manual test stays unchanged. CI verifies one click, reset, repeat refusal, and preservation of a dirty artificial draft.

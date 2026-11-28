@@ -154,6 +154,45 @@ class QtOfflineInteractionTests(unittest.TestCase):
         self.assertEqual(js("window.fixtureStats().click"), 0)
         self.assertFalse(dialog.copy_btn.isEnabled())
 
+    def test_packaged_one_shot(self):
+        from app.browser.offline_interaction import OfflineInteractionDialog
+        dialog = OfflineInteractionDialog()
+        dialog.show()
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        self.wait_until(dialog.auto_btn.isEnabled, timeout=20)
+        dialog.auto_btn.click()
+        self.wait_until(dialog.copy_btn.isEnabled)
+        report = json.loads(dialog.report.toPlainText())
+        self.assertEqual(report["scope"], "one_shot_offline_fixture")
+        self.assertEqual(report["method"], "synthetic_fixture_dom_events")
+        self.assertTrue(all(report["checks"].values()), report)
+        self.assertEqual(report["counts"]["input"], 1)
+        self.assertEqual(report["counts"]["click"], 1)
+        self.assertFalse(dialog.auto_btn.isEnabled())
+        dialog.auto_btn.click()
+        dialog.capture_btn.click()
+        self.wait_until(dialog.copy_btn.isEnabled)
+        self.assertEqual(json.loads(dialog.report.toPlainText())["counts"]["click"], 1)
+        dialog.reset_btn.click()
+        self.wait_until(dialog.auto_btn.isEnabled)
+        # Dirty artificial draft must not be overwritten.
+        result = []
+        dialog.page.runJavaScript("document.getElementById('sample-editor').value='draft'; true", result.append)
+        self.wait_until(lambda: bool(result))
+        dialog.auto_btn.click()
+        self.wait_until(dialog.capture_btn.isEnabled)
+        self.assertFalse(dialog.copy_btn.isEnabled())
+        dialog.capture_btn.click()
+        self.wait_until(dialog.copy_btn.isEnabled)
+        dirty = json.loads(dialog.report.toPlainText())
+        self.assertEqual(dirty["counts"]["click"], 0)
+        self.assertEqual(dirty["scope"], "manual_offline_fixture")
+        result = []
+        dialog.page.runJavaScript("document.getElementById('sample-editor').value", result.append)
+        self.wait_until(lambda: bool(result))
+        self.assertEqual(result[0], "draft")
+
     def test_I_focus(self):
         self.focus_editor()
         self.assertGreaterEqual(self.stats()["focus"], 1)

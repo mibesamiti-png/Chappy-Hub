@@ -1,4 +1,4 @@
-"""Manual offline interaction lab; no connection to the main browser."""
+"""Isolated offline interaction lab; no connection to the main browser."""
 import json
 
 from PySide6.QtCore import QUrl
@@ -30,16 +30,35 @@ const action = document.getElementById('sample-action');
 const disabled = document.getElementById('disabled-action');
 const result = document.getElementById('result');
 const stats = {focus:0,input:0,click:0,disabledClick:0,lastMatch:false};
+let expected = 'テスト入力';
+let oneShotUsed = false;
+let oneShotCompleted = false;
 editor.addEventListener('focus',()=>stats.focus++);
 editor.addEventListener('input',()=>stats.input++);
 action.addEventListener('click',()=>{
     stats.click++;
-    stats.lastMatch = editor.value === 'テスト入力';
+    stats.lastMatch = editor.value === expected;
     result.textContent = '記録回数：' + stats.click;
 });
 disabled.addEventListener('click',()=>stats.disabledClick++);
-window.fixtureStats=()=>({...stats, currentMatch:editor.value==='テスト入力',
-    disabled:disabled.disabled});
+window.fixtureStats=()=>({...stats, currentMatch:editor.value===expected,
+    disabled:disabled.disabled, oneShotUsed, oneShotCompleted});
+// This function belongs only to this embedded artificial page. It accepts
+// no text, selectors, URLs, or other parameters and never submits anything.
+window.runLocalFixtureOnce=()=>{
+    if(oneShotUsed || editor.value !== '' || stats.input !== 0 || stats.click !== 0)
+        return {ok:false, reason:'fixture_not_fresh'};
+    oneShotUsed = true;
+    expected = '続けてー';
+    editor.focus();
+    editor.value = expected;
+    editor.dispatchEvent(new Event('input', {bubbles:true}));
+    if(editor.value !== expected || stats.input !== 1 || action.disabled)
+        return {ok:false, reason:'input_check_failed'};
+    action.click();
+    oneShotCompleted = stats.click === 1 && stats.lastMatch;
+    return {ok:oneShotCompleted, reason:oneShotCompleted?'complete':'record_check_failed'};
+};
 </script></body></html>"""
 
 
@@ -71,16 +90,18 @@ class OfflineInteractionDialog(QDialog):
         self.view.setZoomFactor(1.0)
         layout.addWidget(self.view, 1)
         buttons = QHBoxLayout()
+        self.auto_btn = QPushButton("自動テスト開始（1回）", self)
         self.reset_btn = QPushButton("初期化", self)
         self.capture_btn = QPushButton("結果を取得", self)
         self.copy_btn = QPushButton("結果をコピー", self)
-        for button in (self.reset_btn, self.capture_btn, self.copy_btn):
+        for button in (self.auto_btn, self.reset_btn, self.capture_btn, self.copy_btn):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.report = QPlainTextEdit(self)
         self.report.setReadOnly(True)
         self.report.setMaximumHeight(150)
         layout.addWidget(self.report)
+        self.auto_btn.clicked.connect(self.run_local_once)
         self.reset_btn.clicked.connect(self.reset_fixture)
         self.capture_btn.clicked.connect(self.capture)
         self.copy_btn.clicked.connect(self.copy_report)
@@ -90,6 +111,8 @@ class OfflineInteractionDialog(QDialog):
 
     def reset_fixture(self):
         self._generation += 1
+        self.auto_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
         self.capture_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
         self.report.clear()
@@ -97,8 +120,36 @@ class OfflineInteractionDialog(QDialog):
 
     def loaded(self, ok):
         self.capture_btn.setEnabled(bool(ok))
+        self.auto_btn.setEnabled(bool(ok))
+        self.reset_btn.setEnabled(True)
         if not ok:
             self.report.setPlainText("人工画面を読み込めませんでした。")
+
+    def run_local_once(self):
+        if not self.auto_btn.isEnabled():
+            return
+        generation = self._generation
+        self.auto_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
+        self.capture_btn.setEnabled(False)
+        self.copy_btn.setEnabled(False)
+        self.page.runJavaScript("JSON.stringify(window.runLocalFixtureOnce())",
+                                lambda raw: self.finish_local_once(raw, generation))
+
+    def finish_local_once(self, raw, generation):
+        if generation != self._generation:
+            return
+        self.reset_btn.setEnabled(True)
+        self.capture_btn.setEnabled(True)
+        try:
+            result = json.loads(raw)
+            if result.get("ok") is not True:
+                self.report.setPlainText("自動テスト未完了。初期化してから再実行してください。")
+                return
+        except (TypeError, ValueError, AttributeError):
+            self.report.setPlainText("自動テストの結果取得に失敗しました。")
+            return
+        self.capture()
 
     def capture(self):
         generation = self._generation
@@ -118,8 +169,10 @@ class OfflineInteractionDialog(QDialog):
                 raise ValueError("invalid counter")
             if any(type(v) is not bool for v in flags.values()):
                 raise ValueError("invalid flag")
+            one_shot_used = stats.get("oneShotUsed") is True
+            one_shot_completed = stats.get("oneShotCompleted") is True
             report = {
-                "scope": "manual_offline_fixture",
+                "scope": "one_shot_offline_fixture" if one_shot_used else "manual_offline_fixture",
                 "counts": counts,
                 "flags": flags,
                 "checks": {
@@ -130,6 +183,9 @@ class OfflineInteractionDialog(QDialog):
                     "disabled_no_event": flags["disabled"] and counts["disabledClick"] == 0,
                 },
             }
+            if one_shot_used:
+                report["checks"]["one_shot_completed"] = one_shot_completed
+                report["method"] = "synthetic_fixture_dom_events"
             self.report.setPlainText(json.dumps(report, ensure_ascii=False, indent=2))
             self.copy_btn.setEnabled(True)
         except (TypeError, ValueError, KeyError):

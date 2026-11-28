@@ -31,3 +31,6 @@ jobs:
           python dev_signal_check.py
           python dev_control_panel_check.py
         continue-on-error: true
+      - name: Data integrity failure-injection audit
+        run: python -m unittest -v dev_data_integrity_audit
+        continue-on-error: true

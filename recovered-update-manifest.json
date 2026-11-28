@@ -1,6 +1,6 @@
 {
-  "version": "0.13.5",
-  "commit": "bf0f837966814e8fcb36286d2509b7e3666dc85a",
+  "version": "0.13.6",
+  "commit": "6938c1f20ada593bee3ce4929b25be4676564f98",
   "files": {
     "app/update_ui.py": "84fe38b585686ad1c104087779be16eccd57165a92853df6cee937ddd99d6daf",
     "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e",
@@ -17,6 +17,7 @@
     "app/storage/atomic.py": "bafbb571e2c5e847f4663c742bf1e658c59b90cca41b2dbc6e635a18b5baf0d4",
     "app/storage/settings.py": "dd97ed6ce979d70d177edd6b0484115e30ae22e0ec82b88e1019a372e00506de",
     "app/browser/composer_lab.py": "aeed34f2f7fbd0e76f7144da0ccabbac99f67f028afc525f417a7385105624aa",
-    "app/control_panel.py": "f2ff40266990b3c07379e0cca372afe886536c6423c3b3e2170dc4a30ce96ea5"
+    "app/control_panel.py": "9eda6f5335d1a4464c3a733c53db1c4338bc62fd041e53548b0000d4e97eb45d",
+    "app/browser/offline_interaction.py": "d76039506b3d0203a5803cb3e11e816ece3b8081e962ce84b0fd8e39ffecb54e"
   }
 }

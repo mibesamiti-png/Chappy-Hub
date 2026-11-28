@@ -1,7 +1,7 @@
 """Isolated offline interaction lab; no connection to the main browser."""
 import json
 
-from PySide6.QtCore import QUrl, Qt
+from PySide6.QtCore import QUrl, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QDialog, QLabel, QHBoxLayout, QVBoxLayout,
     QPlainTextEdit, QPushButton,
@@ -109,9 +109,16 @@ class OfflineInteractionDialog(QDialog):
         self.copy_btn.clicked.connect(self.copy_report)
         self.page.loadFinished.connect(self.loaded)
         self._generation = 0
+        self._fixture_timer = QTimer(self)
+        self._fixture_timer.setSingleShot(True)
+        self._fixture_timer.timeout.connect(self._execute_local_fixture)
+        self._pending_generation = None
+        self.finished.connect(self._fixture_timer.stop)
         self.reset_fixture()
 
     def reset_fixture(self):
+        self._fixture_timer.stop()
+        self._pending_generation = None
         self._generation += 1
         self.auto_btn.setEnabled(False)
         self.reset_btn.setEnabled(False)
@@ -137,7 +144,18 @@ class OfflineInteractionDialog(QDialog):
         self.copy_btn.setEnabled(False)
         # Focus only the independent artificial-page view before its self-test.
         self.activateWindow()
-        self.view.setFocus(Qt.FocusReason.OtherFocusReason)
+        target = self.view.focusProxy() or self.view
+        target.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._pending_generation = generation
+        # Give Qt's isolated fixture window one event-loop settling interval.
+        # This is a single deferred invocation, not a retry or repeating timer.
+        self._fixture_timer.start(150)
+
+    def _execute_local_fixture(self):
+        generation = self._pending_generation
+        self._pending_generation = None
+        if generation != self._generation or not self.isVisible():
+            return
         self.page.runJavaScript("JSON.stringify(window.runLocalFixtureOnce())",
                                 lambda raw: self.finish_local_once(raw, generation))
 
@@ -149,7 +167,12 @@ class OfflineInteractionDialog(QDialog):
         try:
             result = json.loads(raw)
             if result.get("ok") is not True:
-                self.report.setPlainText("自動テスト未完了。初期化してから再実行してください。")
+                reason = result.get("reason")
+                known = {"fixture_not_fresh", "focus_check_failed",
+                         "input_check_failed", "record_check_failed"}
+                reason = reason if isinstance(reason, str) and reason in known else "unknown"
+                self.report.setPlainText("自動テスト未完了: " + reason +
+                                         "。初期化してから再実行してください。")
                 return
         except (TypeError, ValueError, AttributeError):
             self.report.setPlainText("自動テストの結果取得に失敗しました。")

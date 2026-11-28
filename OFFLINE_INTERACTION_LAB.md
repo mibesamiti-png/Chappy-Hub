@@ -47,3 +47,7 @@ Add one explicit start button to the separate offline dialog. A parameterless fu
 ### One-shot first CI result
 
 Both OS runs (46110641510) passed 9/10 tests. The new self-test wrote its fixed sample, emitted one input and one local click, but recorded zero focus events. Explicitly focus the isolated Qt view before the fixture call, and require the actual fixture focus event and active element before modifying its sample input. This is a proposed fix, not a verified result. No live browser interaction changes.
+
+### Second one-shot CI result
+
+Run 46111276655: Windows 10/10 passed, Ubuntu 9/10 passed with the new fixture test timing out waiting for a copyable report. The exact reason was not retained by the old UI, so focus timing is a hypothesis, not a proven cause. The next candidate targets the fixture rendering widget and defers its single local invocation by 150 ms using an owned single-shot timer. Known failure reasons are displayed, and CI reports them rather than just timing out. No live browser or send/retry path changes; no automatic retry.

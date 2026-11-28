@@ -162,7 +162,9 @@ class QtOfflineInteractionTests(unittest.TestCase):
         self.addCleanup(dialog.close)
         self.wait_until(dialog.auto_btn.isEnabled, timeout=20)
         dialog.auto_btn.click()
-        self.wait_until(dialog.copy_btn.isEnabled)
+        self.wait_until(lambda: dialog.copy_btn.isEnabled() or
+                        bool(dialog.report.toPlainText()))
+        self.assertTrue(dialog.copy_btn.isEnabled(), dialog.report.toPlainText())
         report = json.loads(dialog.report.toPlainText())
         self.assertEqual(report["scope"], "one_shot_offline_fixture")
         self.assertEqual(report["method"], "synthetic_fixture_dom_events")

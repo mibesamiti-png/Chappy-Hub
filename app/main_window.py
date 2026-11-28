@@ -34,6 +34,7 @@ from app.update_ui import UpdateUI
 from app.web_panel import WebPanel
 from app.control_panel import ControlPanel
 from app.browser.chatgpt_adapter import ChatGPTAdapter
+from app.browser.composer_lab import ComposerLabHistory
 from app.automation.controller import AutomationController
 from app.presets.manager import PresetManager
 from app.storage.settings import SettingsManager
@@ -52,6 +53,7 @@ class MainWindow(QMainWindow):
     def __init__(self, project_root: Path):
         super().__init__()
         self.project_root = project_root
+        self._composer_lab_history = ComposerLabHistory()
 
         app_data = QStandardPaths.writableLocation(
             QStandardPaths.AppDataLocation
@@ -2287,6 +2289,8 @@ class MainWindow(QMainWindow):
                 or ""
             ),
         }
+
+        report["composer_lab_history"] = self._composer_lab_history.capture(report)
 
         self.control_panel.show_diagnostics(
             json.dumps(

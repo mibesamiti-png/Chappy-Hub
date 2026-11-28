@@ -8,3 +8,7 @@ Tests use synthetic DOM doubles, not the live site. No live functional input or 
 ## Phase 2: exclusion explanation
 
 Observed 2026-11-28: a visible focused textbox under a MAIN ancestor at depth 51 was rejected by the sidebar class substring rule. Schema 2 adds per-candidate exclusion_audit: MAIN substring hits, other hits, semantic regions, overlap, and a descriptive classification. No existing recognition rules are changed. Tests reproduce 51 levels, nested navigation, search, dialog, hidden and disabled controls. Classification is descriptive, not ground truth or permission to interact. Actual browser state coverage remains pending.
+
+## Phase 3: manual session comparison
+
+Each explicit existing diagnostic action appends a compact metadata-only snapshot to `composer_lab_history`. The most recent eight successful captures are retained in memory; restarting clears them. No page URL, title, message text or input value is retained by the new history. Candidate numbers are local to each capture. Home/new versus existing is a URL-path observation, not a guarantee of new-chat state. Sidebar open/closed and attachment conditions are user-observed, not inferred. No background sampling or interaction. Production recognition remains unchanged.

@@ -77,6 +77,36 @@ assert.equal(audit.candidates[0].legacy_score,-99999);
 console.log('Composer Lab synthetic checks passed');
 """
         subprocess.run(["node","-e", fixture+COMPOSER_LAB_JS+checks],check=True)
+    def test_manual_history(self):
+        from app.browser.composer_lab import ComposerLabHistory
+        h = ComposerLabHistory()
+        report = {"ok": True, "href": "https://chatgpt.com/c/secret", "title": "secret",
+                  "completion": {"generating": False, "editor_found": False},
+                  "composer_lab": {"schema": 2, "read_only": True, "focus_observed": True,
+                    "methods": {"H_editable_visible": [6]}, "candidates": [{
+                        "candidate": 6, "methods": {"H_editable_visible": True},
+                        "exclusion_audit": {"classification": "main_layout_substring_only"},
+                        "rect": {"x": 580, "y": 920, "width": 550, "height": 36},
+                        "text": "secret"}]}}
+        first = h.capture(report)
+        self.assertEqual(first["captures"][0]["page_kind"], "existing_chat")
+        self.assertEqual(first["captures"][0]["visible_editable"][0]["candidate"], 6)
+        self.assertNotIn("secret", repr(first))
+        first["captures"][0]["page_kind"] = "tampered"
+        self.assertEqual(h.snapshot()["captures"][0]["page_kind"], "existing_chat")
+        self.assertEqual(h.capture({"ok": False}), h.snapshot())
+        report["href"] = "https://chatgpt.com/"
+        report["completion"]["generating"] = True
+        for _ in range(10):
+            h.capture(report)
+        history = h.snapshot()["captures"]
+        self.assertEqual(len(history), 8)
+        self.assertEqual(history[0]["capture"], 4)
+        self.assertEqual(history[-1]["capture"], 11)
+        self.assertEqual(history[-1]["page_kind"], "home_or_new_chat")
+        self.assertTrue(history[-1]["generating"])
+        self.assertEqual(ComposerLabHistory().snapshot()["captures"], [])
+
     def test_diagnostic_only(self):
         tree=ast.parse((ROOT/"app/browser/chatgpt_adapter.py").read_text(encoding="utf-8"))
         cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="ChatGPTAdapter")

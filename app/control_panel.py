@@ -933,6 +933,13 @@ class ProjectDialog(QDialog):
                     value
                 )
 
+        # Preserve titles only for URLs still present in the dialog.
+        chat_titles = {
+            url: self.initial_chat_titles[url]
+            for url in chat_urls
+            if self.initial_chat_titles.get(url)
+        }
+
         return {
             "name": self.name_edit.text().strip(),
             "status": self.status_combo.currentData(),

@@ -78,6 +78,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(f"Chappy Hub v{installed_version(self.project_root.resolve())}")
         self.update_ui = UpdateUI(self, self.project_root)
+        self.statusBar().showMessage("v0.12.4: GUI更新試験版", 8000)
 
         self.web_panel = WebPanel(
             self.data_dir / "browser_profile"

@@ -76,6 +76,7 @@ class MainWindow(QMainWindow):
         )
 
         self.setWindowTitle(f"Chappy Hub v{installed_version(self.project_root.resolve())}")
+        self.statusBar().showMessage("GitHub差分更新に対応しています", 8000)
 
         self.web_panel = WebPanel(
             self.data_dir / "browser_profile"

@@ -46,7 +46,7 @@ class App:
         self.stopbutton=ttk.Button(bar,text="Stop after current request",command=self.stop.set);self.stopbutton.pack(side="left",padx=4)
         ttk.Label(bar,text="Turns (max 3):").pack(side="left",padx=6)
         self.count=ttk.Combobox(bar,state="readonly",values=("1","2","3"),width=3);self.count.set("1");self.count.pack(side="left")
-        cfg=ttk.LabelFrame(root,text="Optional GitHub read-only tools",padding=8);cfg.pack(fill="x",padx=8,pady=8)
+        cfg=ttk.LabelFrame(root,text="Optional GitHub tools (writes only on chappy-work/*)",padding=8);cfg.pack(fill="x",padx=8,pady=8)
         self.repo=tk.StringVar(value="mibesamiti-png/Chappy-Hub")
         self.branch=tk.StringVar(value="recovered-update-channel")
         self.enabled=tk.BooleanVar(value=False)
@@ -54,7 +54,13 @@ class App:
         self.repoentry=ttk.Entry(cfg,textvariable=self.repo,width=32);self.repoentry.pack(side="left",padx=4)
         self.branchentry=ttk.Entry(cfg,textvariable=self.branch,width=28);self.branchentry.pack(side="left",padx=4)
         self.tokenbutton=ttk.Button(cfg,text="GitHub token (memory only)",command=self.set_token);self.tokenbutton.pack(side="left",padx=4)
-        self.controls=[self.login,self.connect,self.new,self.send,self.enable,self.repoentry,self.branchentry,self.tokenbutton,self.sessions,self.prompt]
+        self.write_enabled=tk.BooleanVar(value=False)
+        self.writebase=tk.StringVar(value="main")
+        writebar=ttk.Frame(root,padding=(8,0,8,8));writebar.pack(fill="x")
+        self.writecheck=ttk.Checkbutton(writebar,text="Enable work-branch writes / draft PR",variable=self.write_enabled);self.writecheck.pack(side="left")
+        ttk.Label(writebar,text="PR base:").pack(side="left",padx=5)
+        self.baseentry=ttk.Entry(writebar,textvariable=self.writebase,width=24);self.baseentry.pack(side="left")
+        self.controls=[self.writecheck,self.baseentry,self.login,self.connect,self.new,self.send,self.enable,self.repoentry,self.branchentry,self.tokenbutton,self.sessions,self.prompt]
         root.protocol("WM_DELETE_WINDOW",self.close)
         root.after(100,self.poll)
 
@@ -93,8 +99,7 @@ class App:
                     self.status.set("Account ready")
                 elif kind=="approval":
                     name,args,event,answer=data
-                    answer.append(not self.stop.is_set() and messagebox.askyesno("Approve GitHub read",
-                        name+"\n"+str(args)+"\nSend result to selected GPT?"))
+                    answer.append(not self.stop.is_set() and self.approve_dialog(name,args))
                     event.set()
                 elif kind=="history":self.render();self.status.set(data)
                 elif kind=="idle":
@@ -105,6 +110,22 @@ class App:
         except queue.Empty:pass
         except ProtocolError as e:messagebox.showerror("Local store",str(e))
         self.root.after(100,self.poll)
+
+    def approve_dialog(self,name,args):
+        import json
+        if name not in ("WRITE FILE","CREATE DRAFT PR"):
+            return messagebox.askyesno("Approve GitHub read",name+"\n"+str(args)+"\nSend result to selected GPT?")
+        dialog=tk.Toplevel(self.root);dialog.title(name);dialog.geometry("760x550");dialog.transient(self.root);dialog.grab_set()
+        ttk.Label(dialog,text="Review exact GitHub changes before approval.").pack(pady=8)
+        area=tk.Text(dialog,wrap="word");area.pack(fill="both",expand=True,padx=8)
+        area.insert("1.0",json.dumps(args,ensure_ascii=False,indent=2));area.configure(state="disabled")
+        result=[False]
+        def accept():result[0]=True;dialog.destroy()
+        bar=ttk.Frame(dialog);bar.pack(fill="x",pady=8)
+        ttk.Button(bar,text="Cancel",command=dialog.destroy).pack(side="right",padx=8)
+        ttk.Button(bar,text="Approve exact operation",command=accept).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW",dialog.destroy);self.root.wait_window(dialog)
+        return result[0] and not self.stop.is_set()
 
     def sign_in(self):
         def work():
@@ -151,7 +172,7 @@ class App:
         self.transcript.configure(state="disabled");self.transcript.see("end")
 
     def set_token(self):
-        value=simpledialog.askstring("GitHub read-only token","Paste token. Not saved.",show="*",parent=self.root)
+        value=simpledialog.askstring("GitHub token","Paste repository-scoped token. Not saved.",show="*",parent=self.root)
         if value is not None:self.token=value.strip() or None
 
     def send_prompt(self):
@@ -168,8 +189,14 @@ class App:
             if len(parts)!=2 or len(files)!=1 or not self.token:
                 messagebox.showerror("GitHub","Set repository, token and verified native MCP executable first");return
             github=(str(files[0].resolve()),parts[0],parts[1],"refs/heads/"+self.branch.get().strip(),self.token)
+        write_base=None
+        if self.write_enabled.get():
+            if not github or not self.branch.get().strip().startswith("chappy-work/"):
+                messagebox.showerror("Write mode","Enable GitHub and select an existing chappy-work/<name> branch.");return
+            write_base=self.writebase.get().strip()
+            if not write_base:messagebox.showerror("Write mode","Specify PR base.");return
         if not messagebox.askyesno("Approve run",f"Up to {count} turns / {count*(4 if github else 1)} GPT requests.\n"
-                                    "Stops on [DONE], error or Stop. GitHub reads require separate approval."):
+                                    "Stops on [DONE], error or Stop. All GitHub operations require separate approval."):
             return
         cid=self.cid;book=self.book;catalog=list(self.catalog)
         def approve(name,args):
@@ -183,7 +210,7 @@ class App:
             for n in range(count):
                 if self.stop.is_set():break
                 self.events.put(("status",f"Turn {n+1}/{count}"))
-                answer=asyncio.run(live_turn(self.vault,book.history(cid),current,model,catalog,github,approve,self.stop.is_set))
+                answer=asyncio.run(live_turn(self.vault,book.history(cid),current,model,catalog,github,approve,self.stop.is_set,write_base))
                 book.commit(cid,current,answer)
                 self.events.put(("history",f"Saved turn {n+1}/{count}"))
                 if answer.rstrip().endswith("[DONE]") or self.stop.is_set():break

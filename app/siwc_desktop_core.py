@@ -11,6 +11,7 @@ from app.siwc_protocol import ProtocolError,text_request,has_plan_grant
 from app.siwc_transport import infer_once,answer_text
 from app.github_mcp_bridge import open_read_bridge
 from app.github_repository_tools import open_repository_tools
+from app.github_project_write_tools import open_project_write_tools
 
 MAX_HISTORY=300
 MAX_CHARS=400000
@@ -89,7 +90,7 @@ async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:F
             handlers[name]=(bridge,invoke)
             definitions.append(definition)
     if definitions and max_calls:
-        request["tools"]=[{"type":"namespace","name":"github","description":"Approved repository reads only","tools":definitions}]
+        request["tools"]=[{"type":"namespace","name":"github","description":"Scoped GitHub operations; each operation requires explicit approval","tools":definitions}]
     seen=set()
     for step in range(max_calls+1):
         if stopped():
@@ -125,7 +126,7 @@ async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:F
             request.pop("tools",None)
     raise ProtocolError("tool budget exhausted")
 
-async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped):
+async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,write_base=None):
     async def infer(req):
         return await asyncio.to_thread(lambda:infer_once(ensure_session(vault),req))
     async with AsyncExitStack() as stack:
@@ -134,4 +135,6 @@ async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped):
             exe,owner,repo,ref,token=github
             readers.append(await stack.enter_async_context(open_read_bridge(exe,owner,repo,ref,token)))
             readers.append(await stack.enter_async_context(open_repository_tools(exe,owner,repo,token)))
+            if write_base is not None:
+                readers.append(await stack.enter_async_context(open_project_write_tools(exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token)))
         return await turn(history,prompt,model,catalog,infer,readers,approve,stopped)

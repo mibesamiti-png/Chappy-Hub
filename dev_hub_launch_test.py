@@ -123,5 +123,20 @@ class LaunchTests(unittest.TestCase):
                 hub_launch.run_app(self.root)
             app.assert_not_called()
 
+    def test_gui_force_update_overrides_offline_marker(self):
+        (self.root/".hub-auto-update-disabled").touch()
+        with patch("hub_launch.get_manifest",return_value=self.manifest), \
+             patch("hub_launch.stage",return_value={"app/a.py":self.data,
+                                                   "hub_version.txt":b"0.12.0\n"}), \
+             patch("hub_launch.runpy.run_path"):
+            hub_launch.run_app(self.root,auto_update=False,force_update=True)
+        self.assertEqual((self.root/"app/a.py").read_bytes(),self.data)
+
+    def test_restart_bat_contract(self):
+        script = (self.module_dir/"run.bat").read_text()
+        self.assertIn('if "!APP_EXIT!"=="42"',script)
+        self.assertIn("launch --force-update",script)
+        self.assertIn("goto :launch_app",script)
+
 if __name__=="__main__":
     unittest.main()

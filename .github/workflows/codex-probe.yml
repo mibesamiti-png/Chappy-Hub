@@ -1,0 +1,26 @@
+name: Codex official connection probe
+on:
+  push:
+    branches: ['recovered-update-channel']
+    paths:
+      - 'app/codex_probe.py'
+      - 'dev_codex_probe.py'
+      - 'dev_codex_probe_test.py'
+      - '.github/workflows/codex-probe.yml'
+permissions:
+  contents: read
+jobs:
+  synthetic-probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m compileall -q app/codex_probe.py dev_codex_probe.py
+      - run: python -m unittest -v dev_codex_probe_test

@@ -17,6 +17,8 @@ import json
 import sys
 from ctypes import wintypes
 
+from app.browser.composer_lab import COMPOSER_LAB_JS
+
 from PySide6.QtCore import QTimer, QPoint
 from PySide6.QtWidgets import QApplication
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -2173,7 +2175,7 @@ JSON.stringify((() => {
         Avoid dumping the whole page DOM; report only completion signals and
         the latest assistant turn / Python attachment area.
         """
-        js = self.JS_SELECTOR_HELPERS + r"""
+        js = self.JS_SELECTOR_HELPERS + "\n" + COMPOSER_LAB_JS + r"""
 JSON.stringify((() => {
     try {
         const bundle = findComposerBundle();
@@ -2862,6 +2864,7 @@ JSON.stringify((() => {
                 },
                 rate_limited: hasRateLimitText()
             },
+            composer_lab: (() => { try { return composerLabSnapshot(bundle); } catch (_) { return {schema: 1, read_only: true, error: "diagnostic_failed"}; } })(),
             composer_inventory: (() => {
                 const candidates = Array.from(document.querySelectorAll(
                     'textarea,input:not([type="hidden"]),[contenteditable],[role="textbox"]'

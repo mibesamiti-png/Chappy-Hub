@@ -157,14 +157,16 @@ echo [5/5] Checking Qt WebEngine resources...
 >>"%LOG%" echo --- End probe ---
 >>"%LOG%" echo.
 
-echo Checking for Chappy Hub updates...
-"%VENV_PY%" "%~dp0hub_launch.py" check
-if errorlevel 1 echo [WARN] Update check unavailable. Starting installed version.
+echo Checking updates and starting Chappy Hub...
 echo Starting Chappy Hub...
 echo.
 >>"%LOG%" echo Launching through hub_launch.py...
 
-"%VENV_PY%" "%~dp0hub_launch.py" launch >>"%LOG%" 2>&1
+if /I "%~1"=="--offline" (
+    "%VENV_PY%" "%~dp0hub_launch.py" launch --offline >>"%LOG%" 2>&1
+) else (
+    "%VENV_PY%" "%~dp0hub_launch.py" launch >>"%LOG%" 2>&1
+)
 set "APP_EXIT=!errorlevel!"
 
 if not "!APP_EXIT!"=="0" (

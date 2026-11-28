@@ -74,6 +74,26 @@ assert.equal(audit.candidates[2].exclusion_audit.layout_and_region_overlap,true)
 assert.equal(audit.candidates[4].methods.H_editable_visible,false);
 assert.equal(audit.candidates[5].methods.H_editable_visible,false);
 assert.equal(audit.candidates[0].legacy_score,-99999);
+
+// Reproduce measured DIV layout depth and geometry variations independently
+// of the live site. These are diagnostic fixtures, not interaction targets.
+const divLayout=node('DIV',{class:'sidebar-layout'});
+let divParent=divLayout;
+for(let i=0;i<56;i++) divParent=node(i===0?'FORM':'DIV',{},divParent);
+const visibleEditor=node('DIV',{role:'textbox'},divParent,true,true);
+const hiddenEditor=node('DIV',{role:'textbox'},divParent,false,true);
+document.querySelectorAll=()=>[file,hiddenEditor,visibleEditor];
+for(const [x,y,w,h] of [[280,700,400,36],[280,380,400,26],[240,650,500,26]]) {
+    visibleEditor.getBoundingClientRect=()=>({x,y,left:x,right:x+w,top:y,bottom:y+h,width:w,height:h});
+    document.activeElement=null;
+    const result=composerLabSnapshot({editor:null,candidates:[{element:visibleEditor,score:-99999}]});
+    assert.deepEqual(result.methods.F_agreement,[3]);
+    assert.deepEqual(result.methods.E_focus,[]);
+    assert.equal(result.candidates[2].excluded[0].depth,57);
+    assert.equal(result.candidates[2].excluded[0].tag,'DIV');
+    assert.equal(result.candidates[2].exclusion_audit.classification,'region_or_other_rule');
+    assert.deepEqual(result.candidates[2].rect,{x,y,width:w,height:h});
+}
 console.log('Composer Lab synthetic checks passed');
 """
         subprocess.run(["node","-e", fixture+COMPOSER_LAB_JS+checks],check=True)
@@ -120,6 +140,35 @@ console.log('Composer Lab synthetic checks passed');
         self.assertEqual(h.snapshot()["captures"][-1]["user_label"], "unspecified")
         h.capture(report, ["attachment"])
         self.assertEqual(h.snapshot()["captures"][-1]["user_label"], "unspecified")
+
+    def test_observed_metadata_replay(self):
+        import json
+        from app.browser.composer_lab import ComposerLabHistory
+        fixture = json.loads((ROOT / "tests/fixtures/composer_lab_observations.json").read_text(encoding="utf-8"))
+        samples = fixture["samples"]
+        self.assertEqual(len(samples), 13)
+        self.assertEqual(sum(s["method_counts"]["E_focus"] for s in samples), 12)
+        self.assertEqual(sum(s["method_counts"]["F_agreement"] for s in samples), 13)
+        self.assertEqual(sum(s["method_counts"]["A_legacy"] for s in samples), 0)
+        self.assertEqual({s["user_label"] for s in samples if s["release"] == "0.13.5"},
+                         {"existing_empty", "existing_typed", "attachment"})
+        histories = {}
+        for s in samples:
+            history = histories.setdefault(s["release"], ComposerLabHistory())
+            # Replay aggregate counts only, not original DOM or input.
+            report = {"ok": True,
+                      "href": "https://chatgpt.com/" if s["page_kind"] == "home_or_new_chat" else "https://chatgpt.com/c/synthetic",
+                      "completion": {"generating": s["generating"], "editor_found": False},
+                      "composer_lab": {"schema": 2, "read_only": True, "focus_observed": s["focus_observed"],
+                        "methods": {k: list(range(v)) for k, v in s["method_counts"].items()},
+                        "candidates": [{"candidate": s["candidate"],
+                          "methods": {"H_editable_visible": True},
+                          "exclusion_audit": {"classification": s["classification"]},
+                          "rect": s["rect"]}]}}
+            row = history.capture(report, s["user_label"])["captures"][-1]
+            for key in ("capture", "page_kind", "generating", "focus_observed", "method_counts", "user_label"):
+                self.assertEqual(row[key], s[key])
+            self.assertEqual(row["visible_editable"][0]["rect"], s["rect"])
 
     def test_diagnostic_only(self):
         tree=ast.parse((ROOT/"app/browser/chatgpt_adapter.py").read_text(encoding="utf-8"))

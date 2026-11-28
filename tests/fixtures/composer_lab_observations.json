@@ -1,0 +1,384 @@
+{
+  "schema": 1,
+  "kind": "observed_metadata_not_ground_truth",
+  "date": "2026-11-28",
+  "samples": [
+    {
+      "release": "0.13.2",
+      "capture": 1,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 5,
+      "candidate": 5,
+      "classification": "main_layout_substring_only",
+      "rect": {
+        "x": 580,
+        "y": 920,
+        "width": 550,
+        "height": 36
+      },
+      "ancestor_tag": "MAIN",
+      "ancestor_depth": 51,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 5,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.3",
+      "capture": 1,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 6,
+      "candidate": 6,
+      "classification": "main_layout_substring_only",
+      "rect": {
+        "x": 580,
+        "y": 920,
+        "width": 550,
+        "height": 36
+      },
+      "ancestor_tag": "MAIN",
+      "ancestor_depth": 51,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 6,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.4",
+      "capture": 1,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 5,
+      "candidate": 5,
+      "classification": "main_layout_substring_only",
+      "rect": {
+        "x": 581,
+        "y": 920,
+        "width": 550,
+        "height": 36
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 5,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.4",
+      "capture": 2,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 5,
+      "candidate": 5,
+      "classification": "main_layout_substring_only",
+      "rect": {
+        "x": 581,
+        "y": 920,
+        "width": 550,
+        "height": 36
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 5,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.4",
+      "capture": 3,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": false,
+      "total": 5,
+      "candidate": 5,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 436,
+        "y": 920,
+        "width": 550,
+        "height": 36
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 0,
+        "F_agreement": 1,
+        "G_excluded": 5,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.4",
+      "capture": 4,
+      "user_label": "unspecified",
+      "page_kind": "home_or_new_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 10,
+      "candidate": 10,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 436,
+        "y": 481,
+        "width": 518,
+        "height": 26
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 10,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.4",
+      "capture": 5,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": true,
+      "focus_observed": true,
+      "total": 15,
+      "candidate": 15,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 436,
+        "y": 920,
+        "width": 518,
+        "height": 36
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 15,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.4",
+      "capture": 6,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 15,
+      "candidate": 15,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 436,
+        "y": 920,
+        "width": 518,
+        "height": 36
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 15,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.4",
+      "capture": 7,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 15,
+      "candidate": 15,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 402,
+        "y": 878,
+        "width": 732,
+        "height": 26
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 15,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.4",
+      "capture": 8,
+      "user_label": "unspecified",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 15,
+      "candidate": 15,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 402,
+        "y": 878,
+        "width": 732,
+        "height": 26
+      },
+      "ancestor_tag": "DIV",
+      "ancestor_depth": 57,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 15,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.5",
+      "capture": 1,
+      "user_label": "existing_empty",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 5,
+      "candidate": 5,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 437,
+        "y": 920,
+        "width": 518,
+        "height": 36
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 5,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.5",
+      "capture": 2,
+      "user_label": "existing_typed",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 5,
+      "candidate": 5,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 437,
+        "y": 920,
+        "width": 518,
+        "height": 36
+      },
+      "ancestor_tag": null,
+      "ancestor_depth": null,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 5,
+        "H_editable_visible": 1
+      }
+    },
+    {
+      "release": "0.13.5",
+      "capture": 3,
+      "user_label": "attachment",
+      "page_kind": "existing_chat",
+      "generating": false,
+      "focus_observed": true,
+      "total": 5,
+      "candidate": 5,
+      "classification": "region_or_other_rule",
+      "rect": {
+        "x": 403,
+        "y": 878,
+        "width": 732,
+        "height": 26
+      },
+      "ancestor_tag": "DIV",
+      "ancestor_depth": 57,
+      "method_counts": {
+        "A_legacy": 0,
+        "B_attributes": 1,
+        "C_geometry": 1,
+        "D_structure": 1,
+        "E_focus": 1,
+        "F_agreement": 1,
+        "G_excluded": 5,
+        "H_editable_visible": 1
+      }
+    }
+  ]
+}

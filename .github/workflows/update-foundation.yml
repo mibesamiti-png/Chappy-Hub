@@ -34,3 +34,9 @@ jobs:
           name: Chappy-Hub-v0.12.0-bootstrap
           path: Chappy-Hub-v0.12.0-bootstrap.zip
           if-no-files-found: error
+      - run: python -m zipfile -c Chappy-Hub-auto-update-patch.zip hub_launch.py run.bat AUTO_UPDATE_README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chappy-Hub-auto-update-patch
+          path: Chappy-Hub-auto-update-patch.zip
+          if-no-files-found: error

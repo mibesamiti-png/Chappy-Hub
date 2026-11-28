@@ -1,4 +1,4 @@
-"""Exclusive launch and explicitly approved source update entry point."""
+"""Exclusive launch, startup updates and manual update entry point."""
 import argparse
 from contextlib import contextmanager
 import os
@@ -58,12 +58,21 @@ def launch_active():
     return _launch_active
 
 
-def run_app(root):
+def run_app(root, auto_update=True):
     global _launch_active
     root = Path(root).resolve()
     with exclusive(root):
-        if recover(root):
-            print("Interrupted update recovered.", flush=True)
+        recovered = recover(root)
+        if recovered:
+            print("Interrupted update recovered; skipping update for this launch.", flush=True)
+        elif auto_update and not (root / ".hub-auto-update-disabled").exists():
+            try:
+                _check_or_update_locked(root, update=True, automatic=True)
+            except Exception as exc:
+                print("Automatic update failed:", exc, file=sys.stderr, flush=True)
+                # Recovery failure is fatal: never launch a partially updated tree.
+                recover(root)
+                print("Starting installed version.", flush=True)
         _launch_active = True
         try:
             runpy.run_path(str(root / "main.py"), run_name="__main__")
@@ -77,38 +86,43 @@ def check_or_update(root, update=False, confirm=input):
     with exclusive(root):
         if recover(root):
             print("Interrupted update recovered.", flush=True)
-        manifest = get_manifest()
-        if manifest is None:
-            print("No published update available.")
-            return False
-        installed = current(root)
-        remote = manifest["version"]
-        print("Installed:", installed, "Published:", remote)
-        if version(remote) <= version(installed):
-            print("Already up to date.")
-            return False
-        changed = plan(root, manifest)
-        print("Changed Python files:", len(changed))
-        if not update:
-            print("Close Chappy Hub and run update.bat to install.")
-            return False
-        if confirm("Install this update? [y/N] ").strip().lower() != "y":
-            print("Update cancelled.")
-            return False
-        payload = stage(root, manifest)
-        if apply_verified(root, payload):
-            print("Update installed:", current(root))
-            return True
+        return _check_or_update_locked(root, update=update, confirm=confirm)
+
+
+def _check_or_update_locked(root, update=False, confirm=input, automatic=False):
+    manifest = get_manifest()
+    if manifest is None:
+        print("No published update available.")
         return False
+    installed = current(root)
+    remote = manifest["version"]
+    print("Installed:", installed, "Published:", remote)
+    if version(remote) <= version(installed):
+        print("Already up to date.")
+        return False
+    changed = plan(root, manifest)
+    print("Changed Python files:", len(changed))
+    if not update:
+        print("Close Chappy Hub and run update.bat to install.")
+        return False
+    if not automatic and confirm("Install this update? [y/N] ").strip().lower() != "y":
+        print("Update cancelled.")
+        return False
+    payload = stage(root, manifest)
+    if apply_verified(root, payload):
+        print("Update installed:", current(root))
+        return True
+    return False
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["launch", "check", "update"])
+    parser.add_argument("--offline", action="store_true", help="Skip network updates on launch")
     args = parser.parse_args(argv)
     try:
         if args.action == "launch":
-            return run_app(ROOT)
+            return run_app(ROOT, auto_update=not args.offline)
         check_or_update(ROOT, update=args.action == "update")
         return 0
     except Exception as exc:

@@ -70,5 +70,58 @@ class LaunchTests(unittest.TestCase):
                                                         confirm=lambda _: "y"))
         self.assertEqual((self.root/"app/a.py").read_bytes(),self.data)
 
+    def test_startup_auto_update(self):
+        with patch("hub_launch.get_manifest",return_value=self.manifest), \
+             patch("hub_launch.stage",return_value={"app/a.py":self.data,
+                                                   "hub_version.txt":b"0.12.0\n"}), \
+             patch("hub_launch.runpy.run_path") as app:
+            self.assertEqual(hub_launch.run_app(self.root),0)
+            app.assert_called_once()
+        self.assertEqual((self.root/"app/a.py").read_bytes(),self.data)
+
+    def test_startup_offline(self):
+        with patch("hub_launch.get_manifest") as manifest, \
+             patch("hub_launch.runpy.run_path"):
+            hub_launch.run_app(self.root,auto_update=False)
+            manifest.assert_not_called()
+
+    def test_startup_disabled_marker(self):
+        (self.root/".hub-auto-update-disabled").touch()
+        with patch("hub_launch.get_manifest") as manifest, \
+             patch("hub_launch.runpy.run_path"):
+            hub_launch.run_app(self.root)
+            manifest.assert_not_called()
+
+    def test_startup_network_failure(self):
+        with patch("hub_launch.get_manifest",side_effect=OSError("offline")), \
+             patch("hub_launch.runpy.run_path") as app:
+            self.assertEqual(hub_launch.run_app(self.root),0)
+            app.assert_called_once()
+        self.assertEqual((self.root/"app/a.py").read_bytes(),b"x=1\n")
+
+    def test_startup_apply_failure(self):
+        from hub_update_transaction import apply_verified
+        payload={"app/a.py":self.data,"hub_version.txt":b"0.12.0\n"}
+        def fail(path,data):
+            if path.name=="hub_version.txt":
+                raise OSError("simulated write failure")
+            atomic_write(path,data)
+        with patch("hub_launch.get_manifest",return_value=self.manifest), \
+             patch("hub_launch.stage",return_value=payload), \
+             patch("hub_launch.apply_verified",side_effect=lambda root,p:apply_verified(root,p,fail)), \
+             patch("hub_launch.runpy.run_path") as app:
+            self.assertEqual(hub_launch.run_app(self.root),0)
+            app.assert_called_once()
+        self.assertEqual((self.root/"app/a.py").read_bytes(),b"x=1\n")
+        self.assertFalse((self.root/"hub_version.txt").exists())
+
+    def test_startup_unrecoverable_does_not_launch(self):
+        with patch("hub_launch.recover",side_effect=[False,OSError("restore failed")]), \
+             patch("hub_launch.get_manifest",side_effect=OSError("offline")), \
+             patch("hub_launch.runpy.run_path") as app:
+            with self.assertRaises(OSError):
+                hub_launch.run_app(self.root)
+            app.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()

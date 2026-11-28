@@ -157,17 +157,26 @@ echo [5/5] Checking Qt WebEngine resources...
 >>"%LOG%" echo --- End probe ---
 >>"%LOG%" echo.
 
+set "CHAPPY_HUB_RESTART_SUPPORTED=1"
+set "FORCE_UPDATE=0"
+:launch_app
 echo Checking updates and starting Chappy Hub...
 echo Starting Chappy Hub...
 echo.
 >>"%LOG%" echo Launching through hub_launch.py...
 
-if /I "%~1"=="--offline" (
+if "!FORCE_UPDATE!"=="1" (
+    "%VENV_PY%" "%~dp0hub_launch.py" launch --force-update >>"%LOG%" 2>&1
+) else if /I "%~1"=="--offline" (
     "%VENV_PY%" "%~dp0hub_launch.py" launch --offline >>"%LOG%" 2>&1
 ) else (
     "%VENV_PY%" "%~dp0hub_launch.py" launch >>"%LOG%" 2>&1
 )
 set "APP_EXIT=!errorlevel!"
+if "!APP_EXIT!"=="42" (
+    set "FORCE_UPDATE=1"
+    goto :launch_app
+)
 
 if not "!APP_EXIT!"=="0" (
     echo.

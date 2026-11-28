@@ -58,14 +58,14 @@ def launch_active():
     return _launch_active
 
 
-def run_app(root, auto_update=True):
+def run_app(root, auto_update=True, force_update=False):
     global _launch_active
     root = Path(root).resolve()
     with exclusive(root):
         recovered = recover(root)
         if recovered:
             print("Interrupted update recovered; skipping update for this launch.", flush=True)
-        elif auto_update and not (root / ".hub-auto-update-disabled").exists():
+        elif force_update or (auto_update and not (root / ".hub-auto-update-disabled").exists()):
             try:
                 _check_or_update_locked(root, update=True, automatic=True)
             except Exception as exc:
@@ -119,10 +119,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["launch", "check", "update"])
     parser.add_argument("--offline", action="store_true", help="Skip network updates on launch")
+    parser.add_argument("--force-update", action="store_true", help="Apply an explicitly requested GUI update")
     args = parser.parse_args(argv)
     try:
         if args.action == "launch":
-            return run_app(ROOT, auto_update=not args.offline)
+            return run_app(ROOT, auto_update=not args.offline, force_update=args.force_update)
         check_or_update(ROOT, update=args.action == "update")
         return 0
     except Exception as exc:

@@ -1,0 +1,33 @@
+name: App-wide audit
+on:
+  push:
+    branches: [feature/app-wide-audit]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install ruff
+      - name: Undefined names and suspicious constructs
+        run: ruff check --select F821,F822,F823,F811,F601,F602,B006,B012,B023,B025,E722 app main.py hub_launch.py hub_update.py hub_update_transaction.py
+        continue-on-error: true
+      - name: Duplicate definitions
+        run: python dev_app_audit.py
+      - name: Existing smoke test
+        run: python dev_smoke_test.py
+        continue-on-error: true
+      - name: Existing queue and backup tests
+        run: python -m unittest -v dev_manual_queue_test
+        continue-on-error: true
+      - name: Existing signal checks
+        run: |
+          python dev_signal_check.py
+          python dev_control_panel_check.py
+        continue-on-error: true

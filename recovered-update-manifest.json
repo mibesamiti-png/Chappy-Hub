@@ -1,8 +1,20 @@
 {
-  "version": "0.13.0",
-  "commit": "bdc4ed64328d97c7a9f90face2b678bb94718d1a",
+  "version": "0.13.1",
+  "commit": "aea4a22c104e3dda85cd13d9a388a9f5eefc384b",
   "files": {
     "app/update_ui.py": "84fe38b585686ad1c104087779be16eccd57165a92853df6cee937ddd99d6daf",
-    "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e"
+    "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e",
+    "app/browser/chatgpt_adapter.py": "c0addf4d29d805f46973571f66faa0dac5adc9b1e34b1db0ca0e58c680115bd4",
+    "app/library/activity_history.py": "ea750cf98c8250ce4a79c60c377aea96515317f10f1c9806ddd1a1a3e95efb1a",
+    "app/library/backup_manager.py": "c2fb813fcbf1826f62fed3ef6b7e35485d87e0f28194837a0bfcf568f1d14c7f",
+    "app/library/chat_manager.py": "aa22956ecc1dbcf960219830de7dccf3467dd9628d3dcd335c996ac1ed6bf550",
+    "app/library/memo_manager.py": "90f68e7160ff40edb3bc9468f2591140fe029c5da16562eb1544265f395087ef",
+    "app/library/people_manager.py": "3dc45e8a101be605ae32e4a07c28affbd0d23ed72842dc72085bf2bce72f6501",
+    "app/library/project_manager.py": "d87bdc6654fc71fb39350d199205523bf77b90924d8b85e79b7d54a31bf76b7e",
+    "app/main_window.py": "6858cdaf574157ca982e5b96372e4589e26040970e63c518d3d66c5a38057365",
+    "app/presets/manager.py": "d6bfe643be68cf0d4f49465a3f5d36dcec955cd7a0189c43e8ddc26b86baf448",
+    "app/self_development.py": "87c5a823d14e378ac4c6b0bd1931c1b799b7179c8c34c7ac73efff5d8be94727",
+    "app/storage/atomic.py": "bafbb571e2c5e847f4663c742bf1e658c59b90cca41b2dbc6e635a18b5baf0d4",
+    "app/storage/settings.py": "dd97ed6ce979d70d177edd6b0484115e30ae22e0ec82b88e1019a372e00506de"
   }
 }

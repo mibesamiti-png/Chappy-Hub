@@ -19,3 +19,7 @@ startup_log.txt
 *.sqlite
 *.sqlite3
 *.db
+
+/.hub-update-pending.json
+/.hub-update-last.json
+.hub-tmp-*

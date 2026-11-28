@@ -5,3 +5,7 @@ Purpose: exercise browser-level focus, keyboard input, editing, button events, d
 Run: install Playwright 1.51.0 and its Chromium browser, then run `python -m unittest -v dev_offline_interaction_test`.
 
 Tests I–P are browser-level checks in headless Chromium, not tests of Chappy Hub's Qt WebEngine integration, Windows native input, OS coordinate mapping, actual website interaction, or general duplicate-click prevention. The single-click test only checks the fixture emits one local event. The viewport test measures CSS coordinates only. Japanese text insertion is not an IME test. No changes to application recognition, sending, recovery, or client updater are included.
+
+## Phase 6: Qt WebEngine
+
+Playwright I–P passed on Windows and Ubuntu 24.04 after pinning the Linux runner. Add separate Qt WebEngine/QTest I–P checks using the same standalone fixture, an off-the-record profile, and a URL interceptor that blocks all non-data/non-about schemes. CI pins PySide6 6.8.3; Qt's rendering widget receives QTest events only within the artificial window. This does not exercise OS-level SendInput, the actual installed Qt version, a real website, IME, or application automation. No client application files changed.

@@ -1,0 +1,170 @@
+"""Qt WebEngine interaction tests on a standalone, offline HTML fixture."""
+import pathlib
+import time
+import unittest
+
+from PySide6.QtCore import QPoint, Qt, QUrl
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from PySide6.QtWebEngineCore import (
+    QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor,
+)
+from PySide6.QtWebEngineWidgets import QWebEngineView
+
+FIXTURE = pathlib.Path(__file__).resolve().parent / "tests/fixtures/offline_interaction.html"
+
+
+class OfflineOnly(QWebEngineUrlRequestInterceptor):
+    def interceptRequest(self, info):
+        if info.requestUrl().scheme() not in ("about", "data"):
+            info.block(True)
+
+
+class QtOfflineInteractionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+        cls.profile = QWebEngineProfile()
+        cls.interceptor = OfflineOnly(cls.profile)
+        cls.profile.setUrlRequestInterceptor(cls.interceptor)
+        cls.view = QWebEngineView()
+        cls.page = QWebEnginePage(cls.profile, cls.view)
+        cls.view.setPage(cls.page)
+        cls.view.setZoomFactor(1.0)
+        cls.view.resize(1000, 800)
+        cls.view.show()
+        cls.view.activateWindow()
+        cls.addClassCleanup(cls.view.close)
+        QTest.qWait(250)
+
+    def wait_until(self, predicate, timeout=6):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            QTest.qWait(25)
+        self.fail("Timed out waiting for fixture state")
+
+    def js(self, expression):
+        result = []
+        self.page.runJavaScript(expression, result.append)
+        self.wait_until(lambda: bool(result))
+        return result[0]
+
+    def setUp(self):
+        self.view.resize(1000, 800)
+        loaded = []
+        self.page.loadFinished.connect(loaded.append)
+        try:
+            self.view.setHtml(FIXTURE.read_text(encoding="utf-8"), QUrl("about:blank"))
+            self.wait_until(lambda: bool(loaded), timeout=20)
+            self.assertTrue(loaded[-1])
+        finally:
+            self.page.loadFinished.disconnect(loaded.append)
+        self.wait_until(lambda: self.js("typeof window.fixtureStats") == "function")
+        self.assertEqual(self.stats()["click"], 0)
+
+    def stats(self):
+        return self.js("window.fixtureStats()")
+
+    def value(self):
+        return self.js("document.getElementById('sample-editor').value")
+
+    def target(self):
+        widget = self.view.focusProxy()
+        self.assertIsNotNone(widget, "WebEngine rendering widget unavailable")
+        return widget
+
+    def click(self, element_id):
+        # CSS viewport coordinates mapped only within this synthetic Qt widget.
+        rect = self.js(
+            "(function(){const r=document.getElementById(" + repr(element_id) +
+            ").getBoundingClientRect();return [r.x,r.y,r.width,r.height];})()"
+        )
+        self.assertGreater(rect[2], 0)
+        self.assertGreater(rect[3], 0)
+        point = QPoint(round(rect[0] + rect[2]/2), round(rect[1] + rect[3]/2))
+        self.assertTrue(self.view.rect().contains(point))
+        widget = self.target()
+        QTest.mouseClick(widget, Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier,
+                         widget.mapFromGlobal(self.view.mapToGlobal(point)))
+        QTest.qWait(50)
+
+    def focus_editor(self):
+        self.click("sample-editor")
+        self.wait_until(lambda: self.js("document.activeElement.id") == "sample-editor")
+
+    def type_ascii(self, text):
+        QTest.keyClicks(self.target(), text)
+        QTest.qWait(50)
+
+    def test_I_focus(self):
+        self.focus_editor()
+        self.assertGreaterEqual(self.stats()["focus"], 1)
+
+    def test_J_keyboard_input(self):
+        self.focus_editor()
+        self.type_ascii("test input")
+        self.wait_until(lambda: self.value() == "test input")
+        self.assertGreater(self.stats()["input"], 0)
+
+    def test_K_unicode_clipboard(self):
+        # CI-only synthetic clipboard data; does not test an IME.
+        self.focus_editor()
+        clipboard = self.app.clipboard()
+        clipboard.setText("テスト入力")
+        try:
+            QTest.keyClick(self.target(), Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+            self.wait_until(lambda: self.value() == "テスト入力")
+        finally:
+            clipboard.clear()
+        self.assertEqual(self.stats()["click"], 0)
+
+    def test_L_partial_edit(self):
+        self.focus_editor()
+        self.type_ascii("keep edit")
+        self.wait_until(lambda: self.value() == "keep edit")
+        QTest.keyClick(self.target(), Qt.Key.Key_End)
+        QTest.keyClick(self.target(), Qt.Key.Key_Backspace)
+        self.type_ascii("s")
+        self.wait_until(lambda: self.value() == "keep edis")
+        self.assertEqual(self.stats()["click"], 0)
+
+    def test_M_button_event(self):
+        self.focus_editor()
+        self.type_ascii("local only")
+        self.wait_until(lambda: self.value() == "local only")
+        self.click("sample-action")
+        self.wait_until(lambda: self.stats()["click"] == 1)
+        self.assertEqual(self.stats()["value"], "local only")
+
+    def test_N_disabled_button(self):
+        self.assertTrue(self.js("document.getElementById('disabled-action').disabled"))
+        self.click("disabled-action")
+        QTest.qWait(100)
+        self.assertEqual(self.stats()["disabledClick"], 0)
+        self.assertEqual(self.stats()["click"], 0)
+
+    def test_O_viewport_changes(self):
+        for width, height in ((1000,800),(620,640),(1400,900)):
+            with self.subTest(width=width, height=height):
+                self.view.resize(width, height)
+                self.wait_until(lambda: self.js("window.innerWidth") == width)
+                self.focus_editor()
+        self.assertEqual(self.stats()["click"], 0)
+
+    def test_P_single_explicit_click(self):
+        self.focus_editor()
+        self.type_ascii("draft")
+        self.wait_until(lambda: self.value() == "draft")
+        self.assertEqual(self.stats()["click"], 0)
+        self.click("sample-action")
+        self.wait_until(lambda: self.stats()["click"] == 1)
+        QTest.qWait(150)
+        self.assertEqual(self.stats()["click"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

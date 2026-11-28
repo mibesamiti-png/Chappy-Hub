@@ -1,6 +1,6 @@
 {
-  "version": "0.13.3",
-  "commit": "85ddbbb4334ea4b18a1e2051051b006f1ce454ef",
+  "version": "0.13.4",
+  "commit": "8655a9ec0dfca731c084fcfa26511c825a0bf3dd",
   "files": {
     "app/update_ui.py": "84fe38b585686ad1c104087779be16eccd57165a92853df6cee937ddd99d6daf",
     "app/update_check.py": "3813cbcbeceb72af24d946d38513a44f9448634173be3de7601f3b8669739d3e",
@@ -11,11 +11,11 @@
     "app/library/memo_manager.py": "90f68e7160ff40edb3bc9468f2591140fe029c5da16562eb1544265f395087ef",
     "app/library/people_manager.py": "3dc45e8a101be605ae32e4a07c28affbd0d23ed72842dc72085bf2bce72f6501",
     "app/library/project_manager.py": "d87bdc6654fc71fb39350d199205523bf77b90924d8b85e79b7d54a31bf76b7e",
-    "app/main_window.py": "6858cdaf574157ca982e5b96372e4589e26040970e63c518d3d66c5a38057365",
+    "app/main_window.py": "8b5e742bc3fc98709f30ffcc9dd10e9eb3b9a7c35760e7ee1ca4d82cb0e7400e",
     "app/presets/manager.py": "d6bfe643be68cf0d4f49465a3f5d36dcec955cd7a0189c43e8ddc26b86baf448",
     "app/self_development.py": "87c5a823d14e378ac4c6b0bd1931c1b799b7179c8c34c7ac73efff5d8be94727",
     "app/storage/atomic.py": "bafbb571e2c5e847f4663c742bf1e658c59b90cca41b2dbc6e635a18b5baf0d4",
     "app/storage/settings.py": "dd97ed6ce979d70d177edd6b0484115e30ae22e0ec82b88e1019a372e00506de",
-    "app/browser/composer_lab.py": "5aabd91e7307853bc0271dd065b4923ebf534202ff823de760f040fa7bde1015"
+    "app/browser/composer_lab.py": "6f25e12769f229a6f17c5f745c8b034b5128d1ed9d060ba7ff5d7592296ad992"
   }
 }

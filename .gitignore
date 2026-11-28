@@ -25,3 +25,5 @@ startup_log.txt
 .hub-tmp-*
 
 /.hub-update.lock
+
+/.hub-auto-update-disabled

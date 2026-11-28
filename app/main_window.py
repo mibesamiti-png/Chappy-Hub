@@ -1,4 +1,5 @@
 from pathlib import Path
+from hub_update import current as installed_version
 import json
 import os
 import subprocess
@@ -74,7 +75,7 @@ class MainWindow(QMainWindow):
             self.data_dir / "download_folders.json"
         )
 
-        self.setWindowTitle("Chappy Hub v0.11.0")
+        self.setWindowTitle(f"Chappy Hub v{installed_version(self.project_root.resolve())}")
 
         self.web_panel = WebPanel(
             self.data_dir / "browser_profile"

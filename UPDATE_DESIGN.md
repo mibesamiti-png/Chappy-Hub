@@ -21,3 +21,6 @@ The isolated transaction module validates staged sources, saves a bounded recove
 
 ## Bootstrap distribution (phase 4)
 The CI packaging job builds the nine-file allowlisted patch only after all four unit-test jobs succeed. The patch is for existing v0.11.0 installs and requires the app to be closed before copying. The GUI reads the local version marker. The existing virtual environment and user state are not included in the archive. No production manifest is published at this stage.
+
+## Startup auto-update (phase 5)
+The optional launcher patch enables source-only automatic updates at application launch, under the same OS lock as the app. The existing manual update command remains. Offline launch (`run.bat --offline`) or the local marker `.hub-auto-update-disabled` skips network checks. Interrupted updates recover and skip the next automatic attempt; other update errors fall back to the installed version only if recovery succeeds. No background updater is installed. The launcher itself is outside the old update allowlist and therefore needs one final manual patch.

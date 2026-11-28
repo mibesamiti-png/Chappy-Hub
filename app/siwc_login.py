@@ -121,6 +121,7 @@ class Session:
     refresh_token: str = field(repr=False)
     scope: str
     expires_at: float
+    earliest_refresh_at: float = 0
 
 
 def verify_identity(id_token, client_id, nonce, jwks):
@@ -137,10 +138,11 @@ def verify_identity(id_token, client_id, nonce, jwks):
         key = jwt.PyJWK.from_dict(keys[0], algorithm="RS256").key
         claims = jwt.decode(id_token, key, algorithms=["RS256"],
                             issuer=ISSUER, audience=client_id, leeway=5,
-                            options={"require": ["iss", "aud", "exp", "iat", "sub", "nonce"]})
-        actual = claims["nonce"]
-        if not isinstance(actual, str) or not hmac.compare_digest(actual.encode(), nonce.encode()):
-            raise ProtocolError("identity nonce mismatch")
+                            options={"require": ["iss", "aud", "exp", "iat", "sub"] + (["nonce"] if nonce is not None else [])})
+        if nonce is not None:
+            actual = claims["nonce"]
+            if not isinstance(actual, str) or not hmac.compare_digest(actual.encode(), nonce.encode()):
+                raise ProtocolError("identity nonce mismatch")
         if not isinstance(claims["sub"], str) or not claims["sub"]:
             raise ProtocolError("missing subject")
         aud = claims["aud"]
@@ -174,10 +176,53 @@ def exchange(pending, fields, *, expected_subject=None):
     if expected_subject is not None and subject != expected_subject:
         raise ProtocolError("account identity mismatch")
     return Session(fields["client_id"], subject, token["access_token"], token["id_token"],
-                   token["refresh_token"], token["scope"], time.time() + token["expires_in"])
+                   token["refresh_token"], token["scope"], time.time() + token["expires_in"], refresh_time(token))
 
 
 def list_models(session):
     if time.time() >= session.expires_at or not has_plan_grant(session.scope):
         raise ProtocolError("session expired or permission missing")
     return visible_models(_json_request(MODELS, token=session.access_token))
+
+
+def refresh_time(token):
+    value=token.get("earliest_refresh_at",0)
+    if type(value) in (int,float) and 0<=value<10**11:
+        return float(value)
+    if isinstance(value,str):
+        from datetime import datetime
+        try:
+            dt=datetime.fromisoformat(value.replace("Z","+00:00"))
+            if dt.tzinfo is not None:
+                return dt.timestamp()
+        except ValueError:
+            pass
+    raise ProtocolError("invalid refresh time")
+
+
+def refresh_session(session):
+    """Caller must serialize refreshes and atomically save replacement before use."""
+    from app.siwc_protocol import RESOURCE
+    if not session.refresh_token or not session.client_id or session.client_id=="dynamic_agent_client":
+        raise ProtocolError("reauthorization required")
+    if time.time()<session.earliest_refresh_at:
+        raise ProtocolError("refresh not yet permitted")
+    if not has_plan_grant(session.scope):
+        raise ProtocolError("ChatGPT plan permission missing")
+    token=_json_request(TOKEN,data={"grant_type":"refresh_token","client_id":session.client_id,
+        "refresh_token":session.refresh_token,"resource":RESOURCE})
+    for name in ("access_token","refresh_token","scope"):
+        if not isinstance(token.get(name),str) or not token[name]:
+            raise ProtocolError("invalid refresh response; reauthorize")
+    if str(token.get("token_type","")).lower()!="bearer" or type(token.get("expires_in")) is not int or token["expires_in"]<=0:
+        raise ProtocolError("invalid refresh response; reauthorize")
+    if not has_plan_grant(token["scope"]):
+        raise ProtocolError("renewed plan permission missing")
+    identity=token.get("id_token",session.id_token)
+    if "id_token" in token:
+        if not isinstance(identity,str) or not identity:
+            raise ProtocolError("invalid refreshed identity")
+        if verify_identity(identity,session.client_id,None,_json_request(JWKS))!=session.subject:
+            raise ProtocolError("refreshed account identity mismatch")
+    return Session(session.client_id,session.subject,token["access_token"],identity,
+                   token["refresh_token"],token["scope"],time.time()+token["expires_in"],refresh_time(token))

@@ -1,0 +1,206 @@
+"""Independent Windows SIWC desktop candidate. No legacy browser automation."""
+import asyncio
+from dataclasses import asdict
+import os
+from pathlib import Path
+import queue
+import threading
+import tkinter as tk
+from tkinter import ttk,messagebox,simpledialog
+import msvcrt
+from dev_siwc_live_probe import WindowsVault
+from app.siwc_login import Session,receive_code,exchange,list_models
+from app.siwc_protocol import ProtocolError
+from app.siwc_desktop_core import account_key,ensure_session,ConversationBook,live_turn
+
+class App:
+    def __init__(self,root,vault,history_vault):
+        self.root=root
+        self.vault=vault
+        self.history_vault=history_vault
+        self.events=queue.Queue()
+        self.stop=threading.Event()
+        self.busy=False
+        self.catalog=[]
+        self.book=None
+        self.cid=None
+        self.token=None
+        self.ids=[]
+        root.title("Chappy Hub - Direct GPT Lab")
+        root.geometry("1000x680")
+        top=ttk.Frame(root,padding=8); top.pack(fill="x")
+        self.login=ttk.Button(top,text="Continue with ChatGPT",command=self.sign_in); self.login.pack(side="left")
+        self.connect=ttk.Button(top,text="Load saved account / refresh",command=self.load_account); self.connect.pack(side="left",padx=4)
+        self.model=ttk.Combobox(top,state="readonly",width=25);self.model.pack(side="left",padx=4)
+        self.status=tk.StringVar(value="Load saved account to begin")
+        ttk.Label(top,textvariable=self.status).pack(side="left",padx=8)
+        body=ttk.Panedwindow(root,orient="horizontal");body.pack(fill="both",expand=True,padx=8)
+        left=ttk.Frame(body);right=ttk.Frame(body);body.add(left,weight=1);body.add(right,weight=4)
+        self.sessions=tk.Listbox(left,exportselection=False,width=25);self.sessions.pack(fill="both",expand=True)
+        self.sessions.bind("<<ListboxSelect>>",self.select_session)
+        self.new=ttk.Button(left,text="New conversation",command=self.new_session);self.new.pack(fill="x",pady=4)
+        self.transcript=tk.Text(right,wrap="word",state="disabled");self.transcript.pack(fill="both",expand=True)
+        self.prompt=tk.Text(right,height=5,wrap="word");self.prompt.pack(fill="x",pady=4)
+        bar=ttk.Frame(right);bar.pack(fill="x")
+        self.send=ttk.Button(bar,text="Send",command=self.send_prompt);self.send.pack(side="left")
+        self.stopbutton=ttk.Button(bar,text="Stop after current request",command=self.stop.set);self.stopbutton.pack(side="left",padx=4)
+        ttk.Label(bar,text="Turns (max 3):").pack(side="left",padx=6)
+        self.count=ttk.Combobox(bar,state="readonly",values=("1","2","3"),width=3);self.count.set("1");self.count.pack(side="left")
+        cfg=ttk.LabelFrame(root,text="Optional GitHub read-only tools",padding=8);cfg.pack(fill="x",padx=8,pady=8)
+        self.repo=tk.StringVar(value="mibesamiti-png/Chappy-Hub")
+        self.branch=tk.StringVar(value="recovered-update-channel")
+        self.enabled=tk.BooleanVar(value=False)
+        self.enable=ttk.Checkbutton(cfg,text="Enable",variable=self.enabled);self.enable.pack(side="left")
+        self.repoentry=ttk.Entry(cfg,textvariable=self.repo,width=32);self.repoentry.pack(side="left",padx=4)
+        self.branchentry=ttk.Entry(cfg,textvariable=self.branch,width=28);self.branchentry.pack(side="left",padx=4)
+        self.tokenbutton=ttk.Button(cfg,text="GitHub token (memory only)",command=self.set_token);self.tokenbutton.pack(side="left",padx=4)
+        self.controls=[self.login,self.connect,self.new,self.send,self.enable,self.repoentry,self.branchentry,self.tokenbutton,self.sessions,self.prompt]
+        root.protocol("WM_DELETE_WINDOW",self.close)
+        root.after(100,self.poll)
+
+    def close(self):
+        if self.busy:
+            self.stop.set()
+            messagebox.showinfo("Stopping","A request is active. Close again after it ends.")
+            return
+        self.token=None
+        self.root.destroy()
+
+    def start(self,fn):
+        if self.busy:return
+        self.busy=True;self.stop.clear()
+        for w in self.controls:w.configure(state="disabled")
+        self.model.configure(state="disabled");self.count.configure(state="disabled")
+        def worker():
+            try:fn()
+            except ProtocolError as e:self.events.put(("error",str(e)))
+            except Exception:self.events.put(("error","Unexpected local or network error"))
+            finally:self.events.put(("idle",None))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def poll(self):
+        try:
+            while True:
+                kind,data=self.events.get_nowait()
+                if kind=="error":self.status.set(data);messagebox.showerror("Stopped",data)
+                elif kind=="account":
+                    session,self.catalog=data
+                    self.book=ConversationBook(self.history_vault,account_key(session))
+                    self.model["values"]=[m["display_name"] for m in self.catalog]
+                    if self.catalog:
+                        self.model.current(next((i for i,m in enumerate(self.catalog) if m["slug"]=="gpt-6.1-terra"),0))
+                    self.reload_sessions()
+                    self.status.set("Account ready")
+                elif kind=="approval":
+                    name,args,event,answer=data
+                    answer.append(not self.stop.is_set() and messagebox.askyesno("Approve GitHub read",
+                        name+"\n"+str(args)+"\nSend result to selected GPT?"))
+                    event.set()
+                elif kind=="history":self.render();self.status.set(data)
+                elif kind=="idle":
+                    self.busy=False
+                    for w in self.controls:w.configure(state="normal")
+                    self.model.configure(state="readonly");self.count.configure(state="readonly")
+                elif kind=="status":self.status.set(data)
+        except queue.Empty:pass
+        except ProtocolError as e:messagebox.showerror("Local store",str(e))
+        self.root.after(100,self.poll)
+
+    def sign_in(self):
+        def work():
+            state=self.vault.load()
+            old=Session(**state["session"]) if state.get("session") else None
+            pending,fields=receive_code(state["host_id"],old.client_id if old else "",cancelled=self.stop.is_set)
+            s=exchange(pending,fields,expected_subject=old.subject if old else None)
+            state["session"]=asdict(s);self.vault.save(state)
+            self.events.put(("account",(s,list_models(s))))
+        self.start(work)
+
+    def load_account(self):
+        def work():
+            s=ensure_session(self.vault);self.events.put(("account",(s,list_models(s))))
+        self.start(work)
+
+    def reload_sessions(self):
+        self.sessions.delete(0,"end");self.ids=list(self.book.chats)
+        for cid in self.ids:self.sessions.insert("end",self.book.chats[cid]["name"])
+        self.cid=self.ids[0] if self.ids else None
+        if self.ids:self.sessions.selection_set(0)
+        self.render()
+
+    def select_session(self,event=None):
+        if self.busy:return
+        selection=self.sessions.curselection()
+        if selection:self.cid=self.ids[selection[0]];self.render()
+
+    def new_session(self):
+        if not self.book:messagebox.showinfo("Account","Load saved account first");return
+        name=simpledialog.askstring("New conversation","Session name:",parent=self.root)
+        if name:
+            try:
+                cid=self.book.create(name);self.reload_sessions()
+                self.sessions.selection_clear(0,"end");self.sessions.selection_set(self.ids.index(cid))
+                self.cid=cid;self.render()
+            except ProtocolError as e:messagebox.showerror("Session",str(e))
+
+    def render(self):
+        self.transcript.configure(state="normal");self.transcript.delete("1.0","end")
+        if self.book and self.cid:
+            for msg in self.book.history(self.cid):
+                self.transcript.insert("end",msg["role"].upper()+"\n"+msg["content"]+"\n\n")
+        self.transcript.configure(state="disabled");self.transcript.see("end")
+
+    def set_token(self):
+        value=simpledialog.askstring("GitHub read-only token","Paste token. Not saved.",show="*",parent=self.root)
+        if value is not None:self.token=value.strip() or None
+
+    def send_prompt(self):
+        if not self.book or not self.cid or self.model.current()<0:
+            messagebox.showinfo("Chat","Load account and create a conversation first");return
+        prompt=self.prompt.get("1.0","end").strip()
+        if not prompt:return
+        model=self.catalog[self.model.current()]["slug"]
+        count=int(self.count.get())
+        github=None
+        if self.enabled.get():
+            parts=self.repo.get().strip().split("/")
+            files=list(Path(".github-mcp-probe").rglob("github-mcp-server.exe"))
+            if len(parts)!=2 or len(files)!=1 or not self.token:
+                messagebox.showerror("GitHub","Set repository, token and verified native MCP executable first");return
+            github=(str(files[0].resolve()),parts[0],parts[1],"refs/heads/"+self.branch.get().strip(),self.token)
+        if not messagebox.askyesno("Approve run",f"Up to {count} turns / {count*(4 if github else 1)} GPT requests.\n"
+                                    "Stops on [DONE], error or Stop. GitHub reads require separate approval."):
+            return
+        cid=self.cid;book=self.book;catalog=list(self.catalog)
+        def approve(name,args):
+            event=threading.Event();answer=[]
+            self.events.put(("approval",(name,args,event,answer)))
+            while not event.wait(.1):
+                if self.stop.is_set():return False
+            return bool(answer and answer[0])
+        def work():
+            current=prompt
+            for n in range(count):
+                if self.stop.is_set():break
+                self.events.put(("status",f"Turn {n+1}/{count}"))
+                answer=asyncio.run(live_turn(self.vault,book.history(cid),current,model,catalog,github,approve,self.stop.is_set))
+                book.commit(cid,current,answer)
+                self.events.put(("history",f"Saved turn {n+1}/{count}"))
+                if answer.rstrip().endswith("[DONE]") or self.stop.is_set():break
+                current="Continue the existing task within the approved scope. Stop with [DONE] when complete."
+        self.start(work)
+
+def main():
+    vault=WindowsVault()
+    # One desktop process owns the credential file. Close legacy probes first.
+    vault.path.parent.mkdir(parents=True,exist_ok=True)
+    with open(vault.path.parent/"desktop.lock","a+b") as lock:
+        lock.seek(0,os.SEEK_END)
+        if lock.tell()==0:lock.write(b"0");lock.flush()
+        lock.seek(0)
+        try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError:raise SystemExit("Another Direct GPT Lab instance is active.")
+        history=WindowsVault();history.path=vault.path.parent/"conversations.dpapi"
+        root=tk.Tk();App(root,vault,history);root.mainloop()
+
+if __name__=="__main__":main()

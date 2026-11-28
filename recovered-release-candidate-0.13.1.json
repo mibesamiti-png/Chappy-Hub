@@ -1,0 +1,54 @@
+{
+  "version": "0.13.1",
+  "status": "pending_source_registration_not_live",
+  "files": {
+    "app/browser/chatgpt_adapter.py": {
+      "sha256": "c0addf4d29d805f46973571f66faa0dac5adc9b1e34b1db0ca0e58c680115bd4",
+      "blob": "41211a079eac16bef964f2ac84a9fe58a6293822"
+    },
+    "app/library/activity_history.py": {
+      "sha256": "ea750cf98c8250ce4a79c60c377aea96515317f10f1c9806ddd1a1a3e95efb1a",
+      "blob": "ab389aaa075a8748e1cbbdc0fb01711b826455c9"
+    },
+    "app/library/backup_manager.py": {
+      "sha256": "c2fb813fcbf1826f62fed3ef6b7e35485d87e0f28194837a0bfcf568f1d14c7f",
+      "blob": "9ccd9eecfa4f1062a6f7ae8484f4b606dadb6724"
+    },
+    "app/library/chat_manager.py": {
+      "sha256": "aa22956ecc1dbcf960219830de7dccf3467dd9628d3dcd335c996ac1ed6bf550",
+      "blob": "55351f30aaeabaad72688ab5ea17f31990506305"
+    },
+    "app/library/memo_manager.py": {
+      "sha256": "90f68e7160ff40edb3bc9468f2591140fe029c5da16562eb1544265f395087ef",
+      "blob": "70575d992680f9828311c6acb20277531db596aa"
+    },
+    "app/library/people_manager.py": {
+      "sha256": "3dc45e8a101be605ae32e4a07c28affbd0d23ed72842dc72085bf2bce72f6501",
+      "blob": "f9bdadbfc50bb5cdecb83861b745e1525c6e4503"
+    },
+    "app/library/project_manager.py": {
+      "sha256": "d87bdc6654fc71fb39350d199205523bf77b90924d8b85e79b7d54a31bf76b7e",
+      "blob": "8130888c5c0001ae205931371f39328240750a28"
+    },
+    "app/main_window.py": {
+      "sha256": "6858cdaf574157ca982e5b96372e4589e26040970e63c518d3d66c5a38057365",
+      "blob": "1dfcb1b72833ed6d4640a6d0a0dc59571e62e807"
+    },
+    "app/presets/manager.py": {
+      "sha256": "d6bfe643be68cf0d4f49465a3f5d36dcec955cd7a0189c43e8ddc26b86baf448",
+      "blob": "af8f576754e5582658f07827792bced71609a483"
+    },
+    "app/self_development.py": {
+      "sha256": "87c5a823d14e378ac4c6b0bd1931c1b799b7179c8c34c7ac73efff5d8be94727",
+      "blob": "19ec339caee154817b2e45626d56a04545c03835"
+    },
+    "app/storage/atomic.py": {
+      "sha256": "bafbb571e2c5e847f4663c742bf1e658c59b90cca41b2dbc6e635a18b5baf0d4",
+      "blob": "ba1fcfeadec945bf1cd4cc9de8e5a4851f214cf0"
+    },
+    "app/storage/settings.py": {
+      "sha256": "dd97ed6ce979d70d177edd6b0484115e30ae22e0ec82b88e1019a372e00506de",
+      "blob": "a3f941e34213c03d5a9b6585adbc8862ceedfb5a"
+    }
+  }
+}

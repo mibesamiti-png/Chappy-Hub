@@ -1,7 +1,7 @@
 """Isolated offline interaction lab; no connection to the main browser."""
 import json
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QUrl, Qt
 from PySide6.QtWidgets import (
     QApplication, QDialog, QLabel, QHBoxLayout, QVBoxLayout,
     QPlainTextEdit, QPushButton,
@@ -51,6 +51,8 @@ window.runLocalFixtureOnce=()=>{
     oneShotUsed = true;
     expected = '続けてー';
     editor.focus();
+    if(document.activeElement !== editor || stats.focus < 1)
+        return {ok:false, reason:'focus_check_failed'};
     editor.value = expected;
     editor.dispatchEvent(new Event('input', {bubbles:true}));
     if(editor.value !== expected || stats.input !== 1 || action.disabled)
@@ -133,6 +135,9 @@ class OfflineInteractionDialog(QDialog):
         self.reset_btn.setEnabled(False)
         self.capture_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
+        # Focus only the independent artificial-page view before its self-test.
+        self.activateWindow()
+        self.view.setFocus(Qt.FocusReason.OtherFocusReason)
         self.page.runJavaScript("JSON.stringify(window.runLocalFixtureOnce())",
                                 lambda raw: self.finish_local_once(raw, generation))
 

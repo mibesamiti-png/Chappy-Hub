@@ -43,3 +43,7 @@ The record contains counters and boolean observations only, no personal message 
 ## Phase 9: one-shot artificial page self-test
 
 Add one explicit start button to the separate offline dialog. A parameterless function embedded in the synthetic page writes its fixed sample `続けてー`, dispatches one synthetic input event and records one local click. It refuses dirty or previously used fixtures, locks until reset, and returns counters/boolean checks. This exercises DOM event handling, not native keyboard input, pointer injection, real website interaction, or unattended message submission. It has no reusable target or live-page adapter. Existing manual test stays unchanged. CI verifies one click, reset, repeat refusal, and preservation of a dirty artificial draft.
+
+### One-shot first CI result
+
+Both OS runs (46110641510) passed 9/10 tests. The new self-test wrote its fixed sample, emitted one input and one local click, but recorded zero focus events. Explicitly focus the isolated Qt view before the fixture call, and require the actual fixture focus event and active element before modifying its sample input. This is a proposed fix, not a verified result. No live browser interaction changes.

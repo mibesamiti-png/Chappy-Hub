@@ -1,0 +1,97 @@
+"""Bounded public Responses SSE transport for an explicit connection probe."""
+import json
+import time
+from urllib.request import Request, build_opener
+from urllib.error import HTTPError, URLError
+from app.siwc_protocol import RESPONSES, ProtocolError, has_plan_grant
+from app.siwc_login import NoRedirect
+
+MAX_LINE = 2 * 1024 * 1024
+MAX_STREAM = 8 * 1024 * 1024
+KNOWN_ERRORS = {
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_usage_unavailable",
+    "subscription_sharing_user_not_eligible",
+}
+
+
+def completed_response(stream, deadline):
+    """Parse complete SSE frames, preserving the final output for future tool replay."""
+    parts, size = [], 0
+    while True:
+        if time.monotonic() >= deadline:
+            raise ProtocolError("stream deadline exceeded")
+        raw = stream.readline(MAX_LINE + 1)
+        size += len(raw)
+        if len(raw) > MAX_LINE or size > MAX_STREAM:
+            raise ProtocolError("stream size limit exceeded")
+        if not raw:
+            raise ProtocolError("stream ended without completion")
+        if not raw.endswith(b"\n"):
+            raise ProtocolError("truncated SSE line")
+        line = raw.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            parts.append(line[5:].lstrip(b" "))
+        elif not line and parts:
+            try:
+                event = json.loads(b"\n".join(parts))
+            except (ValueError, UnicodeError):
+                raise ProtocolError("invalid SSE event") from None
+            parts.clear()
+            if not isinstance(event, dict):
+                raise ProtocolError("invalid SSE event")
+            kind = event.get("type")
+            response = event.get("response")
+            if kind == "response.completed":
+                if (not isinstance(response, dict) or response.get("status") != "completed"
+                        or not isinstance(response.get("output"), list)):
+                    raise ProtocolError("invalid completed response")
+                return response
+            if kind in ("response.failed", "response.incomplete", "error"):
+                error = response.get("error") if isinstance(response, dict) else None
+                code = error.get("code") if isinstance(error, dict) else event.get("code")
+                if isinstance(code, str) and code in KNOWN_ERRORS:
+                    raise ProtocolError(code)
+                raise ProtocolError("terminal event: " + kind)
+
+
+def infer_once(session, request):
+    if time.time() >= session.expires_at or not has_plan_grant(session.scope):
+        raise ProtocolError("session expired or permission missing")
+    if (request.get("store") is not False or request.get("stream") is not True
+            or not isinstance(request.get("input"), list)
+            or not isinstance(request.get("model"), str)
+            or set(request) - {"model", "input", "store", "stream", "tools"}):
+        raise ProtocolError("unsupported probe request")
+    body = json.dumps(request, ensure_ascii=False).encode("utf-8")
+    if len(body) > MAX_STREAM:
+        raise ProtocolError("request size limit exceeded")
+    req = Request(RESPONSES, data=body, method="POST", headers={
+        "Authorization": "Bearer " + session.access_token,
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    })
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=90) as stream:
+            if stream.headers.get_content_type() != "text/event-stream":
+                raise ProtocolError("expected SSE response")
+            return completed_response(stream, time.monotonic() + 180)
+    except HTTPError as exc:
+        raise ProtocolError("Responses HTTP status %d" % exc.code) from None
+    except (URLError, OSError):
+        raise ProtocolError("Responses transport interrupted") from None
+
+
+def answer_text(response):
+    pieces = []
+    for item in response["output"]:
+        if not isinstance(item, dict):
+            raise ProtocolError("invalid output item")
+        if item.get("type") != "message":
+            continue
+        if item.get("role") != "assistant":
+            raise ProtocolError("unexpected message role")
+        for content in item.get("content", []):
+            if content.get("type") == "output_text" and isinstance(content.get("text"), str):
+                pieces.append(content["text"])
+    return "".join(pieces)

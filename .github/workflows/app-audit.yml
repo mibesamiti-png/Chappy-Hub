@@ -34,3 +34,27 @@ jobs:
       - name: Data integrity failure-injection audit
         run: python -m unittest -v dev_data_integrity_audit
         continue-on-error: true
+      - name: Published updater end-to-end probe
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import tempfile
+          from hub_update import get_manifest, stage, current, sha
+          from hub_update_transaction import apply_verified
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td).resolve()
+              (root / "app").mkdir()
+              (root / "hub_version.txt").write_text("0.12.4\n")
+              manifest = get_manifest()
+              print("Published:", manifest["version"], "commit:", manifest["commit"], flush=True)
+              assert manifest["version"] == "0.12.5"
+              for path in manifest["files"]:
+                  (root / path).parent.mkdir(parents=True, exist_ok=True)
+              payload = stage(root, manifest)
+              print("Verified:", list(payload), flush=True)
+              assert apply_verified(root, payload)
+              assert current(root) == "0.12.5"
+              for path, digest in manifest["files"].items():
+                  assert sha((root / path).read_bytes()) == digest
+              print("Published update transaction: PASS")
+          PY

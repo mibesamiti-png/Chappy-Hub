@@ -161,3 +161,15 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertIsNone(out['attempts'][1]['input_tokens'])
         run['hlt_provider_attempts']=[]
         self.assertFalse(session_usage(run,rows)['runtime_ledger_reconciled'])
+
+
+    def test_hlt_error_reaches_runtime_and_gui_snapshot_without_payload(self):
+        from app.siwc_protocol import ProtocolError
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace
+        self.assertIsInstance(h.HLTError('HLT_PROVIDER_NO_PROPOSAL'),ProtocolError)
+        state={'hlt_project_bindings':{'s':{'run_id':'r','revoked':True,'deadline':10}},
+               'runs':{'r':{'error':'HLT_PROVIDER_NO_PROPOSAL','state':'needs_review'}},
+               'hlt_sessions':{'s':{'ticks':[{'result':{'state':'NEED_DECISION'}}]}}}
+        owner=SimpleNamespace(store=SimpleNamespace(read=lambda:state))
+        self.assertEqual(DesktopLink(owner,h).snapshot()[0]['reason'],'HLT_PROVIDER_NO_PROPOSAL')

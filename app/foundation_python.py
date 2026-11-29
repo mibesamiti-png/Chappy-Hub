@@ -355,3 +355,44 @@ def run_debug_loop(runtime,qualification,runner,source,expected,task,repair,appr
     runtime.run(task or "Python debug",execute,commit,objective=lambda:bool(records and records[-1]["expected_match"]))
     return {"run_id":runtime.id,"state":runtime.data["state"],"records":records,
             "success":bool(records and records[-1]["expected_match"]),"source":current}
+
+
+# Fixed artificial acceptance; never include user project input.
+DEBUG_ACCEPTANCE_SOURCE = "print(sum([2,3,5]) + missing_value)"
+DEBUG_ACCEPTANCE_EXPECTED = "10\n"
+DEBUG_ACCEPTANCE_TASK = "人工固定試験: 2,3,5の合計を出力する単体Pythonを修正"
+
+def debug_acceptance_receipt(run, ledger_rows):
+    import hashlib,re
+    records=run.get("debug_records",[])
+    ids=run.get("debug_request_ids",[])
+    q=run.get("debug_acceptance_qualification",{})
+    checks=q.get("checks",[])
+    qualified=(q.get("qualified") is True and q.get("backend")=="docker-linux" and
+        [x.get("check") for x in checks]==["uid/root/network","exception","timeout"] and
+        all(x.get("passed") is True for x in checks))
+    row=ledger_rows.get(ids[0],{}) if isinstance(ids,list) and len(ids)==1 and isinstance(ids[0],str) and re.fullmatch(r"[0-9a-f]{32}",ids[0]) else {}
+    usage=row.get("usage") or {}
+    accounted=(row.get("state")=="reported" and row.get("provider")==run.get("debug_provider") and
+        row.get("model")==run.get("model") and row.get("provider") in ("GPT","DeepSeek") and
+        all(type(usage.get(k)) is int and usage[k]>=0 and usage[k]==run.get(k) for k in ("input_tokens","output_tokens")) and
+        run.get("requests")==1 and run.get("usage_missing")==0)
+    def digest(r):
+        s=r.get("source")
+        return isinstance(s,str) and hashlib.sha256(s.encode("utf-8")).hexdigest()==r.get("source_sha256")
+    measured=False
+    if len(records)==2:
+        a,b=records
+        measured=(a.get("attempt")==1 and b.get("attempt")==2 and digest(a) and digest(b) and
+            a.get("source")==DEBUG_ACCEPTANCE_SOURCE and a.get("reason")=="exit" and
+            type(a.get("exit_code")) is int and a["exit_code"]!=0 and "NameError" in a.get("stderr","") and
+            a.get("expected_match") is False and b.get("source")!=a.get("source") and
+            b.get("reason")=="exit" and type(b.get("exit_code")) is int and b["exit_code"]==0 and
+            b.get("stdout")==DEBUG_ACCEPTANCE_EXPECTED and b.get("expected_match") is True)
+    passed=(qualified and accounted and measured and run.get("state")=="completed" and
+        run.get("debug_expected")==DEBUG_ACCEPTANCE_EXPECTED and run.get("debug_task")==DEBUG_ACCEPTANCE_TASK and
+        run.get("tools")==2 and run.get("turns")==2 and not run.get("debug_pending_source"))
+    return {"schema":"chappy-debug-acceptance-v1","status":"PASS_LIMITED" if passed else "NOT_VERIFIED",
+            "qualification_verified":qualified,"measured_failure_then_success":measured,"usage_matched":accounted,
+            "host_os":run.get("debug_acceptance_host_os"),"attempts":len(records),"requests":run.get("requests",0),
+            "note":"固定人工受入のローカル証拠。任意Pythonの正しさ、無人再起動、独立監査は未確認。"}

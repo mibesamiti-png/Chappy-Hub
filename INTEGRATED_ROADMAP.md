@@ -87,3 +87,7 @@ Rev.20配信済み（22ca33f5d3c10052f9ae7a7471d2ac4fd1152a3c、CI46237356479 Wi
 
 ## H06 隔離Pythonの受入経路
 Rev.21配信済み（5c96d058f9bcf134217dc69869323ebbb8aacd1c、CI46237793428 Windows135 PASS/1 SKIP、Linux成功）。固定既存docker-fixture-02（同一commit・固定blob）を既存連続開発GUIで再利用。人工専用フォルダ、GPT/DeepSeek/GPT 3工程、承認済みCLI/ローカルイメージの隔離probe、終了コード0・標準出力10改行の独立測定、実ファイルSHA・レビュー読取・使用量照合を保存。ホスト直接実行・自動イメージ取得なし。Linux既存実Docker試験に正誤出力比較追加。Windows Docker・実AI・実GUIは未確認。自動修正受入は残る。正式9/12維持。Trading Lab変更なし。
+
+
+## H06 固定自動修正受入候補
+既存の隔離Python画面に固定人工NameError→AI修正→隔離再実行（2回、修正要求1回）を追加。既存の個別承認・隔離・予算を維持。出力・終了コード・ソースSHA・利用量台帳を照合し、限定受入証拠を保存する。Linux実Docker試験には模擬修正応答の往復を追加。実API・Windows実機未確認、CI確認前、配信変更なし。正式9/12維持。

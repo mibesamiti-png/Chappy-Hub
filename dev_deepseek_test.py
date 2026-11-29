@@ -700,6 +700,15 @@ print('isolated fixture OK')
             self.assertTrue(actual["passed"],actual);self.assertTrue(actual["code_executed"])
             (root/"sample-run.py").write_text("print(9)",encoding="utf-8")
             self.assertFalse(measure_development_objective(ws,job,execute_python=execute)["passed"])
+        from app.foundation_python import run_debug_loop,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK
+        from app.foundation_runtime import Runtime,Budget,Control
+        rt=Runtime(Store(Vault()),"debug-docker","",Budget(turns=2,requests=2,tools=2,early_done=False,interval=0),Control())
+        def repair(prompt):
+            self.assertIn("NameError",prompt);rt.before_request();rt.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+            return json.dumps({"source":"print(sum([2,3,5]))"})
+        result=run_debug_loop(rt,session,r,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,repair,lambda *_:True)
+        self.assertTrue(result["success"],result);self.assertEqual(len(result["records"]),2)
+        self.assertNotEqual(result["records"][0]["exit_code"],0);self.assertEqual(result["records"][1]["stdout"],"10\n")
 
 
 class IsolationGateTests(unittest.TestCase):
@@ -801,6 +810,23 @@ class DebugLoopTests(unittest.TestCase):
         self.assertIn("NameError",self.repairs[0]);self.assertEqual(len(self.approvals),3)
         self.assertEqual(self.runtime.data["requests"],1);self.assertEqual(self.runtime.data["tools"],2)
         self.assertEqual(len(self.runtime.data["debug_records"]),2)
+    def test_fixed_debug_receipt_rejects_unmeasured_or_unknown_usage(self):
+        from app.foundation_python import debug_acceptance_receipt,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_TASK
+        import hashlib
+        def record(src,n,code,out,err,match):
+            return dict(source=src,source_sha256=hashlib.sha256(src.encode()).hexdigest(),attempt=n,exit_code=code,
+                        stdout=out,stderr=err,reason="exit",expected_match=match)
+        rid="a"*32
+        run=dict(debug_records=[record(DEBUG_ACCEPTANCE_SOURCE,1,1,"","NameError",False),
+            record("print(sum([2,3,5]))",2,0,"10\n","",True)],debug_request_ids=[rid],
+            debug_acceptance_qualification={"qualified":True,"backend":"docker-linux","checks":[{"check":x,"passed":True} for x in ("uid/root/network","exception","timeout")]},
+            debug_provider="GPT",model="g",requests=1,usage_missing=0,input_tokens=2,output_tokens=3,state="completed",
+            debug_expected="10\n",debug_task=DEBUG_ACCEPTANCE_TASK,tools=2,turns=2)
+        ledger={rid:{"provider":"GPT","model":"g","state":"reported","usage":{"input_tokens":2,"output_tokens":3}}}
+        self.assertEqual(debug_acceptance_receipt(run,ledger)["status"],"PASS_LIMITED")
+        self.assertEqual(debug_acceptance_receipt(run,{})["status"],"NOT_VERIFIED")
+        run["debug_records"][1]["stdout"]="9\n"
+        self.assertEqual(debug_acceptance_receipt(run,ledger)["status"],"NOT_VERIFIED")
     def test_exit_zero_wrong_output_not_success(self):
         self.fixture([self.result(stdout="3\n"),self.result(stdout="5\n")],turns=2)
         result=self.run_loop()

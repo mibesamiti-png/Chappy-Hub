@@ -1563,7 +1563,8 @@ class IntegratedApp(FoundationApp):
         from pathlib import Path
         from tkinter import filedialog
         import shutil
-        from app.foundation_python import IsolatedPython,IsolationSession,run_debug_loop
+        from app.foundation_python import (IsolatedPython,IsolationSession,run_debug_loop,debug_acceptance_receipt,
+            DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK)
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
         d=tk.Toplevel(self.root);d.title("隔離Python・自動デバッグ候補");d.geometry("940x840")
         d.transient(self.root);d.grab_set()
@@ -1601,6 +1602,7 @@ class IntegratedApp(FoundationApp):
             for entry in settings_entries:entry.configure(state="disabled" if value else "normal")
             runbutton.configure(state="disabled" if value else "normal" if readiness() else "disabled")
             debugbutton.configure(state="disabled" if value else "normal" if readiness() else "disabled")
+            acceptancebutton.configure(state="disabled" if value else "normal" if readiness() else "disabled")
             verifybutton.configure(state="disabled" if value else "normal")
         gate=tk.StringVar(value="未検証：固定隔離検証を実行してください")
         ttk.Label(d,textvariable=gate).pack(anchor="w")
@@ -1610,7 +1612,7 @@ class IntegratedApp(FoundationApp):
         def invalidate(*_):
             qualification.invalidate();gate.set("設定変更：固定隔離検証が必要です")
             if not active.is_set():
-                runbutton.configure(state="disabled");debugbutton.configure(state="disabled")
+                runbutton.configure(state="disabled");debugbutton.configure(state="disabled");acceptancebutton.configure(state="disabled")
         docker.trace_add("write",invalidate);image.trace_add("write",invalidate)
         def render():
             if not d.winfo_exists():return
@@ -1665,12 +1667,13 @@ class IntegratedApp(FoundationApp):
                     results.append(result)
                 except Exception as e:results.append({"error":str(e) if isinstance(e,ProtocolError) else "隔離実行のローカル処理エラー"})
             threading.Thread(target=work,daemon=True).start()
-        def debug():
+        def debug(fixed=False):
             if active.is_set() or self.busy or self.scheduler.jobs:return
             runner=IsolatedPython(docker.get(),image.get())
             if not qualification.ready(runner):raise ProtocolError("固定隔離検証が未合格です")
             code=source.get("1.0","end-1c");want=expected.get("1.0","end-1c");goal=task.get()
-            count=int(attempts.get());name=provider.get()
+            count=2 if fixed else int(attempts.get());name=provider.get()
+            if fixed:code,want,goal=DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK
             if not 1<=count<=4 or not code.strip() or len(code)>12000 or len(want)>4000 or len(goal)>2000:
                 raise ProtocolError("コード12000文字、期待出力4000文字、目的2000文字、実行1～4回以内")
             if name=="GPT":
@@ -1689,7 +1692,12 @@ class IntegratedApp(FoundationApp):
             control=Control();stop.clear();control.stop=stop
             budget=Budget(turns=count,requests=count,tokens=30000,seconds=300,tools=count,interval=0,early_done=False)
             runtime=Runtime(self.store,"debug:"+uuid.uuid4().hex,"",budget,control,lambda k,v:self.events.put((k,v)))
-            runtime.data.update(provider="Debug",debug_provider=name,model=model);runtime.save()
+            runtime.data.update(provider="Debug",debug_provider=name,model=model)
+            if fixed:
+                import os
+                runtime.data.update(debug_acceptance_qualification=self.store.read().get("sandbox_last_qualification",{}),
+                    debug_acceptance_host_os=os.name,debug_request_ids=[])
+            runtime.save()
             def approve(action,detail):
                 event=threading.Event();answer=[]
                 approvals.append((name+" / "+action,detail,event,answer))
@@ -1701,6 +1709,7 @@ class IntegratedApp(FoundationApp):
                 nonlocal rid
                 runtime.before_request()
                 with self.ledger_lock:rid=self.ledger.begin(name,model)
+                if fixed:runtime.data["debug_request_ids"].append(rid);runtime.save()
             def report(response):
                 nonlocal rid
                 runtime.on_response(response)
@@ -1718,8 +1727,14 @@ class IntegratedApp(FoundationApp):
                         with self.ledger_lock:self.ledger.finish_unknown(rid)
                         rid=None
             def work():
-                try:results.append(run_debug_loop(runtime,qualification,runner,code,want,goal,repair,approve,
-                                                    notify=lambda rec:debug_records.append(rec)))
+                try:
+                    result=run_debug_loop(runtime,qualification,runner,code,want,goal,repair,approve,
+                                          notify=lambda rec:debug_records.append(rec))
+                    if fixed:
+                        with self.ledger_lock:_,rows=self.ledger._rows()
+                        receipt=debug_acceptance_receipt(runtime.data,rows)
+                        runtime.data["debug_acceptance"]=receipt;runtime.save();result["acceptance"]=receipt
+                    results.append(result)
                 except Exception as e:
                     saved=runtime.data.get("debug_records",[])
                     results.append({"run_id":runtime.id,"state":runtime.data["state"],
@@ -1742,6 +1757,7 @@ class IntegratedApp(FoundationApp):
         verifybutton=ttk.Button(bar,text="固定隔離検証",command=lambda:self.safe(verify));verifybutton.pack(side="left")
         runbutton=ttk.Button(bar,text="承認して隔離実行",state="disabled",command=lambda:self.safe(run));runbutton.pack(side="left")
         debugbutton=ttk.Button(bar,text="自動デバッグ",state="disabled",command=lambda:self.safe(debug));debugbutton.pack(side="left")
+        acceptancebutton=ttk.Button(bar,text="固定修正受入",state="disabled",command=lambda:self.safe(lambda:debug(True)));acceptancebutton.pack(side="left")
         ttk.Button(bar,text="停止",command=stop.set).pack(side="left")
         ttk.Button(bar,text="ログをコピー",command=copy).pack(side="left")
         ttk.Button(bar,text="修正版をコピー",command=copy_source).pack(side="left")

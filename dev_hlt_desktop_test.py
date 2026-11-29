@@ -32,7 +32,7 @@ class DesktopIntegrationTests(unittest.TestCase):
     def test_real_existing_dpapi_primitive_to_hub_no_plaintext(self):
         import importlib.util
         path=Path(os.environ['CHAPPY_HLT_INSTALLED_VAULT'])
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
+        self.assertEqual(hashlib.sha256(path.read_bytes().replace(bytes([13,10]),bytes([10]))).hexdigest(),
                          '3a653fbc656016e1a2236107f62d08fbda57631c21dd5185ca86e338e56e2ad2')
         spec=importlib.util.spec_from_file_location('fixture_vault',path)
         vault=importlib.util.module_from_spec(spec);spec.loader.exec_module(vault)

@@ -100,3 +100,68 @@ class CrossRepositoryTests(unittest.TestCase):
                 self.assertEqual(result["independent_review"],"UNVERIFIED")
                 self.assertEqual(result["scientific_evaluation"],"NOT_PERFORMED")
             finally:server.shutdown();worker.join(timeout=5)
+
+    def test_bound_run_uses_existing_scheduler_and_saved_terminal_without_replay(self):
+        import time
+        from unittest.mock import patch
+        from app.hlt_local import BoundRun,digest
+        from app.foundation_runtime import Scheduler
+        from app import gpt_collaboration_provider as gpt
+        root=Path(os.environ["CHAPPY_HLT_LAB"]).resolve()
+        sys.path[:0]=[str(root/"operations"),str(root/"tests")]
+        import runner_hlt_host as host
+        import runner_hlt_journal as lj
+        import test_runner_zip_synthetic_cycles as labtest
+        f=labtest.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp();self.addCleanup(f.doCleanups)
+        pairid="e"*32;sid=f.session["session_id"];key=b"z"*32
+        now=lambda:f.now
+        lj.provision(f.root,pairid,sid,40)
+        cancel=threading.Event()
+        lab=host.LocalCycleHost(f.root,f.s,key=key,pairing_id=pairid,session_id=sid,now=now,
+            pairing_valid=lambda:True,execution_allowed=lambda _:f.allow,context_allowed=lambda _:f.allow,
+            execution_lock=f.lock,cancel=cancel,app_version="0.8.50")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+        server=lab.listener(port)
+        worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        store=Store(Vault());p=Pairing(port,pairid,sid,key)
+        store.change(lambda s:s.update(projects={"fixture":{"root":str(f.root)}}))
+        roles={stage:dict(provider="GPT",model="fixture-model") for stage in STAGES}
+        identity={"GPT":"d"*64}
+        binding=SavedProjectBinding.provision(store,"fixture",p,issued=101,deadline=600,
+            max_ticks=40,max_decisions=10,tokens=30000,roles=roles,approved=True,
+            provider_identity=identity)
+        scheduler=Scheduler()
+        ledger=Ledger(Vault());calls=[]
+        def infer(_session,prompt,**_kw):
+            context=json.loads(prompt.split("\n")[-1])
+            q={k:context[k] for k in ("cycle","stage","context")}
+            q["request_sha256"]=digest(q["context"])
+            calls.append(q["stage"])
+            value=f.answer({"request":q})["payload"]
+            return {"output":[{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":json.dumps(value)}]}],
+                "usage":{"input_tokens":7,"output_tokens":3}}
+        service=BoundRun(binding,scheduler,ledger,threading.RLock(),vault=Vault(),
+            catalog=[{"slug":"fixture-model"}],deepseek_key=None,
+            current_identity=lambda _:identity,now=now)
+        with patch.object(gpt,"ensure_session",return_value=object()),\
+             patch.object(gpt,"text_request",side_effect=lambda model,messages,catalog:messages[-1]["content"]),\
+             patch.object(gpt,"infer_once",side_effect=infer):
+            rid=service.submit()
+            end=time.monotonic()+15
+            while rid in scheduler.jobs and time.monotonic()<end:time.sleep(.01)
+        self.assertNotIn(rid,scheduler.jobs)
+        saved=store.read()["runs"][rid]
+        self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
+        self.assertEqual(saved["hlt_terminal"]["reason"],"EVALUATOR_STOP")
+        self.assertEqual(len(calls),8)
+        self.assertEqual(f.computations,1)
+        self.assertEqual(saved["requests"],8)
+        self.assertEqual(len(store.read()["hlt_sessions"][sid]["ticks"]),18)
+        # A duplicate submit cannot create a new run or a new model attempt.
+        with self.assertRaises(ValueError):service.submit()
+        self.assertEqual(len(calls),8)

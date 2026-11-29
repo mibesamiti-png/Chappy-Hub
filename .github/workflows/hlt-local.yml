@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
         if: runner.os == 'Windows'
         with:
-          ref: '8ddf6b7eb2984acbe80f6ac1a67f4f6df3f435d9'
+          ref: '58af2a8ab94a295d3acbdb9416abf579c2df5bc3'
           path: .hub-rev34-source
           persist-credentials: false
 

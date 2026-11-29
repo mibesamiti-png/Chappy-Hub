@@ -621,6 +621,64 @@ class FoundationTests(unittest.TestCase):
             self.assertEqual(call.call_count,1)
             self.assertEqual(list(ledger.totals().values())[0]["requests"],1)
 
+
+    def test_memory_automatic_selection_exact_source_not_similar_history(self):
+        from app.foundation_store import LocalKnowledge,LocalFailure,select_memory_for_source
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}},
+                       "other":{"settings":{"project":"elsewhere"}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        older={**fact,"run_id":"c"*32,"result_sha256":"d"*64,"value":0}
+        other_result={**fact,"result_sha256":"e"*64,"value":2}
+        other_field={**fact,"field":"complete_bars","unit":"bars","value":1}
+        ident,old,other,bar=k.capture(lambda *a:[fact,older,other_result,other_field])
+        def adapter(state,project,rid):
+            return [deepcopy(x) for x in (fact,older,other_result,other_field) if x["run_id"]==rid]
+        revs={x["id"]:x["history"][-1]["sha256"] for x in k.inspect(adapter)}
+        lesson=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=revs[ident],
+                                            value=0,unit="minutes")["id"]
+        f.record_synthetic_mismatch(adapter,knowledge_id=old,expected_revision=revs[old],
+                                     value=4,unit="minutes")
+        args={"account":"account","project":self.pid,"conversation":"chat","run_id":"a"*32,
+              "result_sha256":"b"*64,"fields":["tail_minutes","complete_bars","missing"]}
+        before=self.store.read();calls=[]
+        def counted(*a):
+            calls.append(a[2]);return adapter(*a)
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            out=select_memory_for_source(self.store,counted,**args)
+            self.assertEqual(load.call_count,1)
+        self.assertEqual(calls,["a"*32])
+        self.assertEqual([x["id"] for x in out["evidence"]],[ident,bar])
+        self.assertEqual(out["unknown"],[{"field":"missing","reason":"NOT_FOUND"}])
+        self.assertEqual([x["id"] for x in out["failures"]],[lesson])
+        self.assertEqual(out["failure_total"],1)
+        self.assertFalse(out["failure_truncated"])
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(self.store.read(),before)
+        for bad in ({"fields":["tail_minutes"]*2},{"fields":["invalid field"]},{"run_id":"*"},
+                    {"result_sha256":"invalid"},{"fields":[]},{"fields":["f%d"%i for i in range(9)]}):
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_SELECTION_FORMAT"):
+                select_memory_for_source(self.store,adapter,**{**args,**bad})
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_SCOPE"):
+            select_memory_for_source(self.store,adapter,**{**args,"conversation":"other"})
+        stale=select_memory_for_source(self.store,lambda *a:[other_field],**args)
+        self.assertEqual([x["id"] for x in stale["evidence"]],[bar])
+        self.assertEqual(stale["failures"],[])
+        self.assertEqual(stale["unknown"][0]["reason"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        for value in range(10,19):
+            f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=revs[ident],
+                                         value=value,unit="minutes")
+        limited=select_memory_for_source(self.store,adapter,**args)
+        self.assertEqual(limited["failure_total"],10)
+        self.assertEqual(len(limited["failures"]),8)
+        self.assertTrue(limited["failure_truncated"])
+        k.disable(ident,revs[ident])
+        disabled=select_memory_for_source(self.store,adapter,**args)
+        self.assertEqual(disabled["failures"],[])
+        self.assertEqual(disabled["unknown"][0]["reason"],"DISABLED")
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

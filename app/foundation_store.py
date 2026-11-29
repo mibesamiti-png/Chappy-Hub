@@ -196,6 +196,46 @@ class LocalKnowledge:
         return {"items":matches[:limit],"total":len(matches),"truncated":len(matches)>limit}
 
 
+    def compare_claim(self, source_adapter, *, knowledge_id, expected_revision, field, value, unit):
+        """M5: compare one typed claim to one currently validated saved fact.
+
+        Only a trusted local adapter can validate the source. A match verifies
+        this value/unit/field, not the AI, method, interpretation or permission.
+        No write, retry, computation, model call or automatic claim correction.
+        """
+        from app.siwc_protocol import ProtocolError
+        import re
+        if (not self._hex(knowledge_id) or not self._hex(expected_revision)
+                or type(field) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",field) is None
+                or type(value) is not int or not 0<=value<=2**63-1
+                or type(unit) is not str or unit not in ("bars","minutes","synthetic_volume_units")):
+            raise ProtocolError("CLAIM_FORMAT")
+        result={"status":"UNKNOWN","reason":"EVIDENCE_NOT_FOUND",
+                "claim":{"field":field,"value":value,"unit":unit},
+                "knowledge_id":knowledge_id,"expected_revision":expected_revision,
+                "observed":None,"classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
+                "authority":"NOT_ESTABLISHED","interpretation":"NOT_VERIFIED"}
+        state=self.store.read()
+        row=next((x for x in self._inspect(state,source_adapter) if x["id"]==knowledge_id),None)
+        if row is None:return result
+        last=row["history"][-1]
+        if last["sha256"]!=expected_revision:
+            result["reason"]="STALE_REVISION";return result
+        if row["verification"]!="RECEIPT_BOUND":
+            result["reason"]=row["verification"];return result
+        fact=last["fact"]
+        if field!=fact["field"]:
+            result["reason"]="FIELD_MISMATCH";return result
+        result["observed"]=deepcopy(fact)
+        if unit!=fact["unit"]:
+            result.update(status="UNIT_MISMATCH",reason="DIFFERENT_UNITS")
+        elif value!=fact["value"]:
+            result.update(status="VALUE_MISMATCH",reason="DIFFERENT_VALUES")
+        else:
+            result.update(status="MATCH",reason="EXACT_TYPED_VALUE")
+        return result
+
+
 class LocalFailure:
     """M3 typed mismatch lessons. Initial source: synthetic assertion only.
 
@@ -394,3 +434,47 @@ class LocalPolicy:
                     out.append({"history":history,"classification":"LOCAL_ONLY",
                         "authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED"})
         return out
+
+
+def preview_memory_context(store, source_adapter, *, account, project, conversation, knowledge_ids):
+    """M6 initial local preview; no provider transport or permission grant.
+
+    Explicit IDs only. Existing account conversation must point to project.
+    Project evidence stays local; inferred policy is never an owner directive.
+    One snapshot, no arbitrary text, no external output or automatic lookup.
+    """
+    from app.siwc_protocol import ProtocolError
+    if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
+            or type(knowledge_ids) is not list or len(knowledge_ids)>8
+            or any(not LocalKnowledge._hex(x) for x in knowledge_ids)
+            or len(set(knowledge_ids))!=len(knowledge_ids)):
+        raise ProtocolError("MEMORY_CONTEXT_FORMAT")
+    state=store.read()
+    books=state.get("books",{})
+    chats=books.get(account,{}) if type(books) is dict else {}
+    chat=chats.get(conversation) if type(chats) is dict else None
+    settings=chat.get("settings") if type(chat) is dict else None
+    if (type(settings) is not dict or chat.get("deleted") or settings.get("project")!=project
+            or project not in state.get("projects",{})):
+        raise ProtocolError("MEMORY_CONTEXT_SCOPE")
+    k=LocalKnowledge(store,project)
+    rows={x["id"]:x for x in k._inspect(state,source_adapter)}
+    evidence=[];unknown=[]
+    for ident in knowledge_ids:
+        row=rows.get(ident)
+        if row is None or row["verification"]!="RECEIPT_BOUND":
+            unknown.append({"id":ident,"reason":row["verification"] if row else "NOT_FOUND"})
+        else:
+            last=row["history"][-1]
+            evidence.append({"id":ident,"revision":last["sha256"],"fact":deepcopy(last["fact"])})
+    p=LocalPolicy(store,account,project);policies=p._rows(state)
+    owner=[];inferred=[]
+    for key in sorted(p.OPTIONS):
+        for origin,target in (("OWNER_SELECTION",owner),("INFERRED_SUGGESTION",inferred)):
+            history=p._history(policies,key,origin)
+            if history and history[-1]["status"]=="ACTIVE":
+                target.append({"key":key,"value":history[-1]["value"],"revision":history[-1]["sha256"]})
+    return {"classification":"LOCAL_PREVIEW_ONLY","authority":"NOT_ESTABLISHED",
+            "external_egress":"NOT_AUTHORIZED","provider":None,
+            "evidence":evidence,"unknown":unknown,"owner_preferences":owner,
+            "inferred_suggestions":inferred}

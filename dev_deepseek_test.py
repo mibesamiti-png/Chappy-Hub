@@ -725,3 +725,23 @@ class IsolationGateTests(unittest.TestCase):
         runner.run.side_effect=ProtocolError("cleanup unknown")
         with self.assertRaises(ProtocolError):session.execute(runner,"print(1)")
         self.assertFalse(session.ready(runner))
+
+
+class LocalValidationRunnerTests(unittest.TestCase):
+    def test_package_identity_and_test_files(self):
+        from local_validation import source_identity,SUITES
+        from build_integrated_package import package_names
+        data=source_identity()
+        self.assertEqual(len(data["package_sha256"]),64)
+        for name in SUITES:self.assertIn(name+".py",package_names())
+        self.assertIn("run_local_validation.cmd",package_names())
+    def test_clean_environment_and_explicit_legacy_exclusions(self):
+        import os
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from local_validation import clean_env,LEGACY_ONLY
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"DEEPSEEK_API_KEY":"fixture-secret","GITHUB_TOKEN":"fixture-secret","CHAPPY_DOCKER_TEST_IMAGE":"unapproved"}):
+            env=clean_env(Path(tmp))
+            self.assertNotIn("DEEPSEEK_API_KEY",env);self.assertNotIn("GITHUB_TOKEN",env)
+            self.assertNotIn("CHAPPY_DOCKER_TEST_IMAGE",env)
+            self.assertEqual(len(LEGACY_ONLY),2)

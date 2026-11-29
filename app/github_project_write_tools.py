@@ -194,3 +194,9 @@ def fetch_batch_plan(token,owner,repo,branch,path,*,reader=rest_json):
     from app.ai_collaboration import validate_batch_plan
     return {"repository":owner+"/"+repo,"branch":branch,"commit":commit,"path":path,
             "blob_sha":data["sha"],"plan":validate_batch_plan(text)}
+
+
+def valid_github_token(value):
+    # Do not guess token prefixes; support GitHub PAT variants without whitespace.
+    return isinstance(value,str) and 1<=len(value)<=512 and all(33<=ord(c)<=126 for c in value)
+

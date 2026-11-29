@@ -1048,7 +1048,7 @@ class BatchWriteEvidenceTests(unittest.TestCase):
             (root/"out.txt").write_bytes(b"changed")
             self.assertIsNone(observed_development_write(ws,j,[event]))
     def test_token_value_validation(self):
-        from app.integrated_ui import valid_github_token
+        from app.github_project_write_tools import valid_github_token
         for bad in (None,"","with space","line\nbreak","\x00","日本語","x"*513):
             self.assertFalse(valid_github_token(bad))
         self.assertTrue(valid_github_token("github_pat_fixture"))

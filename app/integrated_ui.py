@@ -11,6 +11,7 @@ from tkinter import ttk,messagebox,simpledialog
 from dataclasses import asdict
 from app.foundation_ui import FoundationApp,ROOT
 from app.foundation_conversations import readable_details,readable_message
+from app.github_project_write_tools import valid_github_token
 from app.foundation_runtime import Budget,Control,Runtime
 from app.foundation_projects import Workspace,LocalTools
 from app.siwc_protocol import ProtocolError
@@ -22,10 +23,6 @@ from app.gpt_collaboration_provider import GPTProvider
 from app import integrated_update
 from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
-
-def valid_github_token(value):
-    # Do not guess token prefixes; support GitHub PAT variants without whitespace.
-    return isinstance(value,str) and 1<=len(value)<=512 and all(33<=ord(c)<=126 for c in value)
 
 def chat_provider(chat):
     # Legacy GPT conversations have no provider attribute. Unknown providers

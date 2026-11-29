@@ -132,6 +132,139 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(store.read()['hlt_stop_observations'][pair.session_id]['state'],'UNKNOWN')
         self.assertTrue(b.snapshot()['revoked'])
 
+
+    @unittest.skipUnless(os.name=="nt" and os.environ.get("CHAPPY_HUB_REV33_SOURCE"),
+                         "requires pinned Rev33 checkout and Windows DPAPI")
+    def test_rev33_rev34_real_dpapi_memory_update_and_process_reopen(self):
+        import shutil
+        import subprocess
+        import sys
+        from app import integrated_update as u
+        previous=Path(os.environ["CHAPPY_HUB_REV33_SOURCE"]).resolve()
+        def git_bytes(root,*args):
+            return subprocess.check_output(["git","-C",str(root),*args],timeout=30)
+        self.assertEqual(git_bytes(previous,"rev-parse","HEAD").decode().strip(),
+                         "cc53b443fb3e97fbf63c118bc97f55d8ab4fca03")
+        raw=(ROOT/"integrated-update-manifest.json").read_bytes()
+        manifest=u.validate(json.loads(raw))
+        self.assertEqual(manifest["revision"],34)
+        self.assertEqual(manifest["commit"],"8ddf6b7eb2984acbe80f6ac1a67f4f6df3f435d9")
+        files={n:git_bytes(ROOT,"show","HEAD:"+n) for n in u.UPDATE_FILES}
+        old={n:git_bytes(previous,"show","HEAD:"+n) for n in u.UPDATE_FILES}
+        self.assertEqual({n:hashlib.sha256(b).hexdigest() for n,b in files.items()},manifest["files"])
+        def reader(url,limit):
+            if url==u.MANIFEST_URL:return raw
+            return files[url.split("/"+manifest["commit"]+"/",1)[1]]
+        seed=r"""
+import json
+from pathlib import Path
+from dev_siwc_live_probe import WindowsVault
+from app.foundation_store import Store,LocalKnowledge,LocalFailure,LocalPolicy
+from app.foundation_conversations import ConversationBook
+from app.foundation_projects import register_project
+from app.foundation_runtime import Runtime,Budget,Control
+from app.siwc_protocol import ProtocolError
+v=WindowsVault();v.path=Path("data/memory-fixture.dpapi").resolve()
+v.save({"host_id":"fixture-host","session":None})
+s=Store(v);pid=register_project(s,Path("project").resolve(),"fixture-project")
+b=ConversationBook(v,"fixture-account");cid=b.create("fixture-chat")
+b.update(cid,settings={"project":pid})
+b.commit(cid,"fixture-private-question","fixture-private-answer")
+k=LocalKnowledge(s,pid)
+fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+      "result_sha256":"b"*64,"field":"separate_tail_minutes","value":4,"unit":"minutes"}
+other={**fact,"field":"separate_complete_bars","unit":"bars","value":2}
+ids=k.capture(lambda *_:[fact,other])
+adapter=lambda *_:[fact,other]
+rev={x["id"]:x["history"][-1]["sha256"] for x in k.inspect(adapter)}
+failure=LocalFailure(s,pid).record_synthetic_mismatch(adapter,knowledge_id=ids[0],
+         expected_revision=rev[ids[0]],value=0,unit="minutes")["id"]
+k.disable(ids[1],rev[ids[1]])
+p=LocalPolicy(s,"fixture-account",pid)
+owner=p.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+p.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+opt=p.record_owner_selection("optimization_style","MEASURE_FIRST",expected_revision=None)
+p.disable("optimization_style","OWNER_SELECTION",expected_revision=opt)
+r=Runtime(s,cid,pid,Budget(),Control())
+r.data.update(state="stopped",phase="checkpoint",last_answer="fixture-last-answer");r.save()
+s.save_draft("fixture-account",cid,"fixture-private-draft")
+print(json.dumps({"pid":pid,"cid":cid,"ids":ids,"failure":failure,"owner":owner,"run":r.id}))
+"""
+        verify=r"""
+import json,sys
+from pathlib import Path
+from dev_siwc_live_probe import WindowsVault
+from app.foundation_store import Store,LocalKnowledge,LocalFailure,LocalPolicy,owner_policy_packet
+from app.foundation_conversations import ConversationBook
+from app.foundation_runtime import local_run_memory
+from app.siwc_protocol import ProtocolError
+meta=json.loads(sys.argv[1]);v=WindowsVault();v.path=Path("data/memory-fixture.dpapi").resolve()
+s=Store(v);before=s.read();pid=meta["pid"];cid=meta["cid"]
+fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+      "result_sha256":"b"*64,"field":"separate_tail_minutes","value":4,"unit":"minutes"}
+other={**fact,"field":"separate_complete_bars","unit":"bars","value":2}
+adapter=lambda *_:[fact,other]
+rows={x["id"]:x for x in LocalKnowledge(s,pid).inspect(adapter)}
+assert rows[meta["ids"][0]]["verification"]=="RECEIPT_BOUND"
+assert rows[meta["ids"][1]]["verification"]=="DISABLED"
+f=LocalFailure(s,pid).inspect(adapter)
+assert len(f)==1 and f[0]["id"]==meta["failure"] and f[0]["verification"]=="RECEIPT_BOUND_MISMATCH"
+p=LocalPolicy(s,"fixture-account",pid).inspect()
+assert len(p)==3 and any(x["history"][-1]["status"]=="DISABLED" for x in p)
+packet=json.loads(owner_policy_packet(s,account="fixture-account",project=pid,
+    conversation=cid,revisions={"development_priority":meta["owner"]}))
+assert packet["preferences"]=={"development_priority":"COMPLETE_FIRST"}
+assert packet["classification"]=="UNTRUSTED_DATA_NOT_AUTHORITY"
+assert ConversationBook(v,"fixture-account").history(cid)[0]["content"]=="fixture-private-question"
+assert s.read()["drafts"]["fixture-account"][cid]=="fixture-private-draft"
+view=local_run_memory(s,meta["run"],project=pid,conversation=cid)
+assert view["last_judgment"]["text"]=="fixture-last-answer" and view["authority"]=="NOT_ESTABLISHED"
+assert s.read()==before
+print("REOPEN_OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"installed"
+            shutil.copytree(previous,root,ignore=shutil.ignore_patterns(".git","__pycache__"))
+            (root/"project").mkdir()
+            for n,b in old.items():(root/n).write_bytes(b)
+            (root/u.VERSION).write_text("33")
+            env=dict(os.environ,LOCALAPPDATA=str(Path(tmp)/"isolated-localappdata"))
+            def child(script,*args):
+                return subprocess.check_output([sys.executable,"-c",script,*args],cwd=root,
+                                               env=env,timeout=45,text=True).strip()
+            meta=child(seed)
+            parsed=json.loads(meta)
+            vault=root/"data/memory-fixture.dpapi";cipher=vault.read_bytes()
+            self.assertNotIn(b"fixture-private-question",cipher)
+            self.assertNotIn(b"COMPLETE_FIRST",cipher)
+            self.assertEqual(child(verify,meta),"REOPEN_OK")
+            self.assertEqual(vault.read_bytes(),cipher)
+            from hub_update_transaction import atomic_write
+            writes=[]
+            def interrupt(path,data):
+                atomic_write(path,data);writes.append(path)
+                if len(writes)==3:raise KeyboardInterrupt("synthetic interrupted update")
+            digest=hashlib.sha256(raw).hexdigest()
+            with self.assertRaises(KeyboardInterrupt):
+                u.apply(root,digest,reader=reader,writer=interrupt)
+            self.assertTrue((root/u.PENDING).exists())
+            self.assertTrue(u.recover(root))
+            self.assertEqual((root/u.VERSION).read_text().strip(),"33")
+            self.assertEqual({n:(root/n).read_bytes() for n in u.UPDATE_FILES},old)
+            self.assertEqual(vault.read_bytes(),cipher)
+            self.assertEqual(child(verify,meta),"REOPEN_OK")
+            self.assertTrue(u.apply(root,digest,reader=reader))
+            self.assertEqual((root/u.VERSION).read_text().strip(),"34")
+            self.assertEqual({n:(root/n).read_bytes() for n in u.UPDATE_FILES},files)
+            self.assertEqual(vault.read_bytes(),cipher)
+            self.assertEqual(child(verify,meta),"REOPEN_OK")
+            self.assertEqual(vault.read_bytes(),cipher)
+            self.assertFalse(u.apply(root,digest,reader=reader))
+            self.assertEqual(vault.read_bytes(),cipher)
+            self.assertFalse((root/u.PENDING).exists())
+            # Independent fresh process used for each reopen, not a mock Vault.
+            self.assertEqual(len(parsed["ids"]),2)
+
     def test_rev22_updater_accepts_embedded_hlt_and_recovers_interruption(self):
         from app import integrated_update as u
         # Keep the old deployed updater contract, including its exact 21-file list.

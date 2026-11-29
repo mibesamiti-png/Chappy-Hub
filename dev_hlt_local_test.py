@@ -362,3 +362,18 @@ class SavedProjectTests(unittest.TestCase):
         with self.assertRaises(HLTError):svc.submit()
         current[0]={"GPT":"a"*64};svc.stop_local()
         self.assertFalse(svc.authorized())
+
+
+class RealPlanRegressionTests(unittest.TestCase):
+    def test_no_proposal_explanation_is_rejected_before_lab_mutation(self):
+        from app.hlt_local import validate_provider_payload,HLTError
+        template=dict(schema=1,request_id='a'*64,kind='no_proposal',data_scope='NONE',
+            question='',novelty='',method='',expected_evidence='',stop_condition='',
+            budget_minutes=0,max_tests=0,prior_tasks=[])
+        observed=dict(template,stop_condition='Stop: the budget permits no tests, and no prior evaluation is available to support a conclusion about the fixed four-/six-minute session-boundary fixture.')
+        with self.assertRaisesRegex(HLTError,'HLT_PROVIDER_NO_PROPOSAL'):
+            validate_provider_payload(observed,template)
+        validate_provider_payload(template,template)
+        nested=dict(schema=1,proposal=observed)
+        with self.assertRaisesRegex(HLTError,'HLT_PROVIDER_NO_PROPOSAL'):
+            validate_provider_payload(nested,dict(schema=1,proposal=template))

@@ -855,3 +855,39 @@ class MemorySourceRouter:
                for row in rows):
             raise ProtocolError("MEMORY_SOURCE_SCOPE")
         return rows
+
+
+def applicable_failure_memory(state, project, source_adapter, *, source, result_sha256,
+                              observed, claims, exclude_run_id=None):
+    """Local recurrence check, never a prompt or grant.
+
+    Match a historical active lesson only after independently validating its
+    old receipt, identical result hash, and the current measured field/value/unit.
+    Do not generalize across results, sources, projects or changed evidence.
+    """
+    from app.siwc_protocol import ProtocolError
+    if source not in (HLT_MEMORY_SOURCE,GRID_MEMORY_SOURCE) or not LocalKnowledge._hex(result_sha256):
+        raise ProtocolError("MEMORY_RECURRENCE_SCOPE")
+    k=LocalKnowledge(None,project);f=LocalFailure(None,project)
+    by_field={c["field"]:c for c in claims}
+    candidates=[]
+    for key,row in f._rows(state).items():
+        e=f._validate(row,key);fact=e["observed"];field=fact["field"]
+        if (row["disabled"] is None and fact["source"]==source
+                and fact["result_sha256"]==result_sha256 and fact["run_id"]!=exclude_run_id
+                and observed.get(field)=={"value":fact["value"],"unit":fact["unit"]}
+                and field in by_field):
+            candidates.append(key)
+    ids=sorted({f._rows(state)[key]["event"]["knowledge_id"] for key in candidates})
+    knowledge={x["id"]:x for x in k._inspect(state,source_adapter,selected=ids)}
+    verified=[x for x in f._inspect(state,knowledge,sorted(candidates))
+              if x["verification"]=="RECEIPT_BOUND_MISMATCH"]
+    repeated=set();applicable=set()
+    for row in verified:
+        e=row["record"]["event"];field=e["observed"]["field"]
+        applicable.add(field)
+        if by_field[field]["value"]==e["asserted_value"] and by_field[field]["unit"]==e["asserted_unit"]:
+            repeated.add(field)
+    return {"applicable_fields":sorted(applicable),"repeated_fields":sorted(repeated),
+            "applicable_lessons":len(verified),"classification":"LOCAL_ONLY",
+            "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}

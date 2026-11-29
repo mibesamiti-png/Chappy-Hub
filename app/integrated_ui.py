@@ -1564,7 +1564,7 @@ class IntegratedApp(FoundationApp):
         from tkinter import filedialog
         import shutil
         from app.foundation_python import (IsolatedPython,IsolationSession,run_debug_loop,debug_acceptance_receipt,
-            DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK)
+            DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,FixedDebugApproval)
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
         d=tk.Toplevel(self.root);d.title("隔離Python・自動デバッグ候補");d.geometry("940x840")
         d.transient(self.root);d.grab_set()
@@ -1683,20 +1683,21 @@ class IntegratedApp(FoundationApp):
                 if not self.deepseek_key:raise ProtocolError("DeepSeek APIキーを設定してください")
                 model=self.dsmodel.get() if self.dsmodel.get() in MODELS else MODELS[0]
             else:raise ProtocolError("修正担当が不正です")
-            if not self.approve_dialog("有限自動デバッグ",{"provider":name,"model":model,
+            if not self.approve_dialog("固定人工試験・一括承認" if fixed else "有限自動デバッグ",{"provider":name,"model":model,
                     "max_attempts":count,"max_repair_requests":count-1,"max_seconds":300,
                     "source":code,"expected_stdout":want,"task":goal,
-                    "note":"各AI送信・各隔離実行を確認します。DeepSeekは有料。元ファイルには書き込みません。"}):return
+                    "note":("この1回のみ固定人工コード2実行・修正API1回を一括承認。修正は単一print算術式に限定。DeepSeekは有料。停止可能。" if fixed else
+                            "各AI送信・各隔離実行を確認します。DeepSeekは有料。元ファイルには書き込みません。")}):return
             d.grab_set()
             import uuid
             control=Control();stop.clear();control.stop=stop
-            budget=Budget(turns=count,requests=count,tokens=30000,seconds=300,tools=count,interval=0,early_done=False)
+            budget=Budget(turns=count,requests=1 if fixed else count,tokens=30000,seconds=300,tools=count,interval=0,early_done=False)
             runtime=Runtime(self.store,"debug:"+uuid.uuid4().hex,"",budget,control,lambda k,v:self.events.put((k,v)))
             runtime.data.update(provider="Debug",debug_provider=name,model=model)
             if fixed:
                 import os
                 runtime.data.update(debug_acceptance_qualification=self.store.read().get("sandbox_last_qualification",{}),
-                    debug_acceptance_host_os=os.name,debug_request_ids=[])
+                    debug_acceptance_host_os=os.name,debug_request_ids=[],fixed_debug_approved_actions=[])
             runtime.save()
             def approve(action,detail):
                 event=threading.Event();answer=[]
@@ -1726,9 +1727,10 @@ class IntegratedApp(FoundationApp):
                     if rid is not None:
                         with self.ledger_lock:self.ledger.finish_unknown(rid)
                         rid=None
+            fixed_approval=FixedDebugApproval(runtime,qualification,runner) if fixed else None
             def work():
                 try:
-                    result=run_debug_loop(runtime,qualification,runner,code,want,goal,repair,approve,
+                    result=run_debug_loop(runtime,qualification,runner,code,want,goal,repair,fixed_approval if fixed else approve,
                                           notify=lambda rec:debug_records.append(rec))
                     if fixed:
                         with self.ledger_lock:_,rows=self.ledger._rows()

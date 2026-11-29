@@ -810,6 +810,34 @@ class DebugLoopTests(unittest.TestCase):
         self.assertIn("NameError",self.repairs[0]);self.assertEqual(len(self.approvals),3)
         self.assertEqual(self.runtime.data["requests"],1);self.assertEqual(self.runtime.data["tools"],2)
         self.assertEqual(len(self.runtime.data["debug_records"]),2)
+    def test_fixed_debug_approval_scope_and_stop(self):
+        from app.foundation_python import FixedDebugApproval, fixed_repair_allowed,run_debug_loop,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK
+        self.fixture([self.result(stderr="NameError: missing_value",code=1),self.result(stdout="10\n")],turns=2)
+        gate=FixedDebugApproval(self.runtime,self.session,self.runner)
+        self.assertFalse(gate("AI修正送信",{"prompt":"not authorized"}))
+        def fix(prompt):
+            self.runtime.before_request();self.runtime.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+            return json.dumps({"source":"print(sum([2,3,5]))"})
+        result=run_debug_loop(self.runtime,self.session,self.runner,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,fix,gate)
+        self.assertTrue(result["success"]);self.assertEqual(len(gate.actions),3)
+        self.assertFalse(gate("隔離実行",{}))
+        for bad in ("print(10)","import os;print(2+3+5)","print(sum([2,3,6]))","print(sum([2,3,5]),file=x)","print(eval('2+3+5'))"):
+            self.assertFalse(fixed_repair_allowed(bad))
+        self.assertTrue(fixed_repair_allowed("print(5+3+2)"))
+        self.assertTrue(fixed_repair_allowed("print(sum((2,3,5)))"))
+        self.runtime.control.stop.set()
+        self.assertFalse(FixedDebugApproval(self.runtime,self.session,self.runner)("隔離実行",{}))
+    def test_fixed_debug_approval_refuses_unscoped_repair(self):
+        from app.foundation_python import FixedDebugApproval,run_debug_loop,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK
+        from app.siwc_protocol import ProtocolError
+        self.fixture([self.result(stderr="NameError",code=1)],turns=2)
+        gate=FixedDebugApproval(self.runtime,self.session,self.runner)
+        def fix(prompt):
+            self.runtime.before_request();self.runtime.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+            return json.dumps({"source":"import os;print(10)"})
+        with self.assertRaises(ProtocolError):
+            run_debug_loop(self.runtime,self.session,self.runner,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,fix,gate)
+        self.assertEqual(len(self.runs),1);self.assertEqual(len(gate.actions),2)
     def test_fixed_debug_receipt_rejects_unmeasured_or_unknown_usage(self):
         from app.foundation_python import debug_acceptance_receipt,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_TASK
         import hashlib

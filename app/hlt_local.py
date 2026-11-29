@@ -222,7 +222,11 @@ class Client:
             require(self.allowed(op) is True,"HLT_AUTHORITY")
             response=validate_response(self.transport(p.port,raw),p.key,req,p.app)
             require(self.allowed(op) is True,"HLT_AUTHORITY")
-            if op=="tick":require(self.record_receipt(seq,digest(req),response) is True,"HLT_SAVE_RECEIPT")
+            # A signed rejection/stop may be emitted before a claim or after
+            # authority loss; authentication alone is not a saved receipt.
+            # Keep the intent unresolved until a read-only FOUND confirms it.
+            if op=="tick" and response["state"] in ("NEED_DECISION","SAVED","COMPLETE"):
+                require(self.record_receipt(seq,digest(req),response) is True,"HLT_SAVE_RECEIPT")
             return response
         finally:self._lock.release()
 

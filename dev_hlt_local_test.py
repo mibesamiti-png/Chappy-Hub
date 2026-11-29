@@ -209,3 +209,16 @@ class JournalTests(unittest.TestCase):
     def test_missing_local_journal_is_not_created(self):
         self.open_store().change(lambda s:s.pop("hlt_sessions"))
         with self.assertRaises(HLTError):self.reopen()
+
+    def test_signed_stop_observation_is_not_a_saved_receipt(self):
+        def blocked(port,raw):
+            req=verify(raw,KEY,REQ_KEYS)
+            return reply(req,{"state":"STOPPED","reason":"AUTHORITY_INACTIVE","completed_cycles":None})
+        c=Client(self.pair,allowed=lambda _:True,record_intent=self.j.record_intent,
+            record_receipt=self.j.record_receipt,transport=blocked,now=lambda:NOW)
+        self.assertEqual(c.call("tick",{"response":None},seq=1)["state"],"STOPPED")
+        j=self.reopen()
+        self.assertIsNotNone(j.pending())
+        self.assertEqual(j.reconcile(self.client(j)),"NOT_FOUND")
+        with self.assertRaises(HLTError):j.next_seq()
+        self.assertEqual(self.lab.ticks,0)

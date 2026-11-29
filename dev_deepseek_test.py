@@ -196,3 +196,69 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             new.state["books"]["a"]["chat"]["name"]="new"
             self.assertFalse(initialize_history(old,new))
             self.assertEqual(new.state["books"]["a"]["chat"]["name"],"new")
+
+
+@unittest.skipUnless(__import__("os").name=="nt","Integrated Windows GUI smoke")
+class IntegratedGuiTests(unittest.TestCase):
+    def test_provider_filter_and_model_selection_preserve_drafts(self):
+        import tkinter as tk
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from dev_foundation_test import Vault
+        from app.foundation_conversations import ConversationBook
+        from app.integrated_ui import IntegratedApp
+        with TemporaryDirectory() as tmp:
+            root=tk.Tk();root.withdraw()
+            try:
+                v=Vault();v.path=Path(tmp)/"account.dpapi"
+                h=Vault()
+                def fake_vault(app,name):
+                    vault=Vault();vault.path=Path(tmp)/name;return vault
+                with patch.object(IntegratedApp,"_vault",fake_vault):
+                    app=IntegratedApp(root,v,h)
+                root.update()
+                app.catalog=[{"slug":"gpt-a","display_name":"GPT A"},{"slug":"gpt-b","display_name":"GPT B"}]
+                app.model["values"]=["GPT A","GPT B"]
+                app.book=ConversationBook(h,"fixture")
+                g=app.book.create("legacy");app.book.update(g,settings={"model":"gpt-b"})
+                d=app.book.create("deep");app.book.update(d,settings={"provider":"DeepSeek","model":MODELS[1],"effort":"high"})
+                app.reload_sessions()
+                self.assertEqual(app.cid,d)
+                self.assertEqual(app.dsmodel.get(),MODELS[1])
+                self.assertEqual(app.dseffort.get(),"high")
+                self.assertEqual(app.model.winfo_manager(),"")
+                self.assertEqual(app.dsmodel.winfo_manager(),"pack")
+                self.assertTrue(any("[GPT] legacy" in x for x in app.sessions.get(0,"end")))
+                app.prompt.insert("1.0","DS draft")
+                app.provider_filter.set("GPT");app.reload_sessions()
+                self.assertEqual(app.cid,g)
+                self.assertEqual(app.model.current(),1)
+                self.assertEqual(app.dsmodel.winfo_manager(),"")
+                self.assertEqual(app.model.winfo_manager(),"pack")
+                app.prompt.insert("1.0","GPT draft")
+                app.provider_filter.set("DeepSeek");app.reload_sessions()
+                self.assertEqual(app.prompt.get("1.0","end-1c"),"DS draft")
+                app.save_model()
+                self.assertEqual(app.book.chats[g]["settings"]["model"],"gpt-b")
+                app.search.set("not found")
+                self.assertIsNone(app.cid)
+                self.assertEqual(str(app.send.cget("state")),"disabled")
+                app.search.set("")
+                self.assertEqual(app.cid,d)
+                self.assertEqual(app.prompt.get("1.0","end-1c"),"DS draft")
+                app.provider_filter.set("すべて");app.reload_sessions()
+                with patch("app.integrated_ui.simpledialog.askstring",return_value="new GPT"):
+                    app.new_session()
+                self.assertEqual(app.provider(),"GPT")
+                self.assertEqual(app.model.current(),0)
+                app.provider_filter.set("GPT");app.reload_sessions()
+                with patch("app.integrated_ui.simpledialog.askstring",return_value="new DS"):
+                    app.new_deepseek()
+                self.assertEqual(app.provider(),"DeepSeek")
+                self.assertEqual(app.provider_filter.get(),"DeepSeek")
+                self.assertEqual(app.book.chats[d]["settings"]["model"],MODELS[1])
+                self.assertEqual(app.store.read()["drafts"]["fixture"][g],"GPT draft")
+                app.close()
+            finally:
+                try:root.destroy()
+                except tk.TclError:pass

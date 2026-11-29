@@ -13,6 +13,16 @@ from app.collaboration_ledger import Ledger,ReviewArchive
 from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
 
+def chat_provider(chat):
+    # Legacy GPT conversations have no provider attribute. Unknown providers
+    # must never silently route to GPT.
+    value=chat.get("settings",{}).get("provider","GPT")
+    return value if value in ("GPT","DeepSeek") else "未対応"
+
+def visible_integrated_chats(book,query="",provider="すべて"):
+    return {cid:c for cid,c in book.visible(query).items()
+            if provider=="すべて" or chat_provider(c)==provider}
+
 class IntegratedApp(FoundationApp):
     def __init__(self,root,vault,history_vault,original_vault=None):
         self.original_vault=original_vault or history_vault
@@ -26,20 +36,32 @@ class IntegratedApp(FoundationApp):
         self.chatvault=self._vault("collaboration-chats.dpapi")
         self.ledger=Ledger(self.usagevault)
         self.ledger_lock=threading.RLock()
-        bar=ttk.Frame(root,padding=(8,3));bar.pack(fill="x")
-        self.provider_label=tk.StringVar(value="会話：GPT")
-        ttk.Label(bar,textvariable=self.provider_label).pack(side="left",padx=3)
-        self.new_ds=ttk.Button(bar,text="＋ DeepSeek会話",command=lambda:self.safe(self.new_deepseek))
-        self.new_ds.pack(side="left",padx=3)
+        # Put provider-specific controls at the same location, not in separate toolbars.
+        top=self.model.master
+        self.model_anchor=top.pack_slaves()[top.pack_slaves().index(self.model)+1]
+        self.dsmodel=ttk.Combobox(top,values=MODELS,state="readonly",width=20)
+        self.dseffort=ttk.Combobox(top,values=EFFORTS,state="readonly",width=6)
+        self.dsmodel.bind("<<ComboboxSelected>>",self.save_model)
+        self.dseffort.bind("<<ComboboxSelected>>",self.save_model)
+        left=self.sessions.master
+        self.provider_filter=ttk.Combobox(left,values=("すべて","GPT","DeepSeek"),state="readonly",width=14)
+        self.provider_filter.set("すべて")
+        self.provider_filter.pack(fill="x",before=self.search_entry,pady=(0,4))
+        self.provider_filter.bind("<<ComboboxSelected>>",lambda _:self.safe(self.reload_sessions))
+        self.new.configure(text="＋ GPT会話",command=lambda:self.safe(self.new_session))
+        self.new_ds=ttk.Button(left,text="＋ DeepSeek会話",command=lambda:self.safe(self.new_deepseek))
+        self.new_ds.pack(fill="x",after=self.new,pady=(0,4))
+        self.controls.extend([self.new_ds])
+        bar=ttk.Frame(root,padding=(8,3));bar.pack(fill="x",before=left.master)
+        self.provider_label=tk.StringVar(value="会話：未選択")
+        ttk.Label(bar,textvariable=self.provider_label,width=22).pack(side="left",padx=3)
         ttk.Button(bar,text="DeepSeek接続設定",command=self.deepseek_settings).pack(side="left",padx=3)
         ttk.Button(bar,text="AI共同対話",command=lambda:self.safe(self.open_lab)).pack(side="left",padx=3)
         ttk.Button(bar,text="利用量（分離表示）",command=lambda:self.safe(self.usage_window)).pack(side="left",padx=3)
-        self.dsmodel=ttk.Combobox(bar,values=MODELS,state="readonly",width=20);self.dsmodel.set(MODELS[0]);self.dsmodel.pack(side="left",padx=3)
-        self.dseffort=ttk.Combobox(bar,values=EFFORTS,state="readonly",width=6);self.dseffort.set("none");self.dseffort.pack(side="left")
-        self.dsmodel.bind("<<ComboboxSelected>>",self.save_model)
-        self.dseffort.bind("<<ComboboxSelected>>",self.save_model)
-        self.controls.extend([self.new_ds])
+        self.capability_label=tk.StringVar(value="")
+        ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
+        self.restore_model()
 
     def _vault(self,name):
         v=WindowsVault();v.path=self.vault.path.parent/name;return v
@@ -77,40 +99,105 @@ class IntegratedApp(FoundationApp):
         ttk.Button(row,text="暗号化保存",command=lambda:apply(True)).pack(side="left",padx=4)
 
     def provider(self):
-        if not self.book or not self.cid:return "GPT"
-        return self.book.chats.get(self.cid,{}).get("settings",{}).get("provider","GPT")
+        if not self.book or not self.cid or self.cid not in self.book.chats:return None
+        return chat_provider(self.book.chats[self.cid])
 
-    def new_deepseek(self):
+    def reload_sessions(self):
+        if not self.book:return
+        self.save_draft()
+        chats=visible_integrated_chats(self.book,self.search.get(),self.provider_filter.get())
+        self.sessions.configure(state="normal");self.sessions.delete(0,"end");self.ids=list(chats)
+        for c in chats.values():
+            label="["+chat_provider(c)+"] "
+            if c.get("group"):label+=c["group"]+" / "
+            self.sessions.insert("end",label+c["name"])
+        selected=self.book.selected()
+        self.cid=selected if selected in chats else next(iter(chats),None)
+        if self.cid:
+            self.book.select(self.cid)
+            idx=self.ids.index(self.cid);self.sessions.selection_set(idx);self.sessions.see(idx)
+        self.restore_model();self.restore_draft();self.render()
+
+    def select_session(self,event=None):
+        selection=self.sessions.curselection()
+        if selection and self.ids[selection[0]]!=self.cid:
+            super().select_session(event)
+
+    def _create_conversation(self,provider):
         if self.busy or self.lab_open:raise ProtocolError("実行中です")
         if not self.book:raise ProtocolError("先にChatGPTの保存済みアカウントを復元・認証してください")
-        name=simpledialog.askstring("DeepSeek会話","会話名",initialvalue="DeepSeek会話",parent=self.root)
+        name=simpledialog.askstring(provider+"会話","会話名",initialvalue=provider+"会話",parent=self.root)
         if not name:return
         self.save_draft()
+        if self.provider_filter.get() not in ("すべて",provider):self.provider_filter.set(provider)
+        if self.search.get():self.search.set("")
         cid=self.book.create(name)
-        self.book.update(cid,settings={"provider":"DeepSeek","model":MODELS[0],"effort":"none",
-                         "budget":asdict(Budget(turns=1,requests=12,early_done=False))})
+        settings={"provider":provider,"budget":asdict(Budget(turns=1,requests=12,early_done=False))}
+        if provider=="DeepSeek":settings.update(model=MODELS[0],effort="none")
+        elif self.catalog:settings["model"]=self.catalog[0]["slug"]
+        self.book.update(cid,settings=settings)
         self.reload_sessions()
 
+    def new_session(self):self._create_conversation("GPT")
+    def new_deepseek(self):self._create_conversation("DeepSeek")
+
+    def _sync_model_controls(self):
+        p=self.provider()
+        self.provider_label.set("会話："+(p or "未選択"))
+        self.capability_label.set({
+            "GPT":"GPT：プロジェクト・GitHub操作対応（個別承認）",
+            "DeepSeek":"DeepSeek：テキスト会話のみ。プロジェクト・GitHub操作は未対応。",
+            "未対応":"未対応のプロバイダです。送信できません。",
+            None:"会話を選択するか、新規会話を作成してください。"
+        }[p])
+        for w in (self.model,self.dsmodel,self.dseffort):
+            w.pack_forget()
+        widgets=(self.model,) if p=="GPT" else (self.dsmodel,self.dseffort) if p=="DeepSeek" else ()
+        for w in widgets:
+            w.pack(side="left",padx=4,before=self.model_anchor)
+            w.configure(state="disabled" if self.busy else "readonly")
+        self.send.configure(state="normal" if not self.busy and p in ("GPT","DeepSeek") else "disabled")
+
     def restore_model(self):
-        super().restore_model()
-        if not hasattr(self,"dsmodel"):return
-        p=self.provider();self.provider_label.set("会話："+p)
-        if p=="DeepSeek":
+        if not hasattr(self,"dsmodel"):return super().restore_model()
+        p=self.provider()
+        if p:
+            super().restore_model()
             settings=self.book.chats[self.cid].get("settings",{})
-            self.dsmodel.set(settings.get("model",MODELS[0]));self.dseffort.set(settings.get("effort","none"))
-        self.model.configure(state="disabled" if p=="DeepSeek" else "readonly")
+            if p=="DeepSeek":
+                self.dsmodel.set(settings.get("model",MODELS[0]))
+                self.dseffort.set(settings.get("effort","none"))
+            elif p=="GPT" and self.catalog:
+                idx=next((i for i,m in enumerate(self.catalog) if m["slug"]==settings.get("model")),0)
+                self.model.current(idx)
+        self._sync_model_controls()
 
     def save_model(self,event=None):
-        if self.provider()!="DeepSeek":
-            if event is not None and event.widget in (self.dsmodel,self.dseffort):return
-            return super().save_model(event)
+        p=self.provider()
+        if not p or self.busy:return
+        if p=="GPT":
+            if event is None or event.widget is self.model:return super().save_model(event)
+            return
+        if p!="DeepSeek" or (event is not None and event.widget not in (self.dsmodel,self.dseffort)):return
         settings=self.book.chats[self.cid].get("settings",{})
         settings.update(model=self.dsmodel.get(),effort=self.dseffort.get())
         self.book.update(self.cid,settings=settings)
 
+    def poll(self):
+        was_busy=self.busy
+        super().poll()
+        if was_busy!=self.busy:self._sync_model_controls()
+
+    def start(self,fn):
+        if self.lab_open:raise ProtocolError("共同対話を閉じてください")
+        super().start(fn)
+        self._sync_model_controls()
+
     def _send_prompt(self,run_id=None):
         if self.lab_open:raise ProtocolError("共同対話画面を閉じてください")
-        if self.provider()!="DeepSeek":
+        p=self.provider()
+        if p not in ("GPT","DeepSeek"):raise ProtocolError("対応する会話を選択してください")
+        if p=="GPT":
             if run_id:
                 r=self.store.read().get("runs",{}).get(run_id,{})
                 if r.get("provider","GPT")!="GPT":raise ProtocolError("実行プロバイダが一致しません")
@@ -162,10 +249,6 @@ class IntegratedApp(FoundationApp):
             book.commit(cid,current,answer);self.events.put(("history",cid))
         self.streams.pop(cid,None)
         self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit))
-
-    def start(self,fn):
-        if self.lab_open:raise ProtocolError("共同対話を閉じてください")
-        return super().start(fn)
 
     def open_lab(self):
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に共同対話を開いてください")

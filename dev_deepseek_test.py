@@ -171,3 +171,28 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("hub_integrated.py",z.namelist())
                 self.assertIn("app/integrated_ui.py",z.namelist())
                 self.assertFalse(any(n.endswith(".dpapi") for n in z.namelist()))
+
+
+    def test_integrated_initial_copy_preserves_old_store(self):
+        from copy import deepcopy
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from hub_integrated import initialize_history
+        class Vault:
+            def __init__(self,path,state):
+                self.path=path;self.state=deepcopy(state)
+            def load(self):return deepcopy(self.state)
+            def save(self,state):
+                self.state=deepcopy(state);self.path.touch()
+        with TemporaryDirectory() as d:
+            p=Path(d)
+            old=Vault(p/"old",{"books":{"a":{"chat":{"name":"old"}}},"runs":{"r":{"state":"stopped"}}})
+            old.path.touch()
+            new=Vault(p/"new",{})
+            self.assertTrue(initialize_history(old,new))
+            self.assertEqual(new.state["books"],old.state["books"])
+            self.assertEqual(new.state["runs"]["r"]["state"],"copied_read_only")
+            self.assertEqual(old.state["runs"]["r"]["state"],"stopped")
+            new.state["books"]["a"]["chat"]["name"]="new"
+            self.assertFalse(initialize_history(old,new))
+            self.assertEqual(new.state["books"]["a"]["chat"]["name"],"new")

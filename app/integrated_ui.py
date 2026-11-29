@@ -14,7 +14,8 @@ from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
 
 class IntegratedApp(FoundationApp):
-    def __init__(self,root,vault,history_vault):
+    def __init__(self,root,vault,history_vault,original_vault=None):
+        self.original_vault=original_vault or history_vault
         self.lab_open=False
         self.deepseek_key=None
         super().__init__(root,vault,history_vault)
@@ -87,7 +88,7 @@ class IntegratedApp(FoundationApp):
         self.save_draft()
         cid=self.book.create(name)
         self.book.update(cid,settings={"provider":"DeepSeek","model":MODELS[0],"effort":"none",
-                         "budget":asdict(Budget(turns=1,requests=1,early_done=False))})
+                         "budget":asdict(Budget(turns=1,requests=12,early_done=False))})
         self.reload_sessions()
 
     def restore_model(self):
@@ -162,12 +163,18 @@ class IntegratedApp(FoundationApp):
         self.streams.pop(cid,None)
         self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit))
 
+    def start(self,fn):
+        if self.lab_open:raise ProtocolError("共同対話を閉じてください")
+        return super().start(fn)
+
     def open_lab(self):
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に共同対話を開いてください")
+        if any(isinstance(w,tk.Toplevel) and w.winfo_exists() for w in self.root.winfo_children()):
+            raise ProtocolError("他の設定・実行状況ウィンドウを閉じてください")
         from dev_ai_collaboration_lab import run
         self.save_draft();self.lab_open=True
         self.root.withdraw()
-        try:run(self.vault,self.keyvault,self.ledger,ReviewArchive(self.reviewvault),LabChats(self.chatvault),self.history_vault,parent=self.root)
+        try:run(self.vault,self.keyvault,self.ledger,ReviewArchive(self.reviewvault),LabChats(self.chatvault),self.original_vault,parent=self.root)
         finally:
             self.lab_open=False;self.restore_key();self.root.deiconify()
 
@@ -186,6 +193,10 @@ class IntegratedApp(FoundationApp):
             data.append("\nGPT週間上限の割合は取得できません。")
             text.configure(state="normal");text.delete("1.0","end");text.insert("1.0","\n".join(data));text.configure(state="disabled")
         ttk.Button(d,text="更新",command=lambda:self.safe(refresh)).pack();refresh()
+
+    def close(self):
+        if self.lab_open:return
+        return super().close()
 
     def auto_check(self):
         # Foundation dev2 manifests must not overwrite this candidate.

@@ -1,13 +1,13 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "revision": 17,
-  "commit": "b266453b688844b3d63462a6c4fea9d377276548",
-  "notes": "Rev.17：GitHub対象保存・復元、更新時の21ファイルと私有保存状態のローカル照合、同一インストールへの結合、異常時自動再試行防止。Windows129件成功・1件スキップ、Linux成功。実機再起動・認証は未確認。",
+  "revision": 18,
+  "commit": "d1aefe0cb81cd11b180e968645a2836f4a8fb044",
+  "notes": "Rev.18：連続開発ジョブの全成果再照合、私有ログを除外した最小GitHub報告、既存報告上書き防止。Windows131件成功・1件スキップ、Linux成功。実API・実GitHub報告未検証。",
   "files": {
-    "app/integrated_ui.py": "1556556fe65068bb092b57c33566e4da52232eed6d69a20080791f43af461ff0",
+    "app/integrated_ui.py": "4a9157fb2cd3fc2f62e4c322a35d0f80272d677032340e6830b2f5158a842534",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
-    "app/ai_collaboration.py": "6cdba2c7e4ce798ffe9d8ba04161bbaa16df2f1df1a8c40d9be1dfc6bbbb0689",
+    "app/ai_collaboration.py": "1993ba277b73a3966c807bb22481ab202f8d80bfa09f53729305be28962d65cb",
     "app/collaboration_ledger.py": "567649cfc8c91abb000bf448219e0988a08ea8e15325e0f07eb5aad817d576aa",
     "app/collaboration_chats.py": "116b2f44412df23b894ba080a0d9c1502869cd55fd97bb33ca3c9e87bd8cecca",
     "app/siwc_desktop_core.py": "7fe330b6304b588b05ac0c6965e7198635044bf13000ac43c565d0c37ab12f25",

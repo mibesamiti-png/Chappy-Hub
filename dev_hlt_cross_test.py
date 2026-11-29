@@ -233,8 +233,16 @@ class CrossRepositoryTests(unittest.TestCase):
             self.assertIn("KNOWN engineering test",prompt)
             context=json.loads(prompt.split("\n")[-1]);q={k:context[k] for k in ("cycle","stage","context")}
             q["request_sha256"]=digest(q["context"]);calls.append(q["stage"])
+            from app.hlt_local import model_response_template
+            full=f.answer({"request":q})["payload"]
+            def project(v,t):
+                out={k:v[k] for k in t}
+                if "kind" in out and out["kind"]=="synthetic_method":out["kind"]="proposal"
+                if "proposal" in out:out["proposal"]=project(out["proposal"],t["proposal"])
+                return out
+            reply=project(full,context["response_template"])
             return {"output":[{"type":"message","role":"assistant","content":[{"type":"output_text",
-                "text":json.dumps(f.answer({"request":q})["payload"])}]}],
+                "text":json.dumps(reply)}]}],
                 "usage":{"input_tokens":7,"output_tokens":3}}
         with host.listener(freshp.port) as server:
             th=threading.Thread(target=server.serve_forever,daemon=True);th.start()
@@ -249,6 +257,9 @@ class CrossRepositoryTests(unittest.TestCase):
                 self.assertNotIn(rid,scheduler.jobs)
                 self.assertEqual(store.read()["runs"][rid]["hlt_terminal"]["completed_cycles"],2)
                 self.assertEqual(len(calls),8);self.assertEqual(f.computations,1)
+                attempts=store.read()["runs"][rid]["hlt_provider_attempts"]
+                self.assertEqual(len(attempts),8)
+                self.assertTrue(all(a["response_mapping"]=="EXPLICIT_MODEL_TO_WIRE_V1" for a in attempts))
             finally:server.shutdown();th.join(timeout=5)
         self.assertEqual(old_bytes,{p:p.read_bytes() for p in old_bytes})
         current=store.read()
@@ -293,7 +304,7 @@ class CrossRepositoryTests(unittest.TestCase):
         scheduler=Scheduler();ledger=Ledger(Vault());calls=[]
         def infer(_session,prompt,**_kw):
             ctx=json.loads(prompt.split("\n")[-1]);calls.append(1)
-            bad=dict(ctx["response_template"],stop_condition="invalid explanation")
+            bad=dict(ctx["response_template"],kind="no_proposal",budget_minutes=0,max_tests=0,stop_condition="invalid explanation")
             return {"output":[{"type":"message","role":"assistant",
                 "content":[{"type":"output_text","text":json.dumps(bad)}]}],
                 "usage":{"input_tokens":281,"output_tokens":158}}

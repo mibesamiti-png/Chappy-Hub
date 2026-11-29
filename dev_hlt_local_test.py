@@ -391,7 +391,8 @@ class AssignedAcceptanceTests(unittest.TestCase):
         self.assertIn("KNOWN engineering test",p);self.assertIn("four consecutive",p)
         self.assertIn("six consecutive",p);self.assertIn("not the grant",p)
         self.assertIn("Do not assert measurements before they arrive",p)
-        self.assertEqual(json.loads(p.split("\n")[-1])["response_template"],t)
+        from app.hlt_local import model_response_template
+        self.assertEqual(json.loads(p.split("\n")[-1])["response_template"],model_response_template(t))
         validate_acceptance_payload(t,t,q)
         value=dict(t,kind="synthetic_method",question="Does joining sessions cross a boundary?",
             novelty="Fixed engineering check only",method="Compare complete 5-minute bars",
@@ -413,3 +414,30 @@ class AssignedAcceptanceTests(unittest.TestCase):
         validate_acceptance_payload(v,t,q)
         self.assertIn("verbatim",acceptance_prompt(q,t))
         with self.assertRaises(HLTError):validate_acceptance_payload(dict(v,question="Unrelated topic"),t,q)
+
+
+    def test_model_protocol_mapping_preserves_valid_judgment_and_rejects_bad_scope(self):
+        from app.hlt_local import (trading_lab_template,model_response_template,assemble_provider_payload,
+            validate_provider_payload,validate_acceptance_payload)
+        q=self.request();t=trading_lab_template(q)
+        # Reproduce the reported kind mismatch using synthetic fixture IDs/text.
+        ai=dict(model_response_template(t),kind="proposal",question="How do boundary counts differ?",
+            method="synthetic_method: compare the existing four- and six-minute sessions",
+            novelty="Assigned engineering comparison, no scientific novelty claimed",
+            expected_evidence="Complete bars, tails, summed volume and boundary-spanning count",
+            stop_condition="Stop after one fixed comparison",budget_minutes=1,max_tests=1)
+        wire=assemble_provider_payload(ai,t)
+        self.assertEqual(wire["kind"],"synthetic_method")
+        self.assertEqual(wire["method"],ai["method"])
+        self.assertEqual(wire["request_id"],t["request_id"])
+        validate_provider_payload(wire,t);validate_acceptance_payload(wire,t,q)
+        legacy=dict(wire,kind="proposal")
+        self.assertEqual(assemble_provider_payload(legacy,t),wire)
+        for bad in (dict(ai,kind="unknown"),dict(legacy,data_scope="MARKET"),dict(legacy,request_id="x"),
+                    dict(ai,request_id=t["request_id"])):
+            with self.assertRaises(HLTError):assemble_provider_payload(bad,t)
+        for bad in (dict(ai,budget_minutes=31),dict(ai,method=""),dict(ai,kind="no_proposal")):
+            with self.assertRaises(HLTError):validate_acceptance_payload(assemble_provider_payload(bad,t),t,q)
+        abstain=dict(model_response_template(t),kind="no_proposal",budget_minutes=0,max_tests=0)
+        self.assertEqual(assemble_provider_payload(abstain,t),t)
+        validate_acceptance_payload(t,t,q)

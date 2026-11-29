@@ -70,6 +70,12 @@ class HLTTests(unittest.TestCase):
         self.assertEqual(digest(fixture["canonical_vector"]["value"]),fixture["canonical_vector"]["sha256"])
         req=fixture["request"]
         self.assertEqual(validate_request(verify(sign(req,KEY),KEY,REQ_KEYS),PAIR,SESSION,NOW),req)
+        vector=fixture["hmac_vector"];self.assertEqual(bytes.fromhex(vector["key_hex"]),KEY)
+        self.assertEqual(digest(req),vector["request_sha256"])
+        self.assertEqual(json.loads(sign(req,KEY))["mac"],vector["request_mac"])
+        raw=reply(req,fixture["mock_need_decision"])
+        self.assertEqual(json.loads(raw)["mac"],vector["response_mac"])
+        self.assertEqual(validate_response(raw,KEY,req,"Chappy-Trading-Lab"),fixture["mock_need_decision"])
         with self.assertRaises(HLTError):verify(sign(req,KEY),b"z"*32,REQ_KEYS)
         with self.assertRaises(HLTError):validate_request(req,PAIR,SESSION,NOW+61)
         with self.assertRaises(HLTError):validate_request(dict(req,seq=True),PAIR,SESSION,NOW)

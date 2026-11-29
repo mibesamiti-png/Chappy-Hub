@@ -47,6 +47,7 @@ def strict_json(raw):
     try:value=json.loads(raw.decode("utf-8"),object_pairs_hook=pairs,parse_constant=bad)
     except (ValueError,UnicodeError,RecursionError):raise HLTError("HLT_JSON") from None
     require(type(value) is dict,"HLT_OBJECT")
+    # The signed canonical envelope also must fit; peers use the same byte limit.
     require(len(canonical(value))<=MAX_BYTES,"HLT_SIZE")
     return value
 
@@ -104,7 +105,8 @@ def validate_status(body,app):
         "next_seq","completed_cycles","last_receipt","reason","research_access","holdout")),"HLT_STATUS")
     require(body["state"] in STATES and body["app"]==app and type(body["app_version"]) is str
         and 0<len(body["app_version"])<=64 and type(body["capabilities"]) is list
-        and len(body["capabilities"])==len(OPS) and set(body["capabilities"])==set(OPS)
+        and len(body["capabilities"])==len(OPS) and all(type(x) is str for x in body["capabilities"])
+        and set(body["capabilities"])==set(OPS)
         and body["scope"]==SCOPE and type(body["authorized"]) is bool and integer(body["max_ticks"],0,40)
         and integer(body["next_seq"],1,41) and body["research_access"]==body["holdout"]=="LOCKED","HLT_STATUS")
     require(body["expires"] is None or integer(body["expires"],1,2**63-1),"HLT_STATUS")
@@ -116,7 +118,7 @@ def validate_status(body,app):
     return body
 
 def validate_tick(body):
-    require(type(body) is dict and body.get("state") in ("NEED_DECISION","SAVED","COMPLETE","STOPPED","BLOCKED","ERROR","NEEDS_REVIEW"),"HLT_STATE")
+    require(type(body) is dict and "completed_cycles" in body and body.get("state") in ("NEED_DECISION","SAVED","COMPLETE","STOPPED","BLOCKED","ERROR","NEEDS_REVIEW"),"HLT_STATE")
     count=body.get("completed_cycles")
     require(count is None or integer(count,0,2),"HLT_PROGRESS")
     if body["state"]=="NEED_DECISION":

@@ -86,5 +86,12 @@
       "id": "stop",
       "expect": "LATCH_AND_PERSIST_REVOKE"
     }
-  ]
+  ],
+  "hmac_vector": {
+    "note": "Public artificial test key only. Never use this as real pairing material.",
+    "key_hex": "7878787878787878787878787878787878787878787878787878787878787878",
+    "request_sha256": "d7f7273af96501c835e3f0038d046ce1d0488f5905041be79a3b011abd3bc33b",
+    "request_mac": "009d9f44adc7d149516eca149385280b4fa615ecbf76b1413793a909e0b12c32",
+    "response_mac": "31ec13a9b0ad8ba5618342c4e05461bfde33cae3538641e41d195a86a20f68fa"
+  }
 }

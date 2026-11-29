@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "revision": 7,
-  "commit": "ba7f9eff894925e9d61f0226b0eaa975b36e873e",
-  "notes": "Rev.7：追加指示の固定パス自動確認、同一指示重複防止、対象変更時の取得結果破棄、取得プロジェクト固定。Windows106件成功・1件スキップ、Linux CI成功。実GUI・新経路のGitHub通信は未検証。",
+  "revision": 8,
+  "commit": "6b315a9771df63b7d4d6dbfed21714576931aa70",
+  "notes": "Rev.8：プロジェクト別研究・開発進捗GUI、実行状態と成果判定の分離、API利用量、外部進捗JSONの読み取り専用表示。Windows109件成功・1件スキップ、Linux CI成功。実GUI・Trading Lab専用接続は未検証。",
   "files": {
-    "app/integrated_ui.py": "0f8359952f154f39d5891e4aacbc55f1b7a57222aa604bfa0a57c8e400994b2a",
+    "app/integrated_ui.py": "c9bc46c321dde1ae2f26b308a4c2675af23fb2cebd6e8965755d1232b5d17bde",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "6cdba2c7e4ce798ffe9d8ba04161bbaa16df2f1df1a8c40d9be1dfc6bbbb0689",
@@ -21,7 +21,7 @@
     "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
     "app/foundation_python.py": "8ba1f1de6ec69060b6f88492286271d7ef8ce569e3477d1129454f36e9c04757",
     "app/foundation_runtime.py": "525560403bf55108e13617b1a76e84b45bc8138965f22df27ee83a317d98d8e8",
-    "app/foundation_interfaces.py": "becc5226c095139e62d7bf53298b821166d9c6921da32ab7f8390d336b2d6593",
+    "app/foundation_interfaces.py": "43fd63a7361addb6ac788c5a39113de649e07848d0b4c21f78721f606ca72620",
     "app/foundation_ui.py": "0edc79492933e1e00b402e8dbd64e701becb7293c9eebe55b15f9ddef00c2be8",
     "dev_siwc_desktop.py": "dbadc9b866e2003d1e4007737d3214a535bcc128f73f09c2b6f94eb268e53e80",
     "dev_ai_collaboration_lab.py": "ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d"

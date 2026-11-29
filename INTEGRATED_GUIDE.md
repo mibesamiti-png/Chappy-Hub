@@ -139,3 +139,7 @@ UX-01 必須契約をHubにも継承する。根拠：Trading Lab PR68 revision 
 現行Runner release c55ca32fcb0a96b342e32e0cb42c6cc7dd2fcee8 の CTL001_STARTUP_STATUS_V1 を固定PR47から読み取る接続を追加。実報告2件（comment 7251711121, 7251713685）では選択DB・人工保存記録・完了IDがPASS、numpy/pandas/sqliteがPASS、pyarrow/exchange_calendarsがNOT_INSTALLED、元Work同一性はUNVERIFIED。CTL-001 BLOCKED。PCでの再測定ではなく過去報告であり、科学研究許可にはならない。GUIの取得は任意診断。新規公開・投稿・依存導入・研究実行なし。
 
 D4後続候補 Trading Lab PR74 5610b92e083079645af7bc930ce42f494cbcb64b は既存12件の封印を保った別の有限継続grant（最大24追加）を提案。repository側CI合格を確認したが実Runner許可/UI/Hub連携は未実装。Hubは現行3セッション12件の上限を変更せず、正式な共通接続仕様とRunner側の実装・許可を待って再利用する。独自grantや別の命令形式を新設しない。D3/D4/D5受入・科学用許可・利用権・私有成果送信範囲が揃うまで学術研究モードを拒否。CTL005 no-go、2026封印、売買禁止を維持。
+
+
+## 現行ロードマップと引き継ぎ
+[INTEGRATED_ROADMAP.md](INTEGRATED_ROADMAP.md) の固定12ゲート、実機/CI区別、優先順を次担当へ継承する。旧ガイド内の過去時点の未対応記述は履歴であり、現行状態はロードマップと最新証拠を確認する。

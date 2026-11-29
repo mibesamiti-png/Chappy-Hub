@@ -1,3 +1,7 @@
+# 現行統合版の開発ロードマップ
+
+GPT・DeepSeek統合版は [INTEGRATED_ROADMAP.md](INTEGRATED_ROADMAP.md) を参照。以下は旧ブラウザ版の履歴（保存）。
+
 # v0.09.0 reached
 
 - Project recent-file browser: implemented

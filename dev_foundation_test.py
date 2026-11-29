@@ -243,6 +243,27 @@ class UpdateTests(unittest.TestCase):
         self.assertTrue((self.root/update.BACKUP).is_file())
         self.assertFalse(update.apply(self.root,m['manifest_hash'],self.reader))
 
+    def test_development_manifest_matches_checked_in_sources(self):
+        root=Path(__file__).resolve().parent
+        path=root/'foundation-update-manifest.json'
+        if not path.exists():self.skipTest('manifest not published yet')
+        manifest=update.validate(json.loads(path.read_text(encoding='utf-8')))
+        for name,digest in manifest['files'].items():
+            data=(root/name).read_bytes().replace(b'\r\n',b'\n')
+            self.assertEqual(hashlib.sha256(data).hexdigest(),digest,name)
+
+    def test_foundation_package_excludes_experiments_and_runtime(self):
+        from build_foundation_package import build,FILES,ROOT
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as temp:
+            path=build(ROOT,Path(temp)/'source.zip')
+            with ZipFile(path) as archive:
+                self.assertEqual(set(archive.namelist()),set(FILES))
+                self.assertFalse(any('codex' in name.lower() or name.startswith(('data/','.venv/','.github-mcp-probe/')) for name in archive.namelist()))
+                for name in archive.namelist():
+                    if name.endswith('.py'):compile(archive.read(name),name,'exec')
+                self.assertIsNone(archive.testzip())
+
     def test_integrity_manifest_and_path_fail_before_write(self):
         _,m=update.check(self.root,self.reader)
         with self.assertRaises(ValueError):update.apply(self.root,'0'*64,self.reader)

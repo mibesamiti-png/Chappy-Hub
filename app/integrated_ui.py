@@ -407,7 +407,7 @@ class IntegratedApp(FoundationApp):
     def batch_dialog(self):
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools
         from app.github_mcp_bridge import GitHubReadBridge
-        from app.ai_collaboration import batch_history_status,batch_discovery_status
+        from app.ai_collaboration import batch_history_status,batch_discovery_status,discovery_result_current
         if self.batch_window and self.batch_window.winfo_exists():self.batch_window.lift();return
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
         missing=[label for label,value in (("GitHub連携の有効チェック",self.enabled.get()),("GitHubトークン",self.token),
@@ -458,7 +458,18 @@ class IntegratedApp(FoundationApp):
         status=tk.StringVar(value="未取得");ttk.Label(d,textvariable=status).pack(anchor="w")
         progress=ttk.Progressbar(d,mode="determinate",maximum=1);progress.pack(fill="x",padx=4)
         loaded=[];messages=[];active=threading.Event();control=Control();shown=[{}];records=[]
-        watcher={"enabled":False,"remaining":0,"due":0,"path":None,"project":None,"previous":None}
+        watcher={"enabled":False,"remaining":0,"due":0,"path":None,"project":None,"previous":None,
+                 "repository":owner+"/"+repo,"branch":branch}
+        loaded_project=[None]
+        def connection_current():
+            return (self.enabled.get() and self.repo.get().strip()==owner+"/"+repo and
+                    self.branch.get().strip()==branch and self.token==token)
+        def watch_current():
+            return discovery_result_current(watcher,path.get().strip(),selected_pid(),
+                self.repo.get().strip(),self.branch.get().strip(),connection_current())
+        def stop_all_batch():
+            stop_watch("停止")
+            control.stop.set()
         watch_status=tk.StringVar(value="追加指示の確認：OFF")
         ttk.Label(d,textvariable=watch_status).pack(anchor="w")
         def stop_watch(reason="OFF"):
@@ -470,6 +481,7 @@ class IntegratedApp(FoundationApp):
             return pids[idx]
         def start_watch():
             if active.is_set() or self.scheduler.jobs or loaded:raise ProtocolError("実行終了後・未処理指示がない時に開始してください")
+            if not connection_current():raise ProtocolError("接続設定が変わりました。画面を開き直してください")
             name=path.get().strip();pid=selected_pid()
             if not self.approve_dialog("追加指示の読取予約",{"repository":owner+"/"+repo,"branch":branch,"path":name,
                 "project":allowed[pid]["root"],"interval_seconds":30,"max_checks":10,
@@ -478,7 +490,7 @@ class IntegratedApp(FoundationApp):
             watch_status.set("追加指示の確認：予約済み")
         def watch_tick():
             if not watcher["enabled"] or active.is_set() or self.scheduler.jobs or loaded:return
-            if selected_pid()!=watcher["project"] or path.get().strip()!=watcher["path"]:
+            if not watch_current():
                 stop_watch("対象変更のため停止");return
             if watcher["remaining"]<=0:stop_watch("上限到達");return
             if time.monotonic()<watcher["due"]:return
@@ -507,6 +519,7 @@ class IntegratedApp(FoundationApp):
                      readable_message(record["output"]),record["participant"])
             progress.configure(value=len(records));update_raw()
         def restore_history():
+            stop_watch()
             runs=self.store.read().get("runs",{})
             saved=[(k,v) for k,v in runs.items() if v.get("provider")=="Batch"]
             if not saved:raise ProtocolError("保存済みジョブ履歴がありません")
@@ -521,7 +534,8 @@ class IntegratedApp(FoundationApp):
                 records.clear();fill(log,"");progress.configure(maximum=max(1,run.get("budget",{}).get("turns",len(run.get("batch_records",[])))),value=0)
                 for record in run.get("batch_records",[]):log_record(record)
                 show(run.get("batch_summary") or {"run_id":rid,"state":run.get("state"),"results":run.get("batch_results",[])})
-                loaded.clear();resume_data.clear();status.set("保存済み履歴（読み取り専用）");tabs.select(1);chooser.destroy()
+                stop_watch()
+                loaded.clear();loaded_project[0]=None;resume_data.clear();status.set("保存済み履歴（読み取り専用）");tabs.select(1);chooser.destroy()
             def prepare_resume():
                 from app.ai_collaboration import validate_batch_resume
                 if not listing.curselection():return
@@ -536,7 +550,8 @@ class IntegratedApp(FoundationApp):
                 slugs=[m["slug"] for m in self.catalog]
                 if len(models)!=2 or models[0] not in slugs or models[1] not in MODELS:raise ProtocolError("元のモデルが利用できません")
                 gm.current(slugs.index(models[0]));dm.set(models[1]);pidvar.current(pids.index(run["project"]))
-                scoped.set(True);publish.set(False);loaded[:]=[snap];resume_data[:]=[rid]
+                stop_watch()
+                scoped.set(True);publish.set(False);loaded[:]=[snap];loaded_project[0]=run["project"];resume_data[:]=[rid]
                 show(snap);status.set("安全な境界から再開準備済み（新たな承認が必要）");tabs.select(0);chooser.destroy()
             ttk.Button(chooser,text="履歴を表示",command=load).pack(side="left")
             ttk.Button(chooser,text="v2の次ジョブから再開準備",command=lambda:self.safe(prepare_resume)).pack(side="left")
@@ -548,15 +563,21 @@ class IntegratedApp(FoundationApp):
             while messages:
                 kind,data=messages.pop(0)
                 if kind=="plan":
+                    snap,pid,name=data;active.clear()
+                    if control.stop.is_set() or not connection_current() or selected_pid()!=pid or path.get().strip()!=name:
+                        status.set("取得結果を破棄：停止または対象変更");continue
+                    data=snap;loaded_project[0]=pid
                     loaded[:]=[data];resume_data.clear();records.clear();fill(log,"");show(data);progress.configure(maximum=3*len(data["plan"]["jobs"]),value=0)
                     tabs.select(0);status.set("取得済み・指示を確認して開始");active.clear()
                 elif kind=="watch_result":
                     snap,check=data;active.clear()
                     if not watcher["enabled"]:continue
+                    if not watch_current():
+                        stop_watch("取得中の対象変更：結果を破棄");continue
                     watcher["previous"]=snap
                     if check["status"]=="NEW":
                         stop_watch("新規指示を取得・承認待ち")
-                        loaded[:]=[snap];resume_data.clear();records.clear();fill(log,"");show(snap)
+                        loaded[:]=[snap];loaded_project[0]=watcher["project"];resume_data.clear();records.clear();fill(log,"");show(snap)
                         progress.configure(maximum=3*len(snap["plan"]["jobs"]),value=0);tabs.select(0)
                         status.set("新規指示：確認して実行してください")
                     elif check["status"]=="ID_CONFLICT":
@@ -567,7 +588,8 @@ class IntegratedApp(FoundationApp):
                         watcher["due"]=time.monotonic()+30
                         watch_status.set("追加指示の確認：既知の指示／残り "+str(watcher["remaining"])+" 回")
                 elif kind=="watch_error":
-                    active.clear();stop_watch("取得エラー");show({"error":data})
+                    active.clear()
+                    if watcher["enabled"]:stop_watch("取得エラー");show({"error":data})
                 elif kind=="progress":
                     status.set(data);log_line(data,"")
                 elif kind=="record":
@@ -584,17 +606,20 @@ class IntegratedApp(FoundationApp):
         def fetch_plan():
             if active.is_set():return
             stop_watch()
-            name=path.get().strip()
-            if not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name}):return
-            d.grab_set();loaded.clear();active.set();status.set("固定コミット取得中")
+            if not connection_current():raise ProtocolError("接続設定が変わりました。画面を開き直してください")
+            name=path.get().strip();pid=selected_pid()
+            if not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name,"project":allowed[pid]["root"]}):return
+            d.grab_set();loaded.clear();loaded_project[0]=None;control.stop.clear();active.set();status.set("固定コミット取得中")
             def work():
-                try:messages.append(("plan",fetch_batch_plan(token,owner,repo,branch,name)))
+                try:messages.append(("plan",(fetch_batch_plan(token,owner,repo,branch,name),pid,name)))
                 except Exception as e:messages.append(("error",str(e) if isinstance(e,ProtocolError) else "指示書取得エラー"))
             threading.Thread(target=work,daemon=True).start()
         def start_batch():
             if active.is_set() or self.scheduler.jobs or not loaded:raise ProtocolError("指示書を取得し、全タスクを終了してください")
             stop_watch()
             snap=loaded[0];plan=snap["plan"];pid=selected_pid()
+            if not connection_current() or loaded_project[0]!=pid:
+                raise ProtocolError("取得時と対象が異なります。指示書を取り直してください")
             project=self.store.read()["projects"][pid];perms=project["permissions"]
             if not perms.get("send_files") or not perms.get("write"):raise ProtocolError("プロジェクト権限が変更されました")
             workspace=Workspace(project["root"],self.store,pid)
@@ -775,7 +800,7 @@ class IntegratedApp(FoundationApp):
         bar=ttk.Frame(d);bar.pack(fill="x")
         fetchbutton=ttk.Button(bar,text="指示書取得",command=lambda:self.safe(fetch_plan));fetchbutton.pack(side="left")
         startbutton=ttk.Button(bar,text="承認して連続実行",state="disabled",command=lambda:self.safe(start_batch));startbutton.pack(side="left")
-        ttk.Button(bar,text="停止",command=control.stop.set).pack(side="left")
+        ttk.Button(bar,text="停止",command=stop_all_batch).pack(side="left")
         ttk.Button(bar,text="次ジョブ前に停止(v2)",command=lambda:(boundary.set(),status.set("ジョブ境界で停止予約"))).pack(side="left")
         ttk.Button(bar,text="結果JSONコピー",command=copy).pack(side="left")
         ttk.Button(bar,text="会話コピー",command=copy_log).pack(side="left")

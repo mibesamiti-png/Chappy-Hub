@@ -540,3 +540,10 @@ def batch_discovery_status(previous,snapshot,runs,project_id):
             and batch_plan_identity(previous["plan"])==status["plan_sha256"]):
             status["status"]="UNCHANGED"
     return status
+
+
+def discovery_result_current(watcher,path,project,repository,branch,token_matches):
+    """UI-side revalidation after a remote read; no stale target can become runnable."""
+    return bool(watcher.get("enabled") and token_matches and
+                watcher.get("path")==path and watcher.get("project")==project and
+                watcher.get("repository")==repository and watcher.get("branch")==branch)

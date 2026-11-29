@@ -1070,3 +1070,16 @@ class BatchDiscoveryTests(unittest.TestCase):
         self.assertEqual(batch_discovery_status(snap,dict(later,plan=dict(plan,id="two")),runs,"p")["status"],"NEW")
         runs["r"]["state"]="interrupted"
         self.assertEqual(batch_history_status(runs,later,"p")["status"],"ALREADY_RECORDED")
+
+
+class DiscoveryTargetTests(unittest.TestCase):
+    def test_inflight_result_refuses_stale_target_or_token(self):
+        from app.ai_collaboration import discovery_result_current
+        state={"enabled":True,"path":"jobs.json","project":"p","repository":"a/b","branch":"work"}
+        self.assertTrue(discovery_result_current(state,"jobs.json","p","a/b","work",True))
+        for args in (("other.json","p","a/b","work",True),("jobs.json","other","a/b","work",True),
+                     ("jobs.json","p","a/c","work",True),("jobs.json","p","a/b","main",True),
+                     ("jobs.json","p","a/b","work",False)):
+            self.assertFalse(discovery_result_current(state,*args))
+        state["enabled"]=False
+        self.assertFalse(discovery_result_current(state,"jobs.json","p","a/b","work",True))

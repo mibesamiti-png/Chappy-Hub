@@ -496,3 +496,78 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(state["hlt_stop_observations"][sid]["state"],"STOPPED")
         self.assertTrue((f.root/lc.REVOKED).is_file())
         self.assertEqual(f.computations,0)
+
+    def test_numeric_mismatch_blocks_analysis_and_next_cycle(self):
+        import time
+        from unittest.mock import patch
+        from app.hlt_local import BoundRun,digest,HLT_MEASUREMENT_UNITS
+        from app.foundation_runtime import Scheduler
+        from app import gpt_collaboration_provider as gpt
+        root=Path(os.environ["CHAPPY_HLT_LAB"]).resolve()
+        sys.path[:0]=[str(root/"operations"),str(root/"tests")]
+        import runner_hlt_host as host
+        import runner_hlt_journal as lj
+        import runner_synthetic_cycles as lc
+        import test_runner_zip_synthetic_cycles as labtest
+        f=labtest.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp();self.addCleanup(f.doCleanups)
+        pairid="d"*32;sid=f.session["session_id"];key=b"w"*32
+        now=lambda:f.now
+        lj.provision(f.root,pairid,sid,40)
+        lab=host.LocalCycleHost(f.root,f.s,key=key,pairing_id=pairid,session_id=sid,now=now,
+            pairing_valid=lambda:True,execution_allowed=lambda _:f.allow,context_allowed=lambda _:f.allow,
+            execution_lock=f.lock,cancel=threading.Event(),app_version="0.8.51")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+        server=lab.listener(port)
+        worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        store=Store(Vault());p=Pairing(port,pairid,sid,key)
+        store.change(lambda s:s.update(projects={"fixture":{"root":str(f.root)}}))
+        roles={stage:dict(provider="GPT",model="fixture-model") for stage in STAGES}
+        identity={"GPT":"d"*64}
+        binding=SavedProjectBinding.provision(store,"fixture",p,issued=101,deadline=600,
+            max_ticks=40,max_decisions=10,tokens=30000,roles=roles,approved=True,provider_identity=identity)
+        scheduler=Scheduler();ledger=Ledger(Vault());calls=[]
+        def infer(_session,prompt,**_kw):
+            ctx=json.loads(prompt.split("\n")[-1])
+            q={k:ctx[k] for k in ("cycle","stage","context")};q["request_sha256"]=digest(q["context"])
+            calls.append(q["stage"])
+            bad=f.answer({"request":q})["payload"]
+            if q["stage"]=="ANALYSIS":
+                bad=dict(bad,numeric_claims=[{"field":k,"value":4 if k=="joined_tail_minutes" else v,
+                    "unit":HLT_MEASUREMENT_UNITS[k]} for k,v in bad["observed"].items()])
+            return {"output":[{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":json.dumps(bad)}]}],
+                "usage":{"input_tokens":281,"output_tokens":158}}
+        svc=BoundRun(binding,scheduler,ledger,threading.RLock(),vault=Vault(),
+            catalog=[{"slug":"fixture-model"}],deepseek_key=None,current_identity=lambda _:identity,now=now)
+        with patch.object(gpt,"ensure_session",return_value=object()),\
+             patch.object(gpt,"text_request",side_effect=lambda model,messages,catalog:messages[-1]["content"]),\
+             patch.object(gpt,"infer_once",side_effect=infer):
+            rid=svc.submit()
+            self.wait_for_fixture_run(scheduler,store,rid)
+        self.assertNotIn(rid,scheduler.jobs)
+        state=store.read();run=state["runs"][rid]
+        self.assertEqual(calls,["PLAN","CRITIQUE","ANALYSIS"])
+        self.assertEqual(run["requests"],3)
+        self.assertEqual(run["state"],"needs_review")
+        self.assertEqual(run["error"],"HLT_TYPED_CLAIM_MISMATCH")
+        self.assertEqual(f.computations,1)
+        decisions=state["hlt_decisions"][sid]["decisions"]
+        self.assertEqual(len(decisions),3)
+        self.assertIsNone(decisions[-1]["answer"])
+        self.assertEqual(decisions[-1]["stage"],"ANALYSIS")
+        self.assertTrue(all(d["cycle"]==1 for d in decisions))
+        attempt=run["hlt_provider_attempts"][-1]
+        self.assertEqual(attempt["response_validation"],"REJECTED")
+        self.assertEqual(attempt["numeric_review"]["status"],"HOLD_MISMATCH")
+        self.assertEqual(attempt["failure_recurrence"]["repeated_fields"],[])
+        self.assertEqual(next(c["status"] for c in attempt["numeric_review"]["comparisons"]
+                              if c["field"]=="joined_tail_minutes"),"VALUE_MISMATCH")
+        self.assertNotIn("hlt_memory_capture",run)
+        self.assertEqual(state.get("local_knowledge_v1",{}),{})
+        self.assertTrue(state["hlt_project_bindings"][sid]["revoked"])
+        self.assertEqual(state["hlt_stop_observations"][sid]["state"],"STOPPED")
+        self.assertTrue((f.root/lc.REVOKED).is_file())
+

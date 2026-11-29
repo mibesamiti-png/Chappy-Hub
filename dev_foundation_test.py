@@ -621,6 +621,225 @@ class FoundationTests(unittest.TestCase):
             self.assertEqual(call.call_count,1)
             self.assertEqual(list(ledger.totals().values())[0]["requests"],1)
 
+
+    def test_memory_automatic_selection_exact_source_not_similar_history(self):
+        from app.foundation_store import LocalKnowledge,LocalFailure,select_memory_for_source
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}},
+                       "other":{"settings":{"project":"elsewhere"}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        older={**fact,"run_id":"c"*32,"result_sha256":"d"*64,"value":0}
+        other_result={**fact,"result_sha256":"e"*64,"value":2}
+        other_field={**fact,"field":"complete_bars","unit":"bars","value":1}
+        ident,old,other,bar=k.capture(lambda *a:[fact,older,other_result,other_field])
+        def adapter(state,project,rid):
+            return [deepcopy(x) for x in (fact,older,other_result,other_field) if x["run_id"]==rid]
+        revs={x["id"]:x["history"][-1]["sha256"] for x in k.inspect(adapter)}
+        lesson=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=revs[ident],
+                                            value=0,unit="minutes")["id"]
+        f.record_synthetic_mismatch(adapter,knowledge_id=old,expected_revision=revs[old],
+                                     value=4,unit="minutes")
+        args={"account":"account","project":self.pid,"conversation":"chat","run_id":"a"*32,
+              "result_sha256":"b"*64,"fields":["tail_minutes","complete_bars","missing"]}
+        before=self.store.read();calls=[]
+        def counted(*a):
+            calls.append(a[2]);return adapter(*a)
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            out=select_memory_for_source(self.store,counted,**args)
+            self.assertEqual(load.call_count,1)
+        self.assertEqual(calls,["a"*32])
+        self.assertEqual([x["id"] for x in out["evidence"]],[ident,bar])
+        self.assertEqual(out["unknown"],[{"field":"missing","reason":"NOT_FOUND"}])
+        self.assertEqual([x["id"] for x in out["failures"]],[lesson])
+        self.assertEqual(out["failure_total"],1)
+        self.assertFalse(out["failure_truncated"])
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(self.store.read(),before)
+        for bad in ({"fields":["tail_minutes"]*2},{"fields":["invalid field"]},{"run_id":"*"},
+                    {"result_sha256":"invalid"},{"fields":[]},{"fields":["f%d"%i for i in range(9)]}):
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_SELECTION_FORMAT"):
+                select_memory_for_source(self.store,adapter,**{**args,**bad})
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_SCOPE"):
+            select_memory_for_source(self.store,adapter,**{**args,"conversation":"other"})
+        stale=select_memory_for_source(self.store,lambda *a:[other_field],**args)
+        self.assertEqual([x["id"] for x in stale["evidence"]],[bar])
+        self.assertEqual(stale["failures"],[])
+        self.assertEqual(stale["unknown"][0]["reason"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        for value in range(10,19):
+            f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=revs[ident],
+                                         value=value,unit="minutes")
+        limited=select_memory_for_source(self.store,adapter,**args)
+        self.assertEqual(limited["failure_total"],10)
+        self.assertEqual(len(limited["failures"]),8)
+        self.assertTrue(limited["failure_truncated"])
+        k.disable(ident,revs[ident])
+        disabled=select_memory_for_source(self.store,adapter,**args)
+        self.assertEqual(disabled["failures"],[])
+        self.assertEqual(disabled["unknown"][0]["reason"],"DISABLED")
+
+
+    def test_memory_selection_typed_gate_uses_same_snapshot_and_never_authorizes(self):
+        from app.foundation_store import LocalKnowledge,select_memory_for_source
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        bar={**fact,"field":"complete_bars","value":2,"unit":"bars"}
+        ident,bar_id=k.capture(lambda *a:[deepcopy(fact),deepcopy(bar)])
+        adapter=lambda *a:[deepcopy(fact),deepcopy(bar)]
+        args={"account":"account","project":self.pid,"conversation":"chat","run_id":"a"*32,
+              "result_sha256":"b"*64,"fields":["tail_minutes","complete_bars"]}
+        good=[{"field":"tail_minutes","value":4,"unit":"minutes"},
+              {"field":"complete_bars","value":2,"unit":"bars"}]
+        before=self.store.read()
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            with patch.object(self.vault,"save",wraps=self.vault.save) as save:
+                out=select_memory_for_source(self.store,adapter,**args,claims=good)
+                self.assertEqual(load.call_count,1)
+                self.assertEqual(save.call_count,0)
+        self.assertEqual(out["typed_value_gate"],"ALL_TYPED_VALUES_MATCH")
+        self.assertEqual([x["status"] for x in out["claim_comparisons"]],["MATCH","MATCH"])
+        self.assertEqual(out["execution_authority"],"NOT_ESTABLISHED")
+        self.assertEqual(out["interpretation"],"NOT_VERIFIED")
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        wrong=[{**good[0],"value":0},{**good[1],"unit":"minutes"}]
+        out=select_memory_for_source(self.store,adapter,**args,claims=wrong)
+        self.assertEqual(out["typed_value_gate"],"HOLD_MISMATCH")
+        self.assertEqual(out["mismatch_count"],2)
+        self.assertEqual([x["status"] for x in out["claim_comparisons"]],
+                         ["VALUE_MISMATCH","UNIT_MISMATCH"])
+        out=select_memory_for_source(self.store,lambda *a:[bar],**args,claims=good)
+        self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
+        self.assertEqual(out["unknown_count"],1)
+        self.assertEqual(out["claim_comparisons"][0]["reason"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        missing={**args,"fields":["tail_minutes","missing"]}
+        missing_claim=[good[0],{"field":"missing","value":0,"unit":"minutes"}]
+        out=select_memory_for_source(self.store,adapter,**missing,claims=missing_claim)
+        self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
+        self.assertEqual(out["claim_comparisons"][1]["reason"],"EVIDENCE_NOT_FOUND")
+        self.assertIsNone(out["claim_comparisons"][1]["expected_revision"])
+        out=select_memory_for_source(self.store,lambda *a:[bar],**args,claims=wrong)
+        self.assertEqual(out["typed_value_gate"],"HOLD_MISMATCH")
+        self.assertEqual((out["unknown_count"],out["mismatch_count"]),(1,1))
+        for bad in ([],good[:1],[good[0],good[0]],
+                    [{**good[0],"value":True},good[1]],
+                    [{**good[0],"field":"unknown"},good[1]],
+                    [{**good[0],"unit":"unknown"},good[1]]):
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_SELECTION_CLAIMS"):
+                select_memory_for_source(self.store,adapter,**args,claims=bad)
+        self.assertEqual(self.store.read(),before)
+        rev=next(x["history"][-1]["sha256"] for x in k.inspect(adapter) if x["id"]==ident)
+        k.disable(ident,rev)
+        out=select_memory_for_source(self.store,adapter,**args,claims=good)
+        self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
+        self.assertEqual(out["claim_comparisons"][0]["reason"],"DISABLED")
+
+
+    def test_memory_review_bounded_reconsideration_and_changed_evidence(self):
+        from app.foundation_store import LocalKnowledge,review_typed_candidate
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        bar={**fact,"field":"complete_bars","value":2,"unit":"bars"}
+        ident,bar_id=k.capture(lambda *a:[deepcopy(fact),deepcopy(bar)])
+        adapter=lambda *a:[deepcopy(fact),deepcopy(bar)]
+        scope={"account":"account","project":self.pid,"conversation":"chat","run_id":"a"*32,
+               "result_sha256":"b"*64,"fields":["tail_minutes","complete_bars"]}
+        good=[{"field":"tail_minutes","value":4,"unit":"minutes"},
+              {"field":"complete_bars","value":2,"unit":"bars"}]
+        wrong=[{**good[0],"value":0},good[1]]
+        def review(claims,**kw):
+            return review_typed_candidate(self.store,adapter,scope=scope,claims=claims,**kw)
+        before=self.store.read()
+        calls=[]
+        def repair(request):
+            calls.append(request)
+            return deepcopy(good)
+        out=review(good,reconsider=repair)
+        self.assertEqual(out["status"],"TYPED_VALUES_MATCH")
+        self.assertEqual(out["repair_attempts"],0)
+        self.assertEqual(calls,[])
+        out=review(wrong)
+        self.assertEqual(out["status"],"RECONSIDERATION_REQUIRED")
+        self.assertEqual(out["local_reconsideration"]["issues"],[{
+            "field":"tail_minutes","status":"VALUE_MISMATCH",
+            "submitted":{"value":0,"unit":"minutes"},"observed":{"value":4,"unit":"minutes"}}])
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            with patch.object(self.vault,"save",wraps=self.vault.save) as save:
+                out=review(wrong,reconsider=repair)
+                self.assertEqual(load.call_count,2)
+                self.assertEqual(save.call_count,0)
+        self.assertEqual(out["status"],"REVISED_TYPED_VALUES_MATCH")
+        self.assertEqual(out["repair_attempts"],1)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(out["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(out["interpretation"],"NOT_VERIFIED")
+        failures=[]
+        def fail(request):
+            failures.append(request)
+            return wrong
+        out=review(wrong,reconsider=fail)
+        self.assertEqual(out["status"],"HOLD_MISMATCH")
+        self.assertEqual(len(failures),1)
+        self.assertEqual(review(wrong,reconsider=lambda _:[])["status"],"HOLD_REVISION_FAILED")
+        self.assertEqual(review(wrong,reconsider=lambda _:None)["status"],"HOLD_REVISION_FAILED")
+        unknown=review_typed_candidate(self.store,lambda *a:[bar],scope=scope,
+                                      claims=wrong,reconsider=repair)
+        self.assertEqual(unknown["status"],"HOLD_UNKNOWN")
+        self.assertEqual(len(calls),1)
+        self.assertEqual(review(wrong,reconsider=repair,stopped=lambda:True)["status"],"STOPPED")
+        stop=threading.Event()
+        def stop_during_revision(_):
+            stop.set();return good
+        self.assertEqual(review(wrong,reconsider=stop_during_revision,stopped=stop.is_set)["status"],"STOPPED")
+        self.assertEqual(self.store.read(),before)
+        rev=next(x["history"][-1]["sha256"] for x in k.inspect(adapter) if x["id"]==ident)
+        def stale(_):
+            k.disable(ident,rev)
+            return good
+        out=review(wrong,reconsider=stale)
+        self.assertEqual(out["status"],"HOLD_EVIDENCE_CHANGED")
+        self.assertEqual(out["repair_attempts"],1)
+
+
+    def test_memory_model_text_strict_local_review(self):
+        from app.foundation_store import LocalKnowledge,model_review_prompt,review_model_text
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"separate_tail_minutes","value":4,"unit":"minutes"}
+        LocalKnowledge(self.store,self.pid).capture(lambda *a:[deepcopy(fact)])
+        scope={"account":"account","project":self.pid,"conversation":"chat","run_id":"a"*32,
+               "result_sha256":"b"*64,"fields":["separate_tail_minutes"]}
+        prompt=model_review_prompt("test task",scope["fields"])
+        for private in (scope["run_id"],scope["result_sha256"],self.pid):
+            self.assertNotIn(private,prompt)
+        good={"schema":"typed_claims_v1","claims":[{"field":"separate_tail_minutes","value":4,"unit":"minutes"}]}
+        adapter=lambda *a:[deepcopy(fact)]
+        before=self.store.read()
+        out=review_model_text(self.store,adapter,scope=scope,answer=json.dumps(good))
+        self.assertEqual(out["status"],"TYPED_VALUES_MATCH")
+        wrong=deepcopy(good);wrong["claims"][0]["value"]=0
+        out=review_model_text(self.store,adapter,scope=scope,answer=json.dumps(wrong))
+        self.assertEqual(out["status"],"RECONSIDERATION_REQUIRED")
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        for malformed in ("[DONE]","{}","not JSON","x"*16385,
+                           '{"schema":"typed_claims_v1","schema":"typed_claims_v1","claims":[]}',
+                           json.dumps({**good,"execute":"danger"}),
+                           json.dumps({**good,"claims":[{**good["claims"][0],"value":True}]}),
+                           json.dumps({**good,"claims":[{**good["claims"][0],"value":4.0}]})):
+            self.assertEqual(review_model_text(self.store,adapter,scope=scope,
+                answer=malformed)["status"],"HOLD_MODEL_FORMAT")
+        self.assertEqual(review_model_text(self.store,lambda *a:[],scope=scope,
+            answer=json.dumps(good))["status"],"HOLD_UNKNOWN")
+        self.assertEqual(self.store.read(),before)
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")
@@ -963,6 +1182,249 @@ class GuiTests(unittest.TestCase):
                     self.assertTrue(error.called)
                 self.assertEqual(app.store.read(),before)
                 app.cid=cid;dialog.destroy();app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
+
+    def test_memory_policy_gui_single_request_keeps_normal_history_unchanged(self):
+        import tkinter as tk
+        from app.foundation_ui import FoundationApp
+        from app.foundation_store import LocalPolicy
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            app.book=ConversationBook(h,'fixture');cid=app.book.create('単発方針試験')
+            with tempfile.TemporaryDirectory() as temp:
+                pid=register_project(app.store,Path(temp).resolve(),'fixture')
+                app.book.update(cid,settings={'project':pid})
+                app.book.commit(cid,'private existing question','private existing answer')
+                app.catalog=[{'slug':'fixture','display_name':'Synthetic model'}]
+                app.model['values']=['Synthetic model'];app.model.current(0)
+                app.reload_sessions()
+                rev=LocalPolicy(app.store,'fixture',pid).record_owner_selection(
+                    'development_priority','COMPLETE_FIRST',expected_revision=None)
+                scope={'account':'fixture','project':pid,'conversation':cid,
+                       'revisions':{'development_priority':rev}}
+                history=app.book.history(cid);approvals=[];calls=[]
+                async def fake_turn(*args,**kw):
+                    calls.append((args[1],args[2],kw['memory_scope']))
+                    self.assertTrue(kw['approve_request']({'model':'fixture','input':[]}))
+                    kw['before_request']();kw['on_response']({'usage':{'input_tokens':3,'output_tokens':2}})
+                    return 'local-only answer'
+                with patch('app.foundation_ui.live_turn',fake_turn), \
+                        patch.object(app,'approve_dialog',side_effect=lambda n,a:approvals.append(a) or True):
+                    rid=app.submit_policy_memory_request(scope=scope,prompt='new explicit task')
+                    deadline=time.monotonic()+5
+                    while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                    root.update()
+                run=app.store.read()['runs'][rid]
+                self.assertEqual(run['state'],'completed');self.assertEqual(run['requests'],1)
+                self.assertEqual(run['last_answer'],'local-only answer')
+                self.assertEqual(calls,[([], 'new explicit task',scope)])
+                self.assertEqual(len(approvals),1)
+                self.assertEqual(app.book.history(cid),history)
+                with self.assertRaisesRegex(ProtocolError,'MEMORY_POLICY_NO_RESUME'):
+                    Runtime(app.store,cid,pid,Budget(),Control(),run_id=rid)
+                app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
+
+    def test_memory_structured_gui_actual_gpt_adapter_mock_transport(self):
+        import tkinter as tk
+        from types import SimpleNamespace
+        from app.foundation_ui import FoundationApp
+        from app.foundation_store import LocalPolicy,LocalKnowledge
+        from app.siwc_desktop_core import account_key
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            session=SimpleNamespace(client_id='fixture',subject='synthetic')
+            account=account_key(session)
+            app.book=ConversationBook(h,account);cid=app.book.create('構造化照合試験')
+            with tempfile.TemporaryDirectory() as temp:
+                pid=register_project(app.store,Path(temp).resolve(),'fixture')
+                app.book.update(cid,settings={'project':pid})
+                app.book.commit(cid,'private previous input','private previous output')
+                app.catalog=[{'slug':'fixture','display_name':'Synthetic model'}]
+                app.model['values']=['Synthetic model'];app.model.current(0)
+                app.reload_sessions()
+                rev=LocalPolicy(app.store,account,pid).record_owner_selection(
+                    'development_priority','COMPLETE_FIRST',expected_revision=None)
+                scope={'account':account,'project':pid,'conversation':cid,
+                       'revisions':{'development_priority':rev}}
+                fact={'source':'HLT_FIXED_SYNTHETIC_RECEIPT','run_id':'a'*32,
+                      'result_sha256':'b'*64,'field':'separate_tail_minutes','value':4,'unit':'minutes'}
+                kb=LocalKnowledge(app.store,pid)
+                ident=kb.capture(lambda *a:[deepcopy(fact)])[0]
+                available=[True]
+                adapter=lambda *a:[deepcopy(fact)] if available[0] else []
+                app.hlt_link=SimpleNamespace(hlt=SimpleNamespace(local_knowledge_facts=adapter))
+                source={'run_id':fact['run_id'],'result_sha256':fact['result_sha256'],'fields':[fact['field']]}
+                history=app.book.history(cid);calls=[];approvals=[]
+                def response(value):
+                    return json.dumps({'schema':'typed_claims_v1','claims':[{'field':fact['field'],'value':value,'unit':'minutes'}]})
+                cases=[(response(4),'TYPED_VALUES_MATCH','completed',False),
+                       (response(0),'RECONSIDERATION_REQUIRED','needs_review',False),
+                       ('[DONE]','HOLD_MODEL_FORMAT','needs_review',False),
+                       (response(4),'HOLD_UNKNOWN','needs_review',True)]
+                for answer,status,state,drop in cases:
+                    available[0]=True
+                    def transport(session_arg,req,**kw):
+                        calls.append(deepcopy(req))
+                        if drop:available[0]=False
+                        return {'status':'completed','output':[{'type':'message','role':'assistant',
+                            'content':[{'type':'output_text','text':answer}]}],
+                            'usage':{'input_tokens':3,'output_tokens':2}}
+                    with patch('app.siwc_desktop_core.ensure_session',return_value=session), \
+                            patch('app.siwc_desktop_core.infer_once',side_effect=transport), \
+                            patch.object(app,'approve_dialog',side_effect=lambda n,a:approvals.append(a) or True):
+                        rid=app.submit_policy_memory_request(scope=scope,prompt='explicit synthetic task',review_source=source)
+                        deadline=time.monotonic()+5
+                        while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                        root.update()
+                    run=app.store.read()['runs'][rid]
+                    self.assertEqual(run['state'],state)
+                    self.assertEqual(run['memory_review']['status'],status)
+                    self.assertEqual(run['requests'],1)
+                    self.assertEqual(run['last_answer'],answer)
+                    self.assertEqual(app.book.history(cid),history)
+                    body=json.dumps(calls[-1])
+                    for excluded in (fact['run_id'],fact['result_sha256'],ident,pid,'private previous input',
+                                     'private previous output','end the final answer with [DONE]'):
+                        self.assertNotIn(excluded,body)
+                    self.assertNotIn('tools',calls[-1])
+                    self.assertIn('do not append completion markers',body)
+                    self.assertEqual(approvals[-1]['request'],calls[-1])
+                self.assertEqual(len(calls),4)
+                self.assertEqual(len(approvals),4)
+                available[0]=True
+                def revoke(n,a):
+                    available[0]=False;return True
+                with patch('app.siwc_desktop_core.ensure_session',return_value=session), \
+                        patch('app.siwc_desktop_core.infer_once') as infer, \
+                        patch.object(app,'approve_dialog',side_effect=revoke), \
+                        patch('app.foundation_ui.messagebox.showerror'):
+                    rid=app.submit_policy_memory_request(scope=scope,prompt='explicit synthetic task',review_source=source)
+                    deadline=time.monotonic()+5
+                    while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                    root.update()
+                    infer.assert_not_called()
+                    run=app.store.read()['runs'][rid]
+                    self.assertEqual(run['requests'],0)
+                    self.assertEqual(run['state'],'needs_review')
+                app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
+
+    def test_memory_structured_gui_actual_deepseek_adapter_mock_transport(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from types import SimpleNamespace
+        from app.foundation_ui import FoundationApp
+        from app.foundation_store import LocalPolicy,LocalKnowledge
+        from app.siwc_desktop_core import account_key
+        from app.deepseek_provider import DeepSeekClient
+        from app.collaboration_ledger import Ledger
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            session=SimpleNamespace(client_id='fixture',subject='synthetic')
+            account=account_key(session);v.state['session']={'fixture':True}
+            app.book=ConversationBook(h,account);cid=app.book.create('DeepSeek構造化照合試験')
+            app.deepseek_key='sk-syntheticfixture'
+            app.dsmodel=ttk.Combobox(root,values=['deepseek-flash']);app.dsmodel.current(0)
+            app.ledger=Ledger(Vault());app.ledger_lock=threading.RLock()
+            with tempfile.TemporaryDirectory() as temp:
+                pid=register_project(app.store,Path(temp).resolve(),'fixture')
+                app.book.update(cid,settings={'project':pid,'provider':'DeepSeek'})
+                app.book.commit(cid,'private previous input','private previous output')
+                app.reload_sessions()
+                rev=LocalPolicy(app.store,account,pid).record_owner_selection(
+                    'development_priority','COMPLETE_FIRST',expected_revision=None)
+                scope={'account':account,'project':pid,'conversation':cid,
+                       'revisions':{'development_priority':rev}}
+                fact={'source':'HLT_FIXED_SYNTHETIC_RECEIPT','run_id':'a'*32,
+                      'result_sha256':'b'*64,'field':'separate_tail_minutes','value':4,'unit':'minutes'}
+                kb=LocalKnowledge(app.store,pid)
+                ident=kb.capture(lambda *a:[deepcopy(fact)])[0]
+                available=[True]
+                adapter=lambda *a:[deepcopy(fact)] if available[0] else []
+                app.hlt_link=SimpleNamespace(hlt=SimpleNamespace(local_knowledge_facts=adapter))
+                source={'run_id':fact['run_id'],'result_sha256':fact['result_sha256'],'fields':[fact['field']]}
+                history=app.book.history(cid);calls=[];approvals=[]
+                def response(value):
+                    return json.dumps({'schema':'typed_claims_v1','claims':[{'field':fact['field'],'value':value,'unit':'minutes'}]})
+                def finish():
+                    deadline=time.monotonic()+5
+                    while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                    root.update()
+                    self.assertFalse(app.scheduler.jobs)
+                cases=[(response(4),'TYPED_VALUES_MATCH','completed',False),
+                       (response(0),'RECONSIDERATION_REQUIRED','needs_review',False),
+                       ('not JSON','HOLD_MODEL_FORMAT','needs_review',False),
+                       (response(4),'HOLD_UNKNOWN','needs_review',True)]
+                for answer,status,state,drop in cases:
+                    available[0]=True
+                    def transport(path,body,**kw):
+                        self.assertEqual(path,'/responses')
+                        calls.append(deepcopy(body))
+                        if drop:available[0]=False
+                        return {'status':'completed','output':[{'type':'message','role':'assistant',
+                            'content':[{'type':'output_text','text':answer}]}],
+                            'usage':{'input_tokens':3,'output_tokens':2}}
+                    with patch('app.siwc_login.Session',return_value=session), \
+                            patch.object(DeepSeekClient,'_call',side_effect=transport), \
+                            patch.object(app,'approve_dialog',side_effect=lambda n,a:approvals.append(a) or True):
+                        rid=app.submit_policy_memory_request(scope=scope,prompt='explicit synthetic task',review_source=source)
+                        finish()
+                    run=app.store.read()['runs'][rid]
+                    self.assertEqual(run['state'],state)
+                    self.assertEqual(run['memory_review']['status'],status)
+                    self.assertEqual((run['requests'],run['input_tokens'],run['output_tokens']),(1,3,2))
+                    self.assertEqual(run['last_answer'],answer)
+                    self.assertEqual(app.book.history(cid),history)
+                    body=json.dumps(calls[-1])
+                    for excluded in (fact['run_id'],fact['result_sha256'],ident,pid,account,rev,
+                                     'sk-syntheticfixture','private previous input','private previous output'):
+                        self.assertNotIn(excluded,body)
+                    self.assertNotIn('tools',calls[-1])
+                    self.assertEqual(calls[-1]['max_output_tokens'],1024)
+                    self.assertEqual(approvals[-1]['request'],{'provider':'DeepSeek','model':'deepseek-flash',
+                        'paid':True,'body':calls[-1]})
+                    self.assertTrue(approvals[-1]['paid'])
+                self.assertEqual(len(calls),4)
+                self.assertEqual(len(approvals),4)
+                totals=list(app.ledger.totals().values())
+                self.assertEqual(len(totals),1)
+                self.assertEqual((totals[0]['requests'],totals[0]['input_tokens'],totals[0]['output_tokens']),(4,12,8))
+                available[0]=True
+                def revoke(n,a):
+                    available[0]=False;return True
+                def switch(n,a):
+                    app.deepseek_key='sk-otherfixture';return True
+                for reject,reason in ((lambda *_:False,'MEMORY_POLICY_DENIED'),
+                                      (revoke,'MEMORY_REVIEW_EVIDENCE_CHANGED'),
+                                      (switch,'MEMORY_POLICY_CREDENTIAL')):
+                    available[0]=True;app.deepseek_key='sk-syntheticfixture'
+                    with patch('app.siwc_login.Session',return_value=session), \
+                            patch.object(DeepSeekClient,'_call') as infer, \
+                            patch.object(app,'approve_dialog',side_effect=reject), \
+                            patch('app.foundation_ui.messagebox.showerror'):
+                        rid=app.submit_policy_memory_request(scope=scope,prompt='explicit synthetic task',review_source=source)
+                        finish()
+                        infer.assert_not_called()
+                    run=app.store.read()['runs'][rid]
+                    self.assertEqual(run['requests'],0)
+                    self.assertEqual(run['state'],'needs_review')
+                    self.assertEqual(run['error'],reason)
+                self.assertEqual(list(app.ledger.totals().values())[0]['requests'],4)
+                self.assertEqual(app.book.history(cid),history)
+                app.close()
         finally:
             try:root.destroy()
             except tk.TclError:pass

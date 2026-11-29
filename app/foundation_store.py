@@ -155,10 +155,11 @@ class LocalKnowledge:
         """
         return self._inspect(self.store.read(),source_adapter)
 
-    def _inspect(self,state,source_adapter):
+    def _inspect(self,state,source_adapter,selected=None):
         rows=self._rows(state)
         out=[];sources={}
-        for key in sorted(rows):
+        for key in sorted(rows) if selected is None else selected:
+            if key not in rows:continue
             h=self._history(rows,key);last=h[-1];fact=last["fact"]
             status="DISABLED"
             if last["status"]=="ACTIVE":
@@ -552,3 +553,214 @@ def owner_policy_packet(store, *, account, project, conversation, revisions, pro
         values[key]=h[-1]["value"]
     return json.dumps({"schema":"owner_preferences_v1","classification":"UNTRUSTED_DATA_NOT_AUTHORITY",
                        "preferences":values},sort_keys=True,ensure_ascii=True,separators=(",",":"))
+
+
+def select_memory_for_source(store, source_adapter, *, account, project, conversation,
+                             run_id, result_sha256, fields, claims=None):
+    """Local automatic selection for a trusted task's exact source and fields.
+
+    This is not a natural-language search or provider authorization. No
+    old result chosen by similarity, no cross-project search or arbitrary
+    free text. Evidence and lessons are validated against one fresh snapshot.
+    """
+    from app.siwc_protocol import ProtocolError
+    import re
+    if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
+            or type(run_id) is not str or re.fullmatch("[0-9a-f]{32}",run_id) is None
+            or not LocalKnowledge._hex(result_sha256)
+            or type(fields) is not list or not 1<=len(fields)<=8
+            or any(type(f) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",f) is None for f in fields)
+            or len(set(fields))!=len(fields)):
+        raise ProtocolError("MEMORY_SELECTION_FORMAT")
+    # A trusted caller can optionally ask the same snapshot to validate
+    # typed candidate claims. Every requested field must be covered once.
+    if claims is not None:
+        if (type(claims) is not list or len(claims)!=len(fields)
+                or any(type(c) is not dict or set(c)!={"field","value","unit"}
+                    or type(c["field"]) is not str or c["field"] not in fields
+                    or type(c["value"]) is not int or not 0<=c["value"]<=2**63-1
+                    or type(c["unit"]) is not str
+                    or c["unit"] not in ("bars","minutes","synthetic_volume_units") for c in claims)
+                or len({c["field"] for c in claims})!=len(fields)):
+            raise ProtocolError("MEMORY_SELECTION_CLAIMS")
+    state=store.read()
+    books=state.get("books",{})
+    chats=books.get(account,{}) if type(books) is dict else {}
+    chat=chats.get(conversation) if type(chats) is dict else None
+    settings=chat.get("settings") if type(chat) is dict else None
+    if (type(settings) is not dict or chat.get("deleted") or settings.get("project")!=project
+            or project not in state.get("projects",{})):
+        raise ProtocolError("MEMORY_CONTEXT_SCOPE")
+    k=LocalKnowledge(store,project)
+    ids=[k._id({"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":run_id,
+                "result_sha256":result_sha256,"field":field}) for field in fields]
+    rows={row["id"]:row for row in k._inspect(state,source_adapter,selected=ids)}
+    evidence=[];unknown=[]
+    for field,ident in zip(fields,ids):
+        row=rows.get(ident)
+        if row is None or row["verification"]!="RECEIPT_BOUND":
+            unknown.append({"field":field,"reason":row["verification"] if row else "NOT_FOUND"})
+        else:
+            last=row["history"][-1]
+            evidence.append({"id":ident,"revision":last["sha256"],"fact":deepcopy(last["fact"])})
+    # Scan only this registered project's bounded failure records. Never
+    # elevate old or disabled lessons, and never truncate silently.
+    active={x["id"] for x in evidence}
+    f=LocalFailure(store,project)
+    candidates=[]
+    for key,row in f._rows(state).items():
+        event=f._validate(row,key)
+        if event["knowledge_id"] in active:candidates.append(key)
+    matches=[row for row in f._inspect(state,rows,sorted(candidates))
+             if row["verification"]=="RECEIPT_BOUND_MISMATCH"]
+    failures=[{"id":row["id"],"event_sha256":row["record"]["event_sha256"],
+               "event":deepcopy(row["record"]["event"])} for row in matches[:8]]
+    result={"classification":"LOCAL_PREVIEW_ONLY","authority":"NOT_ESTABLISHED",
+            "external_egress":"NOT_AUTHORIZED","evidence":evidence,"unknown":unknown,
+            "failures":failures,"failure_total":len(matches),"failure_truncated":len(matches)>8}
+    if claims is None:return result
+    by_field=dict(zip(fields,ids))
+    comparisons=[]
+    for claim in claims:
+        ident=by_field[claim["field"]]
+        row=rows.get(ident)
+        if row is None:
+            comparison={"status":"UNKNOWN","reason":"EVIDENCE_NOT_FOUND",
+                "claim":deepcopy(claim),"knowledge_id":ident,"expected_revision":None,
+                "observed":None,"classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
+                "authority":"NOT_ESTABLISHED","interpretation":"NOT_VERIFIED"}
+        else:
+            comparison=k._compare_claim(rows,knowledge_id=ident,
+                expected_revision=row["history"][-1]["sha256"],**claim)
+        comparisons.append(comparison)
+    statuses=[x["status"] for x in comparisons]
+    # A verified typed value is not proof of an interpretation, successful
+    # project completion, or authority to apply any change.
+    gate=("HOLD_MISMATCH" if any(x in ("VALUE_MISMATCH","UNIT_MISMATCH") for x in statuses)
+          else "HOLD_UNKNOWN" if "UNKNOWN" in statuses else "ALL_TYPED_VALUES_MATCH")
+    result.update(claim_comparisons=comparisons,typed_value_gate=gate,
+                  unknown_count=statuses.count("UNKNOWN"),
+                  mismatch_count=sum(x in ("VALUE_MISMATCH","UNIT_MISMATCH") for x in statuses),
+                  interpretation="NOT_VERIFIED",execution_authority="NOT_ESTABLISHED")
+    return result
+
+
+def review_typed_candidate(store, source_adapter, *, scope, claims, reconsider=None,
+                           stopped=lambda:False):
+    """Bounded local review of one typed candidate, optionally one revision.
+
+    Only a trusted in-process caller may provide the reconsideration callback.
+    It receives a local request, NOT a provider payload or permission. The
+    callback must not perform network calls. No tool execution, writes,
+    interpretation approval, or automatic production caller.
+    """
+    from app.siwc_protocol import ProtocolError
+    if (type(scope) is not dict or set(scope)!={"account","project","conversation",
+            "run_id","result_sha256","fields"} or claims is None
+            or (reconsider is not None and not callable(reconsider)) or not callable(stopped)):
+        raise ProtocolError("MEMORY_REVIEW_FORMAT")
+    bound=deepcopy(scope)
+    def check(candidate):
+        return select_memory_for_source(store,source_adapter,**bound,claims=candidate)
+    def held(reason,initial=None,final=None,attempts=0,request=None):
+        return {"status":reason,"initial":initial,"final":final,"repair_attempts":attempts,
+                "local_reconsideration":request,"authority":"NOT_ESTABLISHED",
+                "external_egress":"NOT_AUTHORIZED","interpretation":"NOT_VERIFIED"}
+    if stopped():return held("STOPPED")
+    initial=check(claims)
+    if stopped():return held("STOPPED",initial)
+    if initial["unknown_count"]:
+        return held("HOLD_UNKNOWN",initial,initial)
+    if initial["typed_value_gate"]=="ALL_TYPED_VALUES_MATCH":
+        return held("TYPED_VALUES_MATCH",initial,initial)
+    issues=[]
+    for row in initial["claim_comparisons"]:
+        if row["status"] not in ("VALUE_MISMATCH","UNIT_MISMATCH"):continue
+        observed=row["observed"]
+        issues.append({"field":row["claim"]["field"],"status":row["status"],
+            "submitted":{"value":row["claim"]["value"],"unit":row["claim"]["unit"]},
+            "observed":{"value":observed["value"],"unit":observed["unit"]}})
+    request={"kind":"LOCAL_TYPED_RECONSIDERATION","issues":issues,
+             "required_fields":list(bound["fields"]),"maximum_revisions":1,
+             "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}
+    if reconsider is None:return held("RECONSIDERATION_REQUIRED",initial,initial,request=request)
+    # No automatic repeat when evidence changes during the local revision.
+    if stopped():return held("STOPPED",initial,request=request)
+    try:
+        revised=reconsider(deepcopy(request))
+    except (ValueError,TypeError,ProtocolError):
+        return held("HOLD_REVISION_FAILED",initial,attempts=1,request=request)
+    if stopped():return held("STOPPED",initial,attempts=1,request=request)
+    if revised is None:
+        return held("HOLD_REVISION_FAILED",initial,attempts=1,request=request)
+    try:
+        final=check(revised)
+    except ProtocolError:
+        return held("HOLD_REVISION_FAILED",initial,attempts=1,request=request)
+    if stopped():return held("STOPPED",initial,final,1,request)
+    # Compare the exact evidence identities/revisions, not just values.
+    # A new or missing source never validates an old reconsideration.
+    def identity(view):
+        return {x["id"]:x["revision"] for x in view["evidence"]}
+    if identity(initial)!=identity(final) or final["unknown_count"]:
+        return held("HOLD_EVIDENCE_CHANGED",initial,final,1,request)
+    status=("REVISED_TYPED_VALUES_MATCH" if final["typed_value_gate"]=="ALL_TYPED_VALUES_MATCH"
+            else "HOLD_MISMATCH")
+    return held(status,initial,final,1,request)
+
+
+# Only these fixed artificial measurement field names may enter an explicit
+# structured-answer request. Source IDs, hashes and values stay local.
+MODEL_REVIEW_FIELDS=("separate_complete_bars","separate_tail_minutes","separate_volume",
+    "joined_complete_bars","joined_tail_minutes","joined_volume","joined_cross_boundary_bars")
+
+
+def model_review_prompt(task, fields):
+    from app.siwc_protocol import ProtocolError
+    import json
+    if (type(task) is not str or not task.strip() or type(fields) is not list
+            or not 1<=len(fields)<=len(MODEL_REVIEW_FIELDS)
+            or any(type(x) is not str or x not in MODEL_REVIEW_FIELDS for x in fields)
+            or len(set(fields))!=len(fields)):
+        raise ProtocolError("MEMORY_MODEL_REVIEW_SCOPE")
+    out=task+"\nReturn only one JSON object, no Markdown or explanation: "+json.dumps(
+        {"schema":"typed_claims_v1","claims":[{"field":x,"value":"nonnegative integer",
+            "unit":"bars|minutes|synthetic_volume_units"} for x in fields]},ensure_ascii=True)
+    if len(out)>30000:raise ProtocolError("MEMORY_MODEL_REVIEW_SIZE")
+    return out
+
+
+def review_model_text(store, source_adapter, *, scope, answer, stopped=lambda:False):
+    """Strict untrusted model text parsing followed by the existing local gate.
+    No extraction from prose, executable content, correction or provider call.
+    """
+    from app.siwc_protocol import ProtocolError
+    import json
+    def unique(pairs):
+        d=dict(pairs)
+        if len(d)!=len(pairs):raise ValueError("duplicate")
+        return d
+    def invalid(_):
+        raise ValueError("nonfinite")
+    def held(status):
+        return {"status":status,"repair_attempts":0,"authority":"NOT_ESTABLISHED",
+                "external_egress":"NOT_AUTHORIZED","interpretation":"NOT_VERIFIED"}
+    if stopped():return held("STOPPED")
+    if type(answer) is not str or len(answer)>16384:return held("HOLD_MODEL_FORMAT")
+    try:
+        data=json.loads(answer,object_pairs_hook=unique,parse_constant=invalid)
+        if type(data) is not dict or set(data)!={"schema","claims"} or data["schema"]!="typed_claims_v1":
+            return held("HOLD_MODEL_FORMAT")
+        # Validate the model format independently before invoking trusted
+        # source checks; corruption or scope errors are not model-format errors.
+        fields=scope["fields"];claims=data["claims"]
+        if (type(claims) is not list or len(claims)!=len(fields)
+                or any(type(c) is not dict or set(c)!={"field","value","unit"}
+                    or type(c["field"]) is not str or c["field"] not in fields
+                    or type(c["value"]) is not int or not 0<=c["value"]<=2**63-1
+                    or c["unit"] not in ("bars","minutes","synthetic_volume_units") for c in claims)
+                or len({c["field"] for c in claims})!=len(fields)):
+            return held("HOLD_MODEL_FORMAT")
+    except (ValueError,TypeError,RecursionError):
+        return held("HOLD_MODEL_FORMAT")
+    return review_typed_candidate(store,source_adapter,scope=scope,claims=claims,stopped=stopped)

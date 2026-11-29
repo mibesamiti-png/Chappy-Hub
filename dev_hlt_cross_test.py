@@ -86,7 +86,7 @@ class CrossRepositoryTests(unittest.TestCase):
                 self.assertEqual(result["state"],"STOPPED")
                 self.assertEqual(result["reason"],"EVALUATOR_STOP")
                 self.assertEqual(result["completed_cycles"],2)
-                self.assertEqual(f.computations,1);self.assertEqual(f.comments,[])
+                self.assertEqual(f.computations,1);self.assertEqual(f.f.comments,[])
                 self.assertEqual(len(calls),8);self.assertEqual(rt.data["requests"],8)
                 self.assertEqual(rt.data["input_tokens"],56);self.assertEqual(rt.data["output_tokens"],24)
                 self.assertEqual(len(dj.snapshot()["decisions"]),8)

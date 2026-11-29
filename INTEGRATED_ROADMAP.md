@@ -10,7 +10,7 @@ v1.0 は実用的な限定範囲の完成。任意コードの無制限実行、
 
 ## 現時点
 - 最新実装: 565c9008c857b584ce8fc14dfd016d0e605c5a10、CI 46234610348 Windows 125 PASS / 0 FAIL / 1 SKIP、Linux成功。
-- 配信済み Rev.15: manifest commit 1e4fbf619ed98ec8a0a0bdf68e0f378036154e2b、実装 c17074b48a4831ce8eeb9a1174d5f144f6940288。Rev.16候補は上記CI合格実装、公開は別途manifest確認後。
+- 配信済み Rev.15: manifest commit 1e4fbf619ed98ec8a0a0bdf68e0f378036154e2b、実装 c17074b48a4831ce8eeb9a1174d5f144f6940288。Rev.16を配信（固定実装 565c9008c857b584ce8fc14dfd016d0e605c5a10、CI 46234610348）。
 - 実機の確認済み範囲: Rev.3ユーザー報告の固定共同開発fixture PASS（GPT→DeepSeek→GPT、実ローカル操作3件、要求6、利用量不明0、ファイル一致）。Rev.5ユーザー報告で更新・表示改善。最新GUI、実GitHubの連続開発、実自律研究、Windows Docker、無人更新再起動は未確認。
 - Trading Lab PR47: 3セッション12人工結果のPASS報告、Hubが送った証拠ではない。最新起動時報告は選択DB・人工保存記録・完了ID PASS、pyarrow/exchange_calendars NOT_INSTALLED、元Work同一性 UNVERIFIED。CTL-001 BLOCKED。
 - Trading Lab PR74の継続枠候補（最大24追加）は既存12件を保存する。D4正式なRunner接続・許可確認なしにHubの上限を増やさない。

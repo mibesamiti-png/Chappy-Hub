@@ -578,8 +578,19 @@ class ProviderDecision:
                 if typed:
                     require(type(original) is dict and "numeric_claims" in original,"HLT_TYPED_CLAIMS_REQUIRED")
                     candidate={k:v for k,v in original.items() if k!="numeric_claims"}
-                    review=verify_hlt_analysis_claims(runtime.store.read(),runtime.id,request,original["numeric_claims"])
+                    snapshot=runtime.store.read()
+                    review=verify_hlt_analysis_claims(snapshot,runtime.id,request,original["numeric_claims"])
                     attempt["numeric_review"]=review
+                    from app.foundation_store import applicable_failure_memory,HLT_MEMORY_SOURCE
+                    # A prior lesson is diagnostic only. Current receipt remains
+                    # authoritative; no previous response or memory enters a prompt.
+                    try:
+                        attempt["failure_recurrence"]=applicable_failure_memory(snapshot,runtime.project,
+                            local_knowledge_facts,source=HLT_MEMORY_SOURCE,result_sha256=review["result_sha256"],
+                            observed={x["field"]:x["observed"] for x in review["comparisons"]},
+                            claims=original["numeric_claims"],exclude_run_id=runtime.id)
+                    except Exception:
+                        attempt["failure_recurrence"]={"status":"UNAVAILABLE","external_egress":"NOT_AUTHORIZED"}
                     require(review["status"]=="ALL_TYPED_VALUES_MATCH","HLT_TYPED_CLAIM_MISMATCH")
                 value=assemble_provider_payload(candidate,template,request)
                 validate_provider_payload(value,template)

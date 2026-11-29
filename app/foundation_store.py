@@ -643,3 +643,67 @@ def select_memory_for_source(store, source_adapter, *, account, project, convers
                   mismatch_count=sum(x in ("VALUE_MISMATCH","UNIT_MISMATCH") for x in statuses),
                   interpretation="NOT_VERIFIED",execution_authority="NOT_ESTABLISHED")
     return result
+
+
+def review_typed_candidate(store, source_adapter, *, scope, claims, reconsider=None,
+                           stopped=lambda:False):
+    """Bounded local review of one typed candidate, optionally one revision.
+
+    Only a trusted in-process caller may provide the reconsideration callback.
+    It receives a local request, NOT a provider payload or permission. The
+    callback must not perform network calls. No tool execution, writes,
+    interpretation approval, or automatic production caller.
+    """
+    from app.siwc_protocol import ProtocolError
+    if (type(scope) is not dict or set(scope)!={"account","project","conversation",
+            "run_id","result_sha256","fields"} or claims is None
+            or (reconsider is not None and not callable(reconsider)) or not callable(stopped)):
+        raise ProtocolError("MEMORY_REVIEW_FORMAT")
+    bound=deepcopy(scope)
+    def check(candidate):
+        return select_memory_for_source(store,source_adapter,**bound,claims=candidate)
+    def held(reason,initial=None,final=None,attempts=0,request=None):
+        return {"status":reason,"initial":initial,"final":final,"repair_attempts":attempts,
+                "local_reconsideration":request,"authority":"NOT_ESTABLISHED",
+                "external_egress":"NOT_AUTHORIZED","interpretation":"NOT_VERIFIED"}
+    if stopped():return held("STOPPED")
+    initial=check(claims)
+    if stopped():return held("STOPPED",initial)
+    if initial["unknown_count"]:
+        return held("HOLD_UNKNOWN",initial,initial)
+    if initial["typed_value_gate"]=="ALL_TYPED_VALUES_MATCH":
+        return held("TYPED_VALUES_MATCH",initial,initial)
+    issues=[]
+    for row in initial["claim_comparisons"]:
+        if row["status"] not in ("VALUE_MISMATCH","UNIT_MISMATCH"):continue
+        observed=row["observed"]
+        issues.append({"field":row["claim"]["field"],"status":row["status"],
+            "submitted":{"value":row["claim"]["value"],"unit":row["claim"]["unit"]},
+            "observed":{"value":observed["value"],"unit":observed["unit"]}})
+    request={"kind":"LOCAL_TYPED_RECONSIDERATION","issues":issues,
+             "required_fields":list(bound["fields"]),"maximum_revisions":1,
+             "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}
+    if reconsider is None:return held("RECONSIDERATION_REQUIRED",initial,initial,request=request)
+    # No automatic repeat when evidence changes during the local revision.
+    if stopped():return held("STOPPED",initial,request=request)
+    try:
+        revised=reconsider(deepcopy(request))
+    except (ValueError,TypeError,ProtocolError):
+        return held("HOLD_REVISION_FAILED",initial,attempts=1,request=request)
+    if stopped():return held("STOPPED",initial,attempts=1,request=request)
+    if revised is None:
+        return held("HOLD_REVISION_FAILED",initial,attempts=1,request=request)
+    try:
+        final=check(revised)
+    except ProtocolError:
+        return held("HOLD_REVISION_FAILED",initial,attempts=1,request=request)
+    if stopped():return held("STOPPED",initial,final,1,request)
+    # Compare the exact evidence identities/revisions, not just values.
+    # A new or missing source never validates an old reconsideration.
+    def identity(view):
+        return {x["id"]:x["revision"] for x in view["evidence"]}
+    if identity(initial)!=identity(final) or final["unknown_count"]:
+        return held("HOLD_EVIDENCE_CHANGED",initial,final,1,request)
+    status=("REVISED_TYPED_VALUES_MATCH" if final["typed_value_gate"]=="ALL_TYPED_VALUES_MATCH"
+            else "HOLD_MISMATCH")
+    return held(status,initial,final,1,request)

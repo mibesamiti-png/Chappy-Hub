@@ -879,6 +879,7 @@ class TradingLabControllerSession:
         local_folder(str(self.journal))
         self.approved=True
     def _local_gate(self):
+        local_folder(str(self.root))
         if self.stopped() or not self.plan["issued"]<=self.now()<self.plan["expires"] or ctl_runner_grant(self.root,self.now())!=self.grant:
             raise ValueError("CTL_STOP_OR_GRANT_CHANGED")
         local_folder(str(self.ready_path.parent))
@@ -887,10 +888,33 @@ class TradingLabControllerSession:
         if not self.approved or self.finished or plan!=self.plan or record!=self.record:return False
         self._local_gate()
         return True
+    def _completed_prefix(self,comments):
+        # A later READY is legal only after the exact original four replies.
+        # Never let a new session become writable under the earlier grant.
+        trading_lab_mailbox_progress(comments,include_state=True)
+        found=False
+        for i,item in enumerate(comments):
+            if not item["body"].startswith(SEQ_READY):continue
+            obj=json.loads(item["body"].split("\n",2)[1])
+            if found:
+                prefix=comments[:i]
+                _,commands,replies=seq_scan(session_comments(prefix,self.record,scan=seq_scan),self.record)
+                if len(commands)!=4 or len(replies)!=4:raise ValueError("CTL_PREVIOUS_SESSION_INCOMPLETE")
+                return prefix
+            if obj==self.record:found=True
+        if not found:raise ValueError("CTL_READY_MISSING")
+        return comments
+    def _read_current(self):
+        return self._completed_prefix(self.read())
     def _live(self,record):
         self._local_gate()
-        current,_,_=ctl_context_record(self.context())
-        return current
+        context=self.context()
+        current,_,_=ctl_context_record(context)
+        if current!=record:
+            prefix=self._completed_prefix(context["comments"])
+            _,commands,replies=seq_scan(session_comments(prefix,record,scan=seq_scan),record)
+            if len(commands)!=4 or len(replies)!=4:raise ValueError("CTL_SESSION_CHANGED")
+        return record
     def _post(self,body):
         # The upstream controller has already durably claimed this exact
         # command. Recheck local grant/time immediately before transmission.
@@ -899,10 +923,25 @@ class TradingLabControllerSession:
     def tick(self):
         if not self.approved or self.finished:raise ValueError("CTL_NOT_RUNNING")
         try:
-            result=controller_tick(self.journal,self.plan,self.record,read=self.read,post=self._post,
+            result=controller_tick(self.journal,self.plan,self.record,read=self._read_current,post=self._post,
                 live_record=self._live,allowed=self._allowed,now=self.now,parse=seq_parse,scan=seq_scan,digest=pilot_digest)
             if result["state"] in ("COMPLETE","STOPPED","POST_UNCERTAIN"):self.finished=True
             return result
         except Exception:
             self.finished=True
             raise
+
+
+def ctl_run_session(session,*,notify=lambda _:None,wait,stopped):
+    """Finite driver. No AI calls while waiting and no automatic retry of errors."""
+    sent=0
+    for _ in range(60):
+        if stopped():return {"state":"STOPPED","sent":sent}
+        result=session.tick()
+        state=result["state"]
+        if state=="POSTED":sent+=1
+        notify({"state":state,"sent":sent,"comment_id":result.get("comment_id")})
+        if state in ("COMPLETE","STOPPED","POST_UNCERTAIN"):return {"state":state,"sent":sent}
+        if state not in ("POSTED","WAIT_RESULT","WAIT_READY"):raise ValueError("CTL_DRIVER_STATE")
+        if wait(10):return {"state":"STOPPED","sent":sent}
+    return {"state":"CHECK_LIMIT","sent":sent}

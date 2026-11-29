@@ -44,6 +44,9 @@ class IntegratedApp(FoundationApp):
         self.deepseek_key=None
         self.batch_window=None
         self.research_window=None
+        self.ctl_window=None
+        self.ctl_active=threading.Event()
+        self.ctl_stop=threading.Event()
         super().__init__(root,vault,history_vault)
         root.title("Chappy Hub — 統合開発候補")
         self.keyvault=self._vault("deepseek-lab-key.dpapi")
@@ -532,9 +535,101 @@ class IntegratedApp(FoundationApp):
         ttk.Button(ext,text="外部進捗JSONを開く",command=lambda:self.safe(load_external)).pack(anchor="w",padx=8,pady=4)
         ctl_button=ttk.Button(ext,text="Trading Lab人工試験履歴（PR #47）を取得",command=lambda:self.safe(fetch_ctl));ctl_button.pack(anchor="w",padx=8,pady=4)
         ctl_preflight_button=ttk.Button(ext,text="Trading Lab接続準備・停止条件を確認",command=lambda:self.safe(lambda:fetch_ctl(True)));ctl_preflight_button.pack(anchor="w",padx=8,pady=4)
+        ttk.Button(ext,text="Trading Lab人工試験を制御",command=lambda:self.safe(self.ctl_controller_dialog)).pack(anchor="w",padx=8,pady=4)
         chooser.bind("<<ComboboxSelected>>",lambda _:self.safe(refresh))
         runs.bind("<<TreeviewSelect>>",show_detail);ext_tree.bind("<<TreeviewSelect>>",show_external)
         refresh();poll_ctl()
+
+    def ctl_controller_dialog(self):
+        from tkinter import filedialog
+        from app.github_project_write_tools import prepare_trading_lab_controller
+        from app.foundation_interfaces import ctl_run_session,local_folder
+        if self.ctl_window and self.ctl_window.winfo_exists():self.ctl_window.lift();return
+        if self.busy or self.scheduler.jobs or self.lab_open or self.ctl_active.is_set():raise ProtocolError("全タスク終了後に開いてください")
+        if self.repo.get().strip()!="mibesamiti-png/Chappy-Trading-Lab" or not self.enabled.get() or not self.token:
+            raise ProtocolError("GitHub連携で Chappy-Trading-Lab と認証トークンを設定してください")
+        token=self.token
+        d=tk.Toplevel(self.root);self.ctl_window=d;d.title("Trading Lab — 人工試験連続制御");d.geometry("850x640");d.transient(self.research_window or self.root);d.grab_set()
+        folder=tk.StringVar(value=self.store.read().get("ctl_runner_folder",""))
+        status=tk.StringVar(value="未準備")
+        exclusive=tk.BooleanVar(value=False);session=[None];events=[]
+        ttk.Label(d,text="人工試験専用 / 固定PR #47 / 最大4件・10分 / 市場・封印データ禁止").pack(anchor="w",padx=10,pady=8)
+        ttk.Label(d,text="Trading LabのSTART_GUI.pywがあるフォルダ（自動待受ON、READY発行済み）").pack(anchor="w",padx=10)
+        row=ttk.Frame(d);row.pack(fill="x",padx=10)
+        entry=ttk.Entry(row,textvariable=folder);entry.pack(side="left",fill="x",expand=True)
+        def browse():
+            path=filedialog.askdirectory(parent=d,title="Trading Lab本体のフォルダ")
+            if path:folder.set(path)
+        browsebutton=ttk.Button(row,text="選択",command=browse);browsebutton.pack(side="left")
+        check=ttk.Checkbutton(d,text="他のAI・ChatGPTからの命令投稿を停止し、このHubを唯一の制御主体にする",variable=exclusive);check.pack(anchor="w",padx=10,pady=6)
+        ttk.Label(d,textvariable=status,wraplength=800).pack(anchor="w",padx=10)
+        progress=ttk.Progressbar(d,maximum=4,mode="determinate");progress.pack(fill="x",padx=10,pady=5)
+        log=tk.Text(d,wrap="word",state="disabled",font=("TkDefaultFont",11));log.pack(fill="both",expand=True,padx=10,pady=5)
+        def append(body):
+            log.configure(state="normal");log.insert("end",body+"\n\n");log.configure(state="disabled");log.see("end")
+        def current():
+            return self.enabled.get() and self.repo.get().strip()=="mibesamiti-png/Chappy-Trading-Lab" and self.token==token
+        def invalidate(*_):
+            if not self.ctl_active.is_set():session[0]=None;status.set("対象変更：準備し直してください")
+        folder.trace_add("write",invalidate)
+        def prepare():
+            if self.ctl_active.is_set():return
+            if not current():raise ProtocolError("接続先が変更されました")
+            root=local_folder(folder.get().strip())
+            if not self.approve_dialog("人工試験の準備（読み取りのみ）",{"repository":"mibesamiti-png/Chappy-Trading-Lab","pull_request":47,"runner_folder":str(root),"note":"現在の許可・READY・キュー・リースを読む。命令投稿なし。"}):return
+            self.store.change(lambda s:s.update(ctl_runner_folder=str(root)))
+            session[0]=None;self.ctl_stop.clear();self.ctl_active.set();status.set("準備確認中")
+            def worker():
+                try:events.append(("prepared",prepare_trading_lab_controller(token,root,live=True,stopped=self.ctl_stop.is_set)))
+                except Exception as e:events.append(("error",str(e) if isinstance(e,(ValueError,ProtocolError)) else type(e).__name__))
+            threading.Thread(target=worker,daemon=True).start()
+        def start():
+            ctl=session[0]
+            if not ctl or self.ctl_active.is_set() or not exclusive.get() or not current():raise ProtocolError("計画準備・単一制御主体の確認が必要です")
+            preview=ctl.preview()
+            if not self.approve_dialog("固定人工4ジョブを一括承認",preview):return
+            if not current() or not exclusive.get():raise ProtocolError("承認条件が変更されました")
+            ctl.start(preview["plan"]["plan_sha256"],exclusive_confirmed=True)
+            session[0]=None;self.ctl_active.set();status.set("連続実行中")
+            def worker():
+                try:events.append(("done",ctl_run_session(ctl,notify=lambda x:events.append(("tick",x)),wait=self.ctl_stop.wait,stopped=self.ctl_stop.is_set)))
+                except Exception as e:events.append(("error",str(e) if isinstance(e,(ValueError,ProtocolError)) else type(e).__name__))
+            threading.Thread(target=worker,daemon=True).start()
+        names={"POSTED":"命令送信・受領確認","WAIT_RESULT":"Runnerの結果待ち","WAIT_READY":"READY待ち","COMPLETE":"全4件の結果照合完了",
+               "STOPPED":"停止","POST_UNCERTAIN":"送信結果不確定・再送禁止","CHECK_LIMIT":"確認上限で停止"}
+        def poll():
+            if not d.winfo_exists():return
+            if self.ctl_active.is_set() and not current():self.ctl_stop.set()
+            while events:
+                kind,data=events.pop(0)
+                if kind=="tick":
+                    status.set(names.get(data["state"],data["state"]))
+                    if data["state"]=="POSTED":append("命令 "+str(data["sent"])+"/4 送信・受領確認")
+                    # Posted count is not result count; progress advances on verified completion only.
+                elif kind=="prepared":
+                    self.ctl_active.clear()
+                    if self.ctl_stop.is_set() or not current():status.set("準備結果を破棄");continue
+                    session[0]=data;append(readable_details(data.preview()));status.set("計画準備済み・一括承認待ち")
+                elif kind=="done":
+                    self.ctl_active.clear();status.set(names.get(data["state"],data["state"]))
+                    if data["state"]=="COMPLETE":progress.configure(value=4)
+                    append("終了："+readable_details(data))
+                else:
+                    self.ctl_active.clear();session[0]=None;status.set("停止・要確認");append(data)
+            active=self.ctl_active.is_set()
+            for w in (entry,browsebutton,check,preparebutton):w.configure(state="disabled" if active else "normal")
+            startbutton.configure(state="normal" if session[0] and not active and exclusive.get() else "disabled")
+            d.after(150,poll)
+        def close():
+            self.ctl_stop.set()
+            if self.ctl_active.is_set():status.set("停止要求済み・通信終了待ち");return
+            d.destroy()
+        bar=ttk.Frame(d);bar.pack(fill="x",padx=10,pady=8)
+        preparebutton=ttk.Button(bar,text="接続・計画準備",command=lambda:self.safe(prepare));preparebutton.pack(side="left")
+        startbutton=ttk.Button(bar,text="一括承認して実行",command=lambda:self.safe(start),state="disabled");startbutton.pack(side="left")
+        ttk.Button(bar,text="停止",command=self.ctl_stop.set).pack(side="left")
+        ttk.Button(bar,text="閉じる",command=close).pack(side="right")
+        d.protocol("WM_DELETE_WINDOW",close);poll()
 
     def batch_dialog(self):
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools
@@ -1196,6 +1291,9 @@ class IntegratedApp(FoundationApp):
 
     def close(self):
         if self.lab_open:return
+        if self.ctl_active.is_set():
+            self.ctl_stop.set()
+            messagebox.showinfo("停止中","Trading Labの通信終了後に閉じてください",parent=self.root);return
         return super().close()
 
     def sandbox_dialog(self):

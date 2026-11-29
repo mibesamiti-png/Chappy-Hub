@@ -245,13 +245,55 @@ def fetch_trading_lab_preflight(token,*,reader=rest_json):
     c=read_trading_lab_context(token,reader=reader)
     return trading_lab_preflight(c["account"],c["pr"],c["queue"],c["lease"],trading_lab_mailbox_progress(c["comments"],include_state=True))
 
-def prepare_trading_lab_controller(token,runner_root,*,reader=rest_json,poster=None,now=None,stopped=lambda:False):
-    """Fixed endpoint bridge. A real POST implementation is deliberately not
-    enabled until the local authority and transport are qualified in GUI."""
+def prepare_trading_lab_controller(token,runner_root,*,reader=rest_json,poster=None,now=None,stopped=lambda:False,live=False):
+    """Fixed endpoint bridge; real transport is opt-in and gated by the
+    session's explicit approved plan, local Runner grant and durable intent."""
     import time
     from app.foundation_interfaces import TradingLabControllerSession
     if not valid_github_token(token):raise ProtocolError("Trading Labの認証が必要です")
     endpoint="https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments"
     def disabled(body):raise ProtocolError("実送信は未開放です")
-    return TradingLabControllerSession(runner_root,lambda:read_trading_lab_context(token,reader=reader),
+    if live and (poster is not None or reader is not rest_json):raise ProtocolError("実送信と模擬transportを混在できません")
+    session=TradingLabControllerSession(runner_root,lambda:read_trading_lab_context(token,reader=reader),
         lambda:reader(token,endpoint+"?per_page=100"),poster or disabled,now or (lambda:int(time.time())),stopped)
+    if live:
+        def send(body):
+            if not session.approved or session.finished or stopped():raise ProtocolError("実行許可なし")
+            return post_trading_lab_command(token,body,session.record,session.plan)
+        session.post=send
+    return session
+
+def post_trading_lab_command(token,body,record,plan,*,opener_factory=build_opener):
+    """One fixed synthetic comment POST; no retries, redirects, arbitrary URLs,
+    comments, edits, deletes or model-supplied destinations."""
+    from app.foundation_interfaces import SEQ_COMMAND,seq_parse,pilot_digest,build_plan
+    if not valid_github_token(token) or not isinstance(body,str) or not body.startswith(SEQ_COMMAND) or len(body)>2048:
+        raise ProtocolError("Trading Lab人工命令の形式が不正です")
+    try:
+        obj=json.loads(body[len(SEQ_COMMAND):])
+        n=obj["sequence"];prev=obj["previous_result_sha256"]
+        if type(n)is not int or not 1<=n<=4 or (prev is not None if n==1 else not isinstance(prev,str) or not re.fullmatch(r"[0-9a-f]{64}",prev)):
+            raise ValueError()
+        expected=build_plan(record,plan["steps"],plan["issued"],plan["expires"]-plan["issued"],parse=seq_parse,digest=pilot_digest)
+        if expected!=plan or n>len(plan["steps"]):raise ValueError()
+        cmd=seq_parse(body[len(SEQ_COMMAND):],record,n,prev)
+        if {k:cmd[k] for k in ("operation","parameters")}!=plan["steps"][n-1]:raise ValueError()
+        if body!=SEQ_COMMAND+json.dumps(cmd,sort_keys=True,ensure_ascii=True,separators=(",",":")):raise ValueError()
+    except (ValueError,KeyError,TypeError,AttributeError,RecursionError):
+        raise ProtocolError("承認済み人工命令に一致しません") from None
+    endpoint="https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments"
+    req=Request(endpoint,data=json.dumps({"body":body},ensure_ascii=True).encode("utf-8"),method="POST",
+                headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","Content-Type":"application/json",
+                         "X-GitHub-Api-Version":"2022-11-28","User-Agent":"Chappy-Hub"})
+    try:
+        with opener_factory(NoRedirect()).open(req,timeout=20) as response:
+            if response.status!=201:raise ValueError()
+            raw=response.read(262145)
+        if len(raw)>262144:raise ValueError()
+        obj=json.loads(raw)
+        if type(obj.get("id"))is not int or obj["id"]<=0 or obj.get("body")!=body or obj.get("author_association")!="OWNER" or obj.get("user",{}).get("id")!=290672948:
+            raise ValueError()
+        return obj
+    except (HTTPError,URLError,OSError,ValueError,TypeError,AttributeError):
+        # POST may have succeeded despite a lost/invalid response.
+        raise ProtocolError("命令投稿結果が不確定です。再送しません") from None

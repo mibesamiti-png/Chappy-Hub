@@ -1291,3 +1291,41 @@ class TradingLabControllerBridgeTests(unittest.TestCase):
                     self.assertEqual(ctl.tick()["state"],"POST_UNCERTAIN")
                     self.assertEqual(len(calls),1)
                 with self.assertRaises(ValueError):ctl.tick()
+
+
+class TradingLabLiveTransportTests(unittest.TestCase):
+    def test_fixed_post_exact_plan_and_no_retry(self):
+        from app.foundation_interfaces import build_plan,seq_parse,pilot_digest,SEQ_OPS,SEQ_COMMAND,ctl_fixed_steps
+        from app.github_project_write_tools import post_trading_lab_command
+        from app.siwc_protocol import ProtocolError
+        r={"schema":2,"session_id":"b"*32,"queue_sha256":"a"*64,"scope":"SYNTHETIC_ONLY","operation":"SEQUENTIAL_SYNTHETIC","operations":list(SEQ_OPS),"max_commands":4,"market_access":"LOCKED","holdout":"LOCKED"}
+        p=build_plan(r,ctl_fixed_steps(r),100,600,parse=seq_parse,digest=pilot_digest)
+        cmd={"schema":2,"session_id":r["session_id"],"queue_sha256":r["queue_sha256"],"sequence":1,"previous_result_sha256":None,**p["steps"][0]}
+        body=SEQ_COMMAND+json.dumps(cmd,sort_keys=True,ensure_ascii=True,separators=(",",":"))
+        calls=[]
+        class Response:
+            status=201
+            def __enter__(self):return self
+            def __exit__(self,*_):pass
+            def read(self,_):return json.dumps({"id":1,"body":body,"author_association":"OWNER","user":{"id":290672948}}).encode()
+        class Opener:
+            def open(self,req,timeout):
+                calls.append((req.full_url,req.get_method(),json.loads(req.data),timeout));return Response()
+        self.assertEqual(post_trading_lab_command("fixture",body,r,p,opener_factory=lambda _:Opener())["id"],1)
+        self.assertEqual(calls,[("https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments","POST",{"body":body},20)])
+        with self.assertRaises(ProtocolError):post_trading_lab_command("fixture",body+"\n",r,p,opener_factory=lambda _:Opener())
+        self.assertEqual(len(calls),1)
+        class Lost:
+            def open(self,*_,**kw):calls.append("lost");raise OSError()
+        with self.assertRaises(ProtocolError):post_trading_lab_command("fixture",body,r,p,opener_factory=lambda _:Lost())
+        self.assertEqual(calls[-1],"lost");self.assertEqual(len(calls),2)
+    def test_driver_stops_on_uncertain_without_retry(self):
+        from app.foundation_interfaces import ctl_run_session
+        class Session:
+            count=0
+            def tick(self):
+                self.count+=1
+                return {"state":"POSTED" if self.count==1 else "POST_UNCERTAIN"}
+        ctl=Session();waits=[]
+        result=ctl_run_session(ctl,wait=lambda n:waits.append(n) or False,stopped=lambda:False)
+        self.assertEqual(result,{"state":"POST_UNCERTAIN","sent":1});self.assertEqual(ctl.count,2);self.assertEqual(waits,[10])

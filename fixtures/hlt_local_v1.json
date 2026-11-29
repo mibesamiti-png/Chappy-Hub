@@ -1,0 +1,97 @@
+{
+  "schema": "hlt-local-v1-transport-fixture",
+  "note": "Artificial transport-only vector; empty context is not valid Lab PLAN payload. No real credentials or grant.",
+  "canonical_vector": {
+    "value": {},
+    "utf8": "{}",
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  "request": {
+    "v": 1,
+    "kind": "request",
+    "pairing_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "session_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "request_id": "cccccccccccccccccccccccccccccccc",
+    "issued": 1700000000,
+    "op": "tick",
+    "seq": 1,
+    "body": {
+      "response": null
+    }
+  },
+  "mock_need_decision": {
+    "state": "NEED_DECISION",
+    "request": {
+      "cycle": 1,
+      "stage": "PLAN",
+      "context": {},
+      "request_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    "completed_cycles": 0
+  },
+  "cases": [
+    {
+      "id": "read_only_status",
+      "expect": "NO_TICK"
+    },
+    {
+      "id": "valid_tick",
+      "expect": "ONE_TRANSITION"
+    },
+    {
+      "id": "duplicate_seq_same_digest",
+      "expect": "RECEIPT_ONLY_NO_TICK"
+    },
+    {
+      "id": "duplicate_seq_changed_digest",
+      "expect": "REFUSE"
+    },
+    {
+      "id": "seq_gap",
+      "expect": "REFUSE"
+    },
+    {
+      "id": "bad_mac",
+      "expect": "REFUSE"
+    },
+    {
+      "id": "wrong_session",
+      "expect": "REFUSE"
+    },
+    {
+      "id": "wrong_context_hash",
+      "expect": "NO_MODEL_CALL"
+    },
+    {
+      "id": "stale_timestamp",
+      "expect": "REFUSE"
+    },
+    {
+      "id": "lost_reply_after_saved",
+      "expect": "EXACT_RECEIPT_NO_RECOMPUTE"
+    },
+    {
+      "id": "pending_claim_without_receipt",
+      "expect": "NEEDS_REVIEW"
+    },
+    {
+      "id": "expired_or_revoked",
+      "expect": "STOPPED_PRESERVE_PROGRESS"
+    },
+    {
+      "id": "unknown_api_outcome",
+      "expect": "NEEDS_REVIEW_NO_RETRY"
+    },
+    {
+      "id": "stop",
+      "expect": "LATCH_AND_PERSIST_REVOKE"
+    }
+  ],
+  "hmac_vector": {
+    "note": "Public artificial test key only. Never use this as real pairing material.",
+    "key_hex": "7878787878787878787878787878787878787878787878787878787878787878",
+    "request_sha256": "d7f7273af96501c835e3f0038d046ce1d0488f5905041be79a3b011abd3bc33b",
+    "request_mac": "009d9f44adc7d149516eca149385280b4fa615ecbf76b1413793a909e0b12c32",
+    "response_mac": "31ec13a9b0ad8ba5618342c4e05461bfde33cae3538641e41d195a86a20f68fa"
+  }
+}

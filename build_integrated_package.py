@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 from zipfile import ZipFile,ZIP_DEFLATED
 from build_foundation_package import FILES,ROOT
-EXTRA=("hub_integrated.py","app/integrated_ui.py","app/deepseek_provider.py","app/gpt_collaboration_provider.py",
+EXTRA=("app/hlt_local.py","app/hlt_desktop.py","scripts/bundle_hlt.py","HLT_LOCAL_CONTRACT.md","HLT_ROADMAP.md","hub_integrated.py","app/integrated_ui.py","app/deepseek_provider.py","app/gpt_collaboration_provider.py",
        "app/ai_collaboration.py","app/collaboration_ledger.py","app/collaboration_chats.py","dev_ai_collaboration_lab.py",
        "DEEPSEEK_COLLABORATION.md","INTEGRATED_GUIDE.md","app/integrated_update.py",
        "integrated_update_helper.py","integrated_version.txt","run_integrated.cmd",

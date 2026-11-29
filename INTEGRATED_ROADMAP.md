@@ -99,3 +99,7 @@ Rev.21配信済み（5c96d058f9bcf134217dc69869323ebbb8aacd1c、CI46237793428 Wi
 共通Runtimeはリクエスト上限到達後にローカルtoolも停止するため、内部枠は2のまま固定経路のbefore_requestで1回に制限。Linux実Docker回帰でも一括承認ゲートを通す。共通Runtime変更なし。
 
 Rev.22配信：固定実装 f72d0f03808511eee2607c9bf6e4ddfcf105b9da / CI 46239264209 Windows139 PASS/1 SKIP、Linux成功（実Docker回帰含む）。H06/H10の実機受入は未確認。正式9/12を維持し、次は独立HLT連携ロードマップを開始。
+
+
+## HLT本体組込候補（2026-11-29 JST）
+H01〜H12は実装/CI 9/12（75%）、限定実機2/12のまま。HLT_DESKTOP_ACCEPTANCE.mdとHLT_ROADMAP.mdで連携の設計・組込・CI・配信・実機を別管理する。既存Store/Scheduler/Runtime/認証/モデル/利用量とGUIへ結線し、旧Rev.22更新器の対象一覧を維持した同梱方式を採用。新規実行許可・AI送信承認は付与していない。D3/CTL-001は独立して未解決、実機受入をCIで代用しない。

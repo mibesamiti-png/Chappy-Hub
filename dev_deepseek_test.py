@@ -1591,3 +1591,25 @@ class BatchFinalIntegrityTests(unittest.TestCase):
         self.assertEqual(report["measurements"],[{"job_number":1,"status":"PASS"}])
         self.assertEqual(report["final_integrity"],"NOT_CERTIFIED")
         self.assertNotIn("private",json.dumps(report));self.assertNotIn("secret",json.dumps(report))
+
+
+class DevelopmentAcceptanceFixtureTests(unittest.TestCase):
+    def test_fixed_target_and_dedicated_folder(self):
+        from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,validate_development_acceptance,create_development_acceptance_project
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        from app.siwc_protocol import ProtocolError
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        plan={"schema":"chappy-jobs-v2","id":"development-fixture-02","jobs":[
+          {"id":"data","task":"fixture","objective_path":"sample-data.json","read_files":[],"before_sha256":None,"objective":{"kind":"json_equals","value":{"values":[2,3,5],"total":10}}},
+          {"id":"source","task":"fixture","objective_path":"sample-code.py","read_files":[],"before_sha256":None,"objective":{"kind":"python_syntax"}}]}
+        snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan=plan)
+        self.assertEqual(validate_development_acceptance(snap),plan)
+        with self.assertRaises(ProtocolError):validate_development_acceptance(dict(snap,commit="a"*40))
+        with TemporaryDirectory() as tmp:
+            store=Store(Vault());parent=Path(tmp).resolve();(parent/"existing.txt").write_text("preserve")
+            pid=create_development_acceptance_project(store,parent)
+            project=store.read()["projects"][pid];root=Path(project["root"])
+            self.assertEqual(root.parent,parent);self.assertEqual(list(root.iterdir()),[])
+            self.assertTrue(project["acceptance_fixture"]);self.assertEqual((parent/"existing.txt").read_text(),"preserve")

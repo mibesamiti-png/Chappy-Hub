@@ -590,3 +590,51 @@ def batch_public_measurement(snapshot,result):
             "source_blob":snapshot["blob_sha"],"state":state,"total":len(plan["jobs"]),
             "measurements":measured,"historical_passes":sum(x["status"]=="PASS" for x in measured),
             "final_integrity":"MATCHED" if state=="completed" and len(measured)==len(plan["jobs"]) and all(x["status"]=="PASS" for x in measured) else "NOT_CERTIFIED"}
+
+
+DEVELOPMENT_ACCEPTANCE_TARGET={"repository":"mibesamiti-png/Chappy-Hub",
+    "branch":"chappy-work/job-fixture-v2-20261129","commit":"0c10467eaabf8b05f19658729046dd8da551a185",
+    "path":"chappy-jobs.json","blob_sha":"94a0fd4ac9403ea0a67533851e784fec07c52cda"}
+
+def validate_development_acceptance(snapshot):
+    from app.siwc_protocol import ProtocolError
+    if any(snapshot.get(k)!=v for k,v in DEVELOPMENT_ACCEPTANCE_TARGET.items()):
+        raise ProtocolError("固定受入試験のコミットまたはblobが変更されました")
+    plan=validate_batch_plan(json.dumps(snapshot["plan"],ensure_ascii=False))
+    if plan["schema"]!="chappy-jobs-v2" or plan["id"]!="development-fixture-02" or len(plan["jobs"])!=2:
+        raise ProtocolError("固定受入試験の形式が異なります")
+    jobs=plan["jobs"]
+    if [(j["id"],j["objective_path"],j["before_sha256"],j["objective"]) for j in jobs]!=[
+        ("data","sample-data.json",None,{"kind":"json_equals","value":{"values":[2,3,5],"total":10}}),
+        ("source","sample-code.py",None,{"kind":"python_syntax"})] or any(j["read_files"] for j in jobs):
+        raise ProtocolError("固定受入試験の範囲が異なります")
+    return plan
+
+def create_development_acceptance_project(store,parent):
+    from tempfile import mkdtemp
+    from pathlib import Path
+    from app.foundation_projects import register_project,validate_root
+    root=Path(mkdtemp(prefix="chappy-batch-acceptance-",dir=validate_root(parent)))
+    try:pid=register_project(store,root,"人工連続開発受入")
+    except Exception:
+        root.rmdir();raise
+    store.change(lambda s:s["projects"][pid].update(permissions={"send_files":True,"write":True},acceptance_fixture=True))
+    return pid
+
+def development_acceptance_receipt(snapshot,result,runtime,workspace,events):
+    plan=validate_development_acceptance(snapshot)
+    stages=[(j["id"],stage,name) for j in plan["jobs"] for stage,name in enumerate(("GPT","DeepSeek","GPT"))]
+    observed=[(x.get("job"),x.get("stage"),x.get("participant")) for x in runtime.get("batch_records",[])]
+    writes=[x for x in events if x.get("tool")=="local_write"]
+    exact_writes=len(writes)==2 and [(x.get("job"),x.get("path")) for x in writes]==[(j["id"],j["objective_path"]) for j in plan["jobs"]] and all(
+        observed_development_write(workspace,j,events) for j in plan["jobs"])
+    cross_read=any(x.get("job")=="source" and x.get("tool")=="local_read" and x.get("path")=="sample-data.json" for x in events)
+    review_reads=all(any(x.get("job")==j["id"] and x.get("stage")==2 and x.get("tool")=="local_read" and x.get("path")==j["objective_path"] for x in events) for j in plan["jobs"])
+    ok=(result.get("state")=="completed" and result.get("completed")==2 and runtime.get("usage_missing")==0 and
+        runtime.get("batch_integrity")=={"state":"MATCHED","jobs":2} and observed==stages and exact_writes and cross_read and review_reads)
+    return {"schema":"chappy-development-acceptance-v1","status":"PASS_LIMITED" if ok else "NOT_VERIFIED",
+            "source_commit":snapshot["commit"],"source_blob":snapshot["blob_sha"],"stages":len(observed),
+            "measured_jobs":result.get("completed",0),"requests":runtime.get("requests",0),"usage_missing":runtime.get("usage_missing"),
+            "writes_match":bool(exact_writes),"cross_job_read":cross_read,"review_reads":review_reads,
+            "not_tested":["Python実行・Windows Docker","GitHub書込み","無人再起動","科学研究"],
+            "note":"固定実行経路のローカル証拠。構文判定は関数の機能保証ではない。"}

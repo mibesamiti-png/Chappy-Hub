@@ -309,3 +309,12 @@ def fetch_trading_lab_startup_history(token,*,reader=rest_json):
     from app.foundation_interfaces import ctl_startup_status_history
     if not valid_github_token(token):raise ProtocolError("Trading Labの認証が必要です")
     return ctl_startup_status_history(reader(token,"https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments?per_page=100"))
+
+
+def fetch_development_acceptance_plan(token,*,reader=rest_json):
+    from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET as target,validate_development_acceptance
+    if not valid_github_token(token):raise ProtocolError("GitHub認証が必要です")
+    owner,repo=target["repository"].split("/")
+    snap=fetch_batch_plan(token,owner,repo,target["branch"],target["path"],reader=reader)
+    validate_development_acceptance(snap)
+    return snap

@@ -121,7 +121,7 @@ class Runtime:
         if self.data['tools']>=self.budget.tools:raise ProtocolError('ツール回数の上限です')
         self.check();self.data['tools']+=1;self.data['phase']='tool_in_flight';self.save()
 
-    def run(self,prompt,execute,commit,objective=None):
+    def run(self,prompt,execute,commit,objective=None,checkpoint_stop=None):
         self.started=time.monotonic()
         self.state('running')
         current=self.budget.continuation if self.data['turns'] else prompt
@@ -132,6 +132,8 @@ class Runtime:
                 commit(current,answer)
                 self.data['turns']+=1;self.data['last_answer']=answer;self.data['phase']='checkpoint';self.save()
                 if objective and objective():self.state('completed');return
+                if checkpoint_stop is not None and checkpoint_stop():
+                    self.state('stopped');return
                 if not objective and ((self.budget.early_done and answer.rstrip().endswith('[DONE]')) or (self.budget.end_text and self.budget.end_text in answer)):
                     self.state('completed');return
                 if self.data['turns']>=self.budget.turns:break

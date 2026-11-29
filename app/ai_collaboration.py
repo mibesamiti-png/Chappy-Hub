@@ -237,7 +237,7 @@ def batch_objective(workspace,job):
             return hashlib.sha256(path.read_bytes()).hexdigest()==job["objective_sha256"]
     except (OSError,ProtocolError):return False
 
-def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:None,measure=None,stop_at_boundary=lambda:False,resume=False):
+def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:None,measure=None,stop_at_boundary=lambda:False,resume=False,test_checkpoint=None):
     """One finite shared budget, three roles per job, stop on unverified objective.
     Existing files and model claims cannot establish success by themselves."""
     import asyncio
@@ -257,6 +257,10 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
         records=[];results=[]
     for j in jobs:workspace.path(j["objective_path"])
     pending=[]
+    if test_checkpoint is not None:
+        validate_development_acceptance(runtime.data["batch_snapshot"])
+        if resume or not v2 or test_checkpoint!=1 or runtime.data.get("development_acceptance_checkpoint") is not None:
+            raise ProtocolError("受入試験境界の設定が不正です")
     runtime.data.update(provider="Batch",batch_plan=plan,batch_records=records,batch_results=results,batch_stage=0)
     runtime.save()
     def verify_completed():
@@ -310,6 +314,8 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
                                 "objective_path":job["objective_path"],"objective_sha256":job["objective_sha256"]})
             runtime.data["batch_results"]=[dict(x) for x in results]
             if not ok or (len(results)<len(jobs) and stop_at_boundary()):runtime.control.stop.set()
+            elif test_checkpoint is not None and len(results)==test_checkpoint:
+                runtime.data["development_acceptance_checkpoint"]={"state":"REQUESTED","completed":len(results)}
         runtime.save();notify(dict(record))
     def objective():
         verify_completed()
@@ -318,7 +324,10 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
             runtime.save()
             return True
         return False
-    runtime.run(plan["id"],execute,commit,objective=objective)
+    def boundary_test():
+        return (test_checkpoint is not None and
+                runtime.data.get("development_acceptance_checkpoint",{}).get("state")=="REQUESTED")
+    runtime.run(plan["id"],execute,commit,objective=objective,checkpoint_stop=boundary_test if test_checkpoint is not None else None)
     return {"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],"results":results,
             "completed":sum(x["status"]=="PASS" for x in results),"total":len(jobs),
             "requests":runtime.data["requests"],"usage_missing":runtime.data["usage_missing"]}
@@ -632,9 +641,35 @@ def development_acceptance_receipt(snapshot,result,runtime,workspace,events):
     review_reads=all(any(x.get("job")==j["id"] and x.get("stage")==2 and x.get("tool")=="local_read" and x.get("path")==j["objective_path"] for x in events) for j in plan["jobs"])
     ok=(result.get("state")=="completed" and result.get("completed")==2 and runtime.get("usage_missing")==0 and
         runtime.get("batch_integrity")=={"state":"MATCHED","jobs":2} and observed==stages and exact_writes and cross_read and review_reads)
+    checkpoint=runtime.get("development_acceptance_checkpoint",{})
+    boundary_verified=(checkpoint.get("state")=="RELOADED" and checkpoint.get("completed")==1 and checkpoint.get("turns")==3 and
+        type(checkpoint.get("requests")) is int and 0<checkpoint["requests"]<runtime.get("requests",0) and
+        runtime.get("tools",0)>=checkpoint.get("tools",0) and runtime.get("seconds",0)>=checkpoint.get("seconds",0))
+    if checkpoint and not boundary_verified:ok=False
     return {"schema":"chappy-development-acceptance-v1","status":"PASS_LIMITED" if ok else "NOT_VERIFIED",
+            "checkpoint_reload_verified":boundary_verified,
             "source_commit":snapshot["commit"],"source_blob":snapshot["blob_sha"],"stages":len(observed),
             "measured_jobs":result.get("completed",0),"requests":runtime.get("requests",0),"usage_missing":runtime.get("usage_missing"),
             "writes_match":bool(exact_writes),"cross_job_read":cross_read,"review_reads":review_reads,
             "not_tested":["Python実行・Windows Docker","GitHub書込み","無人再起動","科学研究"],
             "note":"固定実行経路のローカル証拠。構文判定は関数の機能保証ではない。"}
+
+
+def reload_development_acceptance_checkpoint(runtime,workspace):
+    """Reload only the predetermined test checkpoint, not a real stop/error.
+    Keep the same control object, budget, counters, and scheduler reservation."""
+    from app.foundation_runtime import Runtime
+    from app.siwc_protocol import ProtocolError
+    runtime.check()
+    old=runtime.store.read()["runs"][runtime.id]
+    if old!=runtime.data or old.get("state")!="stopped" or old.get("development_acceptance_checkpoint")!={"state":"REQUESTED","completed":1}:
+        raise ProtocolError("受入境界を確認できません")
+    plan=validate_development_acceptance(old["batch_snapshot"])
+    if validate_batch_resume(old,plan,workspace)!=1 or runtime.control.stop.is_set():
+        raise ProtocolError("受入境界の再開が拒否されました")
+    resumed=Runtime(runtime.store,runtime.cid,runtime.project,runtime.budget,runtime.control,runtime.notify,run_id=runtime.id)
+    resumed.github_write=False
+    resumed.data["development_acceptance_checkpoint"]={"state":"RELOADED","completed":1,
+        "turns":old["turns"],"requests":old["requests"],"tools":old["tools"],"seconds":old["seconds"]}
+    resumed.save()
+    return resumed

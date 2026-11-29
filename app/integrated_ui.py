@@ -1104,6 +1104,7 @@ class IntegratedApp(FoundationApp):
                 base=self.writebase.get().strip();ProjectWriteTools(owner,repo,branch,base)
                 report_config=(str(files[0].resolve()),owner,repo,branch,base,token)
             if not self.approve_dialog("固定ジョブ列の実行",{"snapshot":snap,"project":project["root"],
+                "acceptance_checkpoint":"1件完了後に試験用停止・保存状態を読み直して同一予算で再開（利用者の停止は尊重）" if acceptance and not resume_id else None,
                 "models":[gm_id,dm_id],"max_requests":12*len(plan["jobs"]),"max_seconds":900,
                 "report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
                 "isolation":{"docker":runner.docker,"image":runner.image} if runner else None,"note":(
@@ -1217,13 +1218,22 @@ class IntegratedApp(FoundationApp):
                 runtime.data["batch_operations"]=list(scoped_events);runtime.save()
                 messages.append(("record",rec))
             def work():
+                nonlocal runtime
                 try:
                     if runner:
                         messages.append(("progress","固定Docker隔離検証中（AIコードは未実行）"))
                         qualification.qualify(runner,stopped=control.stop.is_set)
-                    result=run_job_batch(runtime,plan,workspace,[participant("GPT",gm_id),participant("DeepSeek",dm_id)],
-                        approve=stage_approve,notify=record_stage,measure=measure if v2 else None,
-                        stop_at_boundary=boundary.is_set if v2 else lambda:False,resume=bool(resume_id))
+                    def run_part(resuming=False,checkpoint=None):
+                        return run_job_batch(runtime,plan,workspace,[participant("GPT",gm_id),participant("DeepSeek",dm_id)],
+                            approve=stage_approve,notify=record_stage,measure=measure if v2 else None,
+                            stop_at_boundary=boundary.is_set if v2 else lambda:False,resume=resuming,test_checkpoint=checkpoint)
+                    result=run_part(bool(resume_id),1 if acceptance and not resume_id else None)
+                    if acceptance and not resume_id and not control.stop.is_set() and not boundary.is_set() and runtime.data.get("development_acceptance_checkpoint")=={"state":"REQUESTED","completed":1}:
+                        from app.ai_collaboration import reload_development_acceptance_checkpoint
+                        check_scope()
+                        runtime=reload_development_acceptance_checkpoint(runtime,workspace)
+                        messages.append(("progress","保存済みジョブ境界から同一予算で再開（完了済みジョブは繰返さない）"))
+                        result=run_part(True)
                 except Exception as e:
                     if runtime.data["state"]=="queued":runtime.state("needs_review")
                     result={"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],

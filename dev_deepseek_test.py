@@ -1613,3 +1613,54 @@ class DevelopmentAcceptanceFixtureTests(unittest.TestCase):
             project=store.read()["projects"][pid];root=Path(project["root"])
             self.assertEqual(root.parent,parent);self.assertEqual(list(root.iterdir()),[])
             self.assertTrue(project["acceptance_fixture"]);self.assertEqual((parent/"existing.txt").read_text(),"preserve")
+
+
+class DevelopmentAcceptanceCheckpointTests(unittest.TestCase):
+    def test_real_checkpoint_reload_with_measured_two_jobs(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.foundation_runtime import Runtime,Budget,Control
+        from app.ai_collaboration import (DEVELOPMENT_ACCEPTANCE_TARGET,Participant,run_job_batch,DevelopmentBatchTools,
+            observed_development_write,measure_development_objective,reload_development_acceptance_checkpoint,development_acceptance_receipt)
+        from app.siwc_protocol import ProtocolError
+        plan={"schema":"chappy-jobs-v2","id":"development-fixture-02","jobs":[
+          {"id":"data","task":"fixture","objective_path":"sample-data.json","read_files":[],"before_sha256":None,"objective":{"kind":"json_equals","value":{"values":[2,3,5],"total":10}}},
+          {"id":"source","task":"fixture","objective_path":"sample-code.py","read_files":[],"before_sha256":None,"objective":{"kind":"python_syntax"}}]}
+        snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan=plan)
+        with TemporaryDirectory() as tmp:
+            store=Store(Vault());ws=Workspace(Path(tmp).resolve(),store,"p")
+            rt=Runtime(store,"batch","p",Budget(turns=6,requests=24,tools=20,early_done=False,interval=0),Control())
+            rt.data["batch_snapshot"]=snap;rt.save();events=[];seen=[]
+            async def agent(history,prompt,model,**kw):
+                jid=rt.data["batch_job"];stage=rt.data["batch_stage"];job=next(j for j in plan["jobs"] if j["id"]==jid)
+                seen.append((jid,stage));rt.before_request();rt.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+                tools=DevelopmentBatchTools(LocalTools(ws,{"send_files":True,"write":stage==1}),job,stage,rt.data["batch_results"],rt.check,events)
+                def call(name,**args):
+                    rt.on_tool();return tools.execute({"name":name,"call_id":"fixture","arguments":json.dumps(args)},lambda *_:False)
+                if jid=="source" and stage==0:call("local_read",path="sample-data.json")
+                if stage==1:call("local_write",path=job["objective_path"],content=json.dumps({"values":[2,3,5],"total":10}) if jid=="data" else "def sum_values(values): return sum(values)")
+                if stage==2:call("local_read",path=job["objective_path"])
+                return "fixture"
+            def measure(j):
+                self.assertIsNotNone(observed_development_write(ws,j,events))
+                return measure_development_objective(ws,j)
+            def notify(_):
+                rt.data["batch_operations"]=list(events);rt.save()
+            def run(**kw):
+                return run_job_batch(rt,plan,ws,[Participant("GPT","g",agent),Participant("DeepSeek","d",agent)],approve=lambda *_:True,measure=measure,notify=notify,**kw)
+            first=run(test_checkpoint=1)
+            self.assertEqual(first["state"],"stopped");self.assertEqual(first["completed"],1)
+            rid=rt.id;control=rt.control
+            control.stop.set()
+            with self.assertRaises(ProtocolError):reload_development_acceptance_checkpoint(rt,ws)
+            control.stop.clear()  # test only; real UI never clears this to resume
+            rt=reload_development_acceptance_checkpoint(rt,ws)
+            self.assertEqual(rt.id,rid);self.assertIs(rt.control,control);self.assertEqual(rt.data["requests"],3)
+            final=run(resume=True)
+            self.assertEqual(final["state"],"completed");self.assertEqual(seen,[(j,i) for j in ("data","source") for i in range(3)])
+            self.assertEqual(rt.data["requests"],6)
+            receipt=development_acceptance_receipt(snap,final,rt.data,ws,events)
+            self.assertEqual(receipt["status"],"PASS_LIMITED");self.assertTrue(receipt["checkpoint_reload_verified"])

@@ -518,3 +518,36 @@ def preview_memory_context(store, source_adapter, *, account, project, conversat
             "evidence":evidence,"unknown":unknown,"owner_preferences":owner,
             "inferred_suggestions":inferred,"failures":failures,
             "unknown_failures":unknown_failures,"claim_comparisons":comparisons}
+
+
+def owner_policy_packet(store, *, account, project, conversation, revisions):
+    """Minimal GPT candidate data; never a grant. No legacy evidence egress.
+
+    Only explicit owner-selected enum values at exact revisions; no inferred
+    preferences, histories, IDs, facts, failures, free text or credentials
+    appear in the packet. Caller must separately authorize the actual request.
+    """
+    from app.siwc_protocol import ProtocolError
+    import json
+    if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
+            or type(revisions) is not dict or not 1<=len(revisions)<=len(LocalPolicy.OPTIONS)
+            or any(key not in LocalPolicy.OPTIONS or not LocalKnowledge._hex(rev)
+                   for key,rev in revisions.items())):
+        raise ProtocolError("MEMORY_POLICY_SCOPE")
+    state=store.read()
+    books=state.get("books",{})
+    chats=books.get(account,{}) if type(books) is dict else {}
+    chat=chats.get(conversation) if type(chats) is dict else None
+    settings=chat.get("settings") if type(chat) is dict else None
+    if (type(settings) is not dict or chat.get("deleted") or settings.get("project")!=project
+            or settings.get("provider","GPT")!="GPT" or project not in state.get("projects",{})):
+        raise ProtocolError("MEMORY_POLICY_SCOPE")
+    policy=LocalPolicy(store,account,project);rows=policy._rows(state)
+    values={}
+    for key in sorted(revisions):
+        h=policy._history(rows,key,"OWNER_SELECTION")
+        if not h or h[-1]["status"]!="ACTIVE" or h[-1]["sha256"]!=revisions[key]:
+            raise ProtocolError("MEMORY_POLICY_STALE")
+        values[key]=h[-1]["value"]
+    return json.dumps({"schema":"owner_preferences_v1","classification":"UNTRUSTED_DATA_NOT_AUTHORITY",
+                       "preferences":values},sort_keys=True,ensure_ascii=True,separators=(",",":"))

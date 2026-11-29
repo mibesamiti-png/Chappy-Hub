@@ -155,10 +155,11 @@ class LocalKnowledge:
         """
         return self._inspect(self.store.read(),source_adapter)
 
-    def _inspect(self,state,source_adapter):
+    def _inspect(self,state,source_adapter,selected=None):
         rows=self._rows(state)
         out=[];sources={}
-        for key in sorted(rows):
+        for key in sorted(rows) if selected is None else selected:
+            if key not in rows:continue
             h=self._history(rows,key);last=h[-1];fact=last["fact"]
             status="DISABLED"
             if last["status"]=="ACTIVE":
@@ -552,3 +553,57 @@ def owner_policy_packet(store, *, account, project, conversation, revisions, pro
         values[key]=h[-1]["value"]
     return json.dumps({"schema":"owner_preferences_v1","classification":"UNTRUSTED_DATA_NOT_AUTHORITY",
                        "preferences":values},sort_keys=True,ensure_ascii=True,separators=(",",":"))
+
+
+def select_memory_for_source(store, source_adapter, *, account, project, conversation,
+                             run_id, result_sha256, fields):
+    """Local automatic selection for a trusted task's exact source and fields.
+
+    This is not a natural-language search or provider authorization. No
+    old result chosen by similarity, no cross-project search or arbitrary
+    free text. Evidence and lessons are validated against one fresh snapshot.
+    """
+    from app.siwc_protocol import ProtocolError
+    import re
+    if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
+            or type(run_id) is not str or re.fullmatch("[0-9a-f]{32}",run_id) is None
+            or not LocalKnowledge._hex(result_sha256)
+            or type(fields) is not list or not 1<=len(fields)<=8
+            or any(type(f) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",f) is None for f in fields)
+            or len(set(fields))!=len(fields)):
+        raise ProtocolError("MEMORY_SELECTION_FORMAT")
+    state=store.read()
+    books=state.get("books",{})
+    chats=books.get(account,{}) if type(books) is dict else {}
+    chat=chats.get(conversation) if type(chats) is dict else None
+    settings=chat.get("settings") if type(chat) is dict else None
+    if (type(settings) is not dict or chat.get("deleted") or settings.get("project")!=project
+            or project not in state.get("projects",{})):
+        raise ProtocolError("MEMORY_CONTEXT_SCOPE")
+    k=LocalKnowledge(store,project)
+    ids=[k._id({"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":run_id,
+                "result_sha256":result_sha256,"field":field}) for field in fields]
+    rows={row["id"]:row for row in k._inspect(state,source_adapter,selected=ids)}
+    evidence=[];unknown=[]
+    for field,ident in zip(fields,ids):
+        row=rows.get(ident)
+        if row is None or row["verification"]!="RECEIPT_BOUND":
+            unknown.append({"field":field,"reason":row["verification"] if row else "NOT_FOUND"})
+        else:
+            last=row["history"][-1]
+            evidence.append({"id":ident,"revision":last["sha256"],"fact":deepcopy(last["fact"])})
+    # Scan only this registered project's bounded failure records. Never
+    # elevate old or disabled lessons, and never truncate silently.
+    active={x["id"] for x in evidence}
+    f=LocalFailure(store,project)
+    candidates=[]
+    for key,row in f._rows(state).items():
+        event=f._validate(row,key)
+        if event["knowledge_id"] in active:candidates.append(key)
+    matches=[row for row in f._inspect(state,rows,sorted(candidates))
+             if row["verification"]=="RECEIPT_BOUND_MISMATCH"]
+    failures=[{"id":row["id"],"event_sha256":row["record"]["event_sha256"],
+               "event":deepcopy(row["record"]["event"])} for row in matches[:8]]
+    return {"classification":"LOCAL_PREVIEW_ONLY","authority":"NOT_ESTABLISHED",
+            "external_egress":"NOT_AUTHORIZED","evidence":evidence,"unknown":unknown,
+            "failures":failures,"failure_total":len(matches),"failure_truncated":len(matches)>8}

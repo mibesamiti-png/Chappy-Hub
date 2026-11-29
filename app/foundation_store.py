@@ -27,6 +27,17 @@ class Store:
             return deepcopy(result)
 
 
+    def save_draft(self,account,cid,content):
+        """Compare against durable state under the existing vault lock."""
+        with self.lock:
+            state=self.vault.load()
+            drafts=state.get('drafts',{}).get(account,{})
+            if cid in drafts and drafts[cid]==content:return False
+            state.setdefault('drafts',{}).setdefault(account,{})[cid]=content
+            self.vault.save(state)
+            return True
+
+
 class LocalKnowledge:
     """Versioned, local-only knowledge in the existing Store.
 
@@ -142,7 +153,10 @@ class LocalKnowledge:
         A digest is an identity/integrity check, not independent scientific proof.
         No automatic egress, authority, or assumption that an old fact is current.
         """
-        state=self.store.read();rows=self._rows(state)
+        return self._inspect(self.store.read(),source_adapter)
+
+    def _inspect(self,state,source_adapter):
+        rows=self._rows(state)
         out=[];sources={}
         for key in sorted(rows):
             h=self._history(rows,key);last=h[-1];fact=last["fact"]
@@ -180,3 +194,107 @@ class LocalKnowledge:
                     "classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
                     "authority":"NOT_ESTABLISHED"})
         return {"items":matches[:limit],"total":len(matches),"truncated":len(matches)>limit}
+
+
+class LocalFailure:
+    """M3 typed mismatch lessons. Initial source: synthetic assertion only.
+
+    No extraction from natural-language responses or attribution to a real AI.
+    Existing LocalKnowledge verifies evidence in the same Store transaction.
+    """
+    def __init__(self, store, project):
+        self.knowledge=LocalKnowledge(store,project)
+        self.store=store
+        self.project=project
+
+    def _rows(self,state,create=False):
+        from app.siwc_protocol import ProtocolError
+        self.knowledge._rows(state)
+        root=state.setdefault("local_failures_v1",{}) if create else state.get("local_failures_v1",{})
+        if type(root) is not dict:raise ProtocolError("FAILURE_FORMAT")
+        rows=root.setdefault(self.project,{}) if create else root.get(self.project,{})
+        if type(rows) is not dict:raise ProtocolError("FAILURE_FORMAT")
+        return rows
+
+    def _validate(self,row,key):
+        from app.siwc_protocol import ProtocolError
+        k=self.knowledge
+        if (type(row) is not dict or set(row)!={"schema","project","event","event_sha256","disabled"}
+                or type(row["schema"]) is not int or row["schema"]!=1
+                or row["project"]!=self.project or type(row["event"]) is not dict):
+            raise ProtocolError("FAILURE_FORMAT")
+        e=row["event"]
+        if (set(e)!={"origin","knowledge_id","knowledge_revision","observed","asserted_value",
+                    "asserted_unit","finding","cause","prevention","scope"}
+                or e["origin"]!="SYNTHETIC_ASSERTION" or not k._hex(e["knowledge_id"])
+                or not k._hex(e["knowledge_revision"]) or type(e["asserted_value"]) is not int
+                or not 0<=e["asserted_value"]<=2**63-1
+                or e["finding"]!="VALUE_MISMATCH" or e["cause"]!="UNDETERMINED"
+                or e["prevention"]!="COMPARE_TYPED_VALUE_WITH_RECEIPT"
+                or e["scope"]!="SAME_FIELD_UNIT_AND_EVIDENCE"):
+            raise ProtocolError("FAILURE_EVENT")
+        k._validate_fact(e["observed"])
+        if (e["knowledge_id"]!=k._id(e["observed"]) or e["asserted_unit"]!=e["observed"]["unit"]
+                or e["asserted_value"]==e["observed"]["value"]
+                or row["event_sha256"]!=k._digest(e)
+                or key!=k._digest({"project":self.project,"event":e})):
+            raise ProtocolError("FAILURE_EVENT")
+        disabled=row["disabled"]
+        if disabled is not None and disabled!={"previous":row["event_sha256"],
+                "sha256":k._digest({"previous":row["event_sha256"],"status":"DISABLED"})}:
+            raise ProtocolError("FAILURE_HISTORY")
+        return e
+
+    def record_synthetic_mismatch(self,source_adapter,*,knowledge_id,expected_revision,value,unit):
+        from app.siwc_protocol import ProtocolError
+        k=self.knowledge
+        if not k._hex(knowledge_id) or not k._hex(expected_revision) or type(value) is not int or not 0<=value<=2**63-1:
+            raise ProtocolError("FAILURE_ASSERTION")
+        def action(state):
+            found=next((x for x in k._inspect(state,source_adapter) if x["id"]==knowledge_id),None)
+            if found is None or found["verification"]!="RECEIPT_BOUND" or found["history"][-1]["sha256"]!=expected_revision:
+                raise ProtocolError("FAILURE_EVIDENCE")
+            fact=found["history"][-1]["fact"]
+            if unit!=fact["unit"]:raise ProtocolError("FAILURE_UNIT")
+            if value==fact["value"]:return {"status":"MATCH","id":None}
+            event={"origin":"SYNTHETIC_ASSERTION","knowledge_id":knowledge_id,
+                "knowledge_revision":expected_revision,"observed":deepcopy(fact),
+                "asserted_value":value,"asserted_unit":unit,"finding":"VALUE_MISMATCH",
+                "cause":"UNDETERMINED","prevention":"COMPARE_TYPED_VALUE_WITH_RECEIPT",
+                "scope":"SAME_FIELD_UNIT_AND_EVIDENCE"}
+            key=k._digest({"project":self.project,"event":event})
+            rows=self._rows(state,create=True)
+            if key in rows:
+                self._validate(rows[key],key)
+                return {"status":"DISABLED" if rows[key]["disabled"] is not None else "EXISTING","id":key}
+            if len(rows)>=2048:raise ProtocolError("FAILURE_CAPACITY")
+            rows[key]={"schema":1,"project":self.project,"event":event,"event_sha256":k._digest(event),"disabled":None}
+            return {"status":"RECORDED","id":key}
+        return self.store.change(action)
+
+    def disable(self,key,expected_sha256):
+        from app.siwc_protocol import ProtocolError
+        k=self.knowledge
+        def action(state):
+            row=self._rows(state).get(key);self._validate(row,key)
+            if row["event_sha256"]!=expected_sha256 or row["disabled"] is not None:
+                raise ProtocolError("FAILURE_STALE")
+            row["disabled"]={"previous":expected_sha256,
+                "sha256":k._digest({"previous":expected_sha256,"status":"DISABLED"})}
+        self.store.change(action)
+
+    def inspect(self,source_adapter):
+        state=self.store.read();rows=self._rows(state)
+        knowledge={x["id"]:x for x in self.knowledge._inspect(state,source_adapter)}
+        out=[]
+        for key in sorted(rows):
+            row=rows[key];event=self._validate(row,key)
+            fact=knowledge.get(event["knowledge_id"])
+            status="DISABLED" if row["disabled"] is not None else "EVIDENCE_UNAVAILABLE_OR_CHANGED"
+            if status!="DISABLED" and fact and fact["verification"]=="RECEIPT_BOUND" and (
+                    fact["history"][-1]["sha256"]==event["knowledge_revision"]
+                    and fact["history"][-1]["fact"]==event["observed"]):
+                status="RECEIPT_BOUND_MISMATCH"
+            out.append({"id":key,"record":row,"verification":status,"classification":"LOCAL_ONLY",
+                        "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"})
+        return out

@@ -103,6 +103,7 @@ class DesktopLink:
         self.status='未設定 / 研究ロック中'
         self.window=None
         self.next_probe={}
+        self.next_scan=0.0
 
 
     def busy(self):
@@ -111,9 +112,10 @@ class DesktopLink:
     def active(self):
         return any(r.runtime is not None and r.runtime.id in self.o.scheduler.jobs for r in self.runs.values())
 
-    def snapshot(self):
+    def snapshot(self,state=None):
         # Redacted local GUI view; never return the pairing key/config record.
-        state=self.o.store.read()
+        # Reuse the current scan snapshot only for display, not authorization.
+        if state is None:state=self.o.store.read()
         rows=[]
         for sid,cfg in state.get('hlt_project_bindings',{}).items():
             run=state.get('runs',{}).get(cfg.get('run_id'),{})
@@ -166,11 +168,15 @@ class DesktopLink:
     def _identity(self,roles):
         return self.hlt.provider_identity(self.o.vault,self.o.deepseek_key,roles)
 
-    def poll(self):
+    def poll(self,*,force=False):
         h=self.hlt;o=self.o
+        changed=False
+        # Drain asynchronous results on every GUI event tick. Only the
+        # discovery/display scan is throttled; runtime authority is unchanged.
         while True:
             try:kind,sid,value=self.results.get_nowait()
             except queue.Empty:break
+            changed=True
             if kind=='probe':
                 self.probes.pop(sid,None)
                 if self.closing or o.scheduler.updating:continue
@@ -191,9 +197,19 @@ class DesktopLink:
                     self.blocked[sid]='保存状態・権限・接続相手を要確認'
             elif kind=='stop':
                 self.status='停止通知: '+value
+        now=time.monotonic()
+        if not force and not changed and now<self.next_scan:return self.status
+        # No persistent decrypted Store cache. One fresh snapshot per scan,
+        # regardless of number of past trials or whether the GUI is open.
+        interval=.25 if (self.probes or getattr(o.scheduler,'jobs',{})) else 1.0
+        self.next_scan=now+interval
+        try:state=o.store.read()
+        except Exception:
+            self.status='保存記録を要確認 / 自動再実行なし'
+            raise
         if not self.closing and not o.scheduler.updating and not o.busy and not o.lab_open:
-            for sid,cfg in o.store.read().get('hlt_project_bindings',{}).items():
-                saved=o.store.read().get('runs',{}).get(cfg.get('run_id'),{})
+            for sid,cfg in state.get('hlt_project_bindings',{}).items():
+                saved=state.get('runs',{}).get(cfg.get('run_id'),{})
                 if saved.get('hlt_terminal'):
                     continue
                 if (sid in self.attempted or sid in self.blocked or sid in self.probes or cfg.get('revoked') or
@@ -204,7 +220,7 @@ class DesktopLink:
                     continue
                 try:
                     binding=h.SavedProjectBinding(o.store,cfg['project'],sid)
-                    catalog=o.catalog or o.store.read().get('hlt_catalogs',{}).get(sid,[])
+                    catalog=o.catalog or state.get('hlt_catalogs',{}).get(sid,[])
                     svc=self.runs.get(sid)
                     if svc is None:
                         svc=h.BoundRun(binding,o.scheduler,o.ledger,o.ledger_lock,
@@ -224,18 +240,19 @@ class DesktopLink:
                     self.probes[sid]=t;t.start()
                 except Exception:
                     self.blocked[sid]='認証・保存記録を要確認 / 再許可なし'
-        rows=self.snapshot()
+        rows=self.snapshot(state)
         if rows:
             r=rows[-1]
             self.status='%s / 通信 %s/%s / AI %s/%s / 人工サイクル %s/2' % (
                 r['state'],r['ticks'],r['max_ticks'],r['requests'],r['max_decisions'],
                 r['cycles'] if r['cycles'] is not None else '—')
         if self.window is not None and self.window.winfo_exists():
-            self.info.set(self.describe())
+            info=self.describe(rows)
+            if self.info.get()!=info:self.info.set(info)
         return self.status
 
-    def describe(self):
-        rows=self.snapshot()
+    def describe(self,rows=None):
+        if rows is None:rows=self.snapshot()
         if not rows:return '接続未設定。初回だけLab側で有限実行を承認し、暗号化された接続情報を選択してください。'
         return '\n\n'.join('状態: {state}\n通信: {ticks}/{max_ticks}  AI: {requests}/{max_decisions}'
             '  API報告トークン: {tokens}/{token_limit}（Work総利用量ではありません）\n人工サイクル: {cycles}/2  理由: {reason}'
@@ -342,7 +359,7 @@ class DesktopLink:
                         roles=roles,approved=True,provider_identity=identity)
                     o.store.change(lambda s:s.setdefault('hlt_catalogs',{}).__setitem__(pairing.session_id,list(o.catalog)))
                     summary.set('設定保存済み。有効な同一設定で自動接続します。')
-                    self.poll()
+                    self.poll(force=True)
                 except Exception:
                     summary.set('接続・権限・保存の照合に失敗。上限や許可は再作成しません。')
             d.after(100,ready)

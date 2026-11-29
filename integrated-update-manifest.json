@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "78736d7c2d2af4ced398b83088118170180de4ff",
-  "revision": 26,
-  "notes": "既知の人工課題を明示した実AI連携受入へ変更。全判断の意味条件を送信前検証し、API報告利用量をWork総利用量と区別。旧取消済み試験の再開・再試行は行いません。",
+  "commit": "4d4eb86ad580e447ad132f1c0a87b40affc23a80",
+  "revision": 27,
+  "notes": "HLTの試験別AI利用量と台帳の照合、拒否回答のローカル保存、異常時の自動取消・署名付き停止を追加。実AIの再試行・許可の復活なし。",
   "files": {
-    "app/integrated_ui.py": "15995e42491966309a1c665d5eaa840b84ab1264eb3149ecf7c12c07605931f7",
+    "app/integrated_ui.py": "7b594cd1b19ff9276f15f8466b110eef9ce1a3b09fba79fd1fef5fa44a16cf64",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",

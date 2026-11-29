@@ -292,6 +292,87 @@ class FoundationTests(unittest.TestCase):
         # No simulated rewrite or provider request is performed. Tokens, provider
         # latency and repair effectiveness are NOT MEASURED by this fixture.
 
+
+    def test_memory_m7_adversarial_stale_disabled_and_foreign_lessons(self):
+        """Negative controls: a remembered mistake is not universal truth."""
+        from app.foundation_store import LocalKnowledge,LocalFailure,LocalPolicy,preview_memory_context
+        other=tempfile.TemporaryDirectory();self.addCleanup(other.cleanup)
+        pid2=register_project(self.store,Path(other.name).resolve(),"independent fixture")
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}},
+                       "other_chat":{"settings":{"project":pid2}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        foreign=LocalKnowledge(self.store,pid2);foreign_f=LocalFailure(self.store,pid2)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        unrelated={**fact,"field":"another_minutes","value":0}
+        ident,uid=k.capture(lambda *a:[deepcopy(fact),deepcopy(unrelated)])
+        fid2=foreign.capture(lambda *a:[deepcopy(fact)])[0]
+        def adapter(state,project,rid):
+            return [deepcopy(fact),deepcopy(unrelated)] if project==self.pid else [deepcopy(fact)]
+        revisions={r["id"]:r["history"][-1]["sha256"] for r in k.inspect(adapter)}
+        rev=revisions[ident];urev=revisions[uid]
+        foreign_rev=foreign.inspect(adapter)[0]["history"][-1]["sha256"]
+        fid=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=rev,
+                                        value=0,unit="minutes")["id"]
+        foreign_lesson=foreign_f.record_synthetic_mismatch(adapter,knowledge_id=fid2,
+                      expected_revision=foreign_rev,value=0,unit="minutes")["id"]
+        self.assertNotEqual(ident,fid2)
+        self.assertNotEqual(fid,foreign_lesson)
+        p=LocalPolicy(self.store,"account",self.pid)
+        q=LocalPolicy(self.store,"account",pid2)
+        policy=p.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+        p.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+        q.record_owner_selection("development_priority","EXPLORE_FIRST",expected_revision=None)
+        claim={"knowledge_id":ident,"expected_revision":rev,"field":"tail_minutes",
+               "value":0,"unit":"minutes"}
+        args={"account":"account","project":self.pid,"conversation":"chat",
+              "knowledge_ids":[ident,uid,fid2],"failure_ids":[fid,foreign_lesson],
+              "claims":[claim,{"knowledge_id":uid,"expected_revision":urev,
+                               "field":"another_minutes","value":0,"unit":"minutes"}]}
+        def preview(src=adapter,**changes):
+            before=self.store.read()
+            out=preview_memory_context(self.store,src,**{**args,**changes})
+            self.assertEqual(before,self.store.read())
+            self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+            self.assertEqual(out["authority"],"NOT_ESTABLISHED")
+            return out
+        current=preview()
+        self.assertEqual([r["status"] for r in current["claim_comparisons"]],
+                         ["VALUE_MISMATCH","MATCH"])
+        self.assertEqual([r["id"] for r in current["failures"]],[fid])
+        self.assertEqual(current["unknown_failures"],[{"id":foreign_lesson,"reason":"NOT_FOUND"}])
+        self.assertIn({"id":fid2,"reason":"NOT_FOUND"},current["unknown"])
+        self.assertEqual(current["owner_preferences"][0]["value"],"COMPLETE_FIRST")
+        self.assertEqual(current["inferred_suggestions"][0]["value"],"EXPLORE_FIRST")
+        # Same number 0 is correct for an unrelated field, not an error.
+        # A changed source invalidates the old lesson rather than replacing it.
+        def changed(state,project,rid):
+            return [{**fact,"value":0},deepcopy(unrelated)]
+        stale=preview(changed)
+        self.assertEqual(stale["failures"],[])
+        self.assertEqual([r["status"] for r in stale["claim_comparisons"]],["UNKNOWN","MATCH"])
+        self.assertEqual(stale["unknown_failures"][0]["reason"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        # Explicit disable does not affect the independent numeric comparator.
+        f.disable(fid,current["failures"][0]["event_sha256"])
+        p.disable("development_priority","OWNER_SELECTION",expected_revision=policy)
+        disabled=preview()
+        self.assertEqual(disabled["failures"],[])
+        self.assertEqual(disabled["unknown_failures"][0]["reason"],"DISABLED")
+        self.assertEqual(disabled["claim_comparisons"][0]["status"],"VALUE_MISMATCH")
+        self.assertEqual(disabled["owner_preferences"],[])
+        self.assertEqual(disabled["inferred_suggestions"][0]["value"],"EXPLORE_FIRST")
+        # Cross-conversation project mismatch fails closed.
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_SCOPE"):
+            preview(conversation="other_chat")
+        # A second project cannot receive the first project's lesson or policy.
+        second=preview(project=pid2,conversation="other_chat",knowledge_ids=[fid2,ident],
+                       failure_ids=[fid,foreign_lesson],claims=[])
+        self.assertEqual([r["id"] for r in second["evidence"]],[fid2])
+        self.assertEqual([r["id"] for r in second["failures"]],[foreign_lesson])
+        self.assertEqual(second["owner_preferences"][0]["value"],"EXPLORE_FIRST")
+        self.assertEqual(second["inferred_suggestions"],[])
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

@@ -882,8 +882,10 @@ class TradingLabControllerSession:
         if self.approved or self.finished or self.proposal is not None:raise ValueError("CTL_PROPOSAL_STATE")
         self._local_gate()
         # The plan may not be adopted after the runner/session has changed.
-        current,mail,_=ctl_context_record(self.context())
-        if current!=self.record or mail["mailbox_state"]!="FRESH_READY_REPORTED":raise ValueError("CTL_SESSION_CHANGED")
+        context=self.context()
+        current,mail,_=ctl_context_record(context)
+        if current!=self.record or mail["mailbox_state"]!="FRESH_READY_REPORTED" or ctl_prior_evidence(context["comments"],self.record)!=self.prior_evidence:
+            raise ValueError("CTL_SESSION_CHANGED")
         proposal,plan=ctl_validate_proposal(raw,self.record,self.prior_evidence,self.now())
         self.proposal=proposal;self.plan=plan
         return self.preview()

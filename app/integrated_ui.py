@@ -589,7 +589,7 @@ class IntegratedApp(FoundationApp):
             ctl=session[0]
             if not ctl or self.ctl_active.is_set() or not current():raise ProtocolError("先に接続・計画準備を実行してください")
             if ctl.record["session_id"] in proposed_sessions:raise ProtocolError("このセッションのAI提案は実行済みです。自動再試行しません")
-            if not self.catalog or self.model.current()<0:raise ProtocolError("GPT認証・モデル取得が必要です")
+            if not 0<=self.model.current()<len(self.catalog):raise ProtocolError("GPT認証・モデル取得が必要です")
             prompt=ctl.proposal_prompt();catalog=list(self.catalog);model=catalog[self.model.current()]["slug"]
             if any(r.get("ctl_proposal_session")==ctl.record["session_id"] for r in self.store.read().get("runs",{}).values()):
                 raise ProtocolError("このセッションのAI提案記録があります。重複送信しません")
@@ -598,7 +598,9 @@ class IntegratedApp(FoundationApp):
             proposed_sessions.add(ctl.record["session_id"]);self.ctl_active.set();status.set("GPT計画生成中")
             control=Control()
             control.stop=self.ctl_stop
-            budget=Budget(turns=1,requests=1,tools=0,seconds=180,tokens=16000,interval=0,early_done=False)
+            budget=Budget(turns=1,requests=1,tools=1,seconds=180,tokens=16000,interval=0,early_done=False)
+            # The text-only provider receives no tool definitions. Budget's
+            # existing positive minimum does not enable a tool.
             try:
                 runtime=Runtime(self.store,"ctl-proposal:"+uuid4().hex,"",budget,control)
                 runtime.data.update(provider="GPT",ctl_proposal_session=ctl.record["session_id"],prompt=prompt);runtime.save()

@@ -1358,3 +1358,8 @@ class TradingLabAIProposalTests(unittest.TestCase):
                     {"summary":"code","steps":steps,"code":"print(1)"}):
             with self.assertRaises(ValueError):ctl_validate_proposal(json.dumps(bad),new,evidence,101)
         with self.assertRaises(ValueError):ctl_validate_proposal(raw,new,[],101)
+
+
+    def test_proposal_budget_is_valid_with_text_only_provider(self):
+        from app.foundation_runtime import Budget
+        Budget(turns=1,requests=1,tools=1,seconds=180,tokens=16000,interval=0,early_done=False).validate()

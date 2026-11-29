@@ -309,6 +309,7 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(calls,[1]);self.assertEqual(run["requests"],1)
         self.assertEqual(run["input_tokens"],281);self.assertEqual(run["output_tokens"],158)
         self.assertEqual(run["state"],"needs_review")
+        self.assertEqual(run["error"],"HLT_PROVIDER_NO_PROPOSAL")
         self.assertEqual(len(state["hlt_sessions"][sid]["ticks"]),1)
         self.assertIsNone(state["hlt_decisions"][sid]["decisions"][0]["answer"])
         a=run["hlt_provider_attempts"][0]

@@ -110,3 +110,6 @@ Rev26 publication CI46251657839 PASS. Rev27 candidate f27360714631ce878af3af04b3
 
 Next gate: observe installed versions, obtain separately explicit finite permission for NEW trial (old permanent revocation stays), then run actual fixed engineering acceptance. No extra speculative feature work before that gate. Actual use report separately per model and Work unknown; no fabricated bill or acceptance.
 
+
+## Installed Rev27 report: generic local error
+Owner confirmed Rev27 installed, then HLT_PROVIDER_AUTH followed by generic local processing error. Exact failure is UNKNOWN pending read-only saved evidence; do not retry or regrant. Found HLTError inherited ValueError rather than ProtocolError, causing Runtime and Scheduler to mask the fixed code. Candidate changes inheritance to existing ProtocolError, surfaces saved run error in HLT summary and distinguishes missing catalog/model/DeepSeek setup. Existing cross regression asserts actual fixed code in persisted Runtime. No diagnosis of previous stopped run without saved evidence, no mutation of existing session, no actual API or permission. CI pending.

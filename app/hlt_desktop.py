@@ -126,7 +126,7 @@ class DesktopLink:
                 ticks=len(ticks),max_ticks=cfg.get('max_ticks'),requests=run.get('requests',0),
                 max_decisions=cfg.get('max_decisions'),tokens=run.get('input_tokens',0)+run.get('output_tokens',0),
                 token_limit=cfg.get('tokens'),cycles=(last or {}).get('completed_cycles'),
-                reason=(last or {}).get('reason'),remote_stop=stop.get('state','未要求')))
+                reason=run.get('error') or (last or {}).get('reason'),remote_stop=stop.get('state','未要求')))
         return rows
 
     def evidence(self):
@@ -288,7 +288,9 @@ class DesktopLink:
             if self.active() or self.busy() or o.scheduler.jobs or o.busy:
                 raise h.HLTError('HLT_BUSY')
             h.require(0<=chooser.current()<len(ids),'HLT_PROJECT')
-            h.require(bool(o.catalog) and o.model.current()>=0 and bool(o.deepseek_key),'HLT_PROVIDER_AUTH')
+            h.require(bool(o.catalog),'HLT_GPT_CATALOG: 認証確認・更新でGPTモデル一覧を取得してください')
+            h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL: GPTモデルを選択してください')
+            h.require(bool(o.deepseek_key),'HLT_DEEPSEEK_AUTH: DeepSeek接続設定を確認してください')
             project=ids[chooser.current()]
             filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した hlt_pairing.dpapi',
                 filetypes=[('暗号化された接続情報','hlt_pairing.dpapi')])

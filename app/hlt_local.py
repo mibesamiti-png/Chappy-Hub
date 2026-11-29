@@ -22,7 +22,9 @@ STATES=("DISABLED","WAITING","RUNNING","NEED_DECISION","SAVED","COMPLETE",
 REQ_KEYS={"v","kind","pairing_id","session_id","request_id","issued","op","seq","body"}
 RES_KEYS={"v","kind","pairing_id","session_id","request_id","request_sha256","op","seq","body"}
 
-class HLTError(ValueError):
+from app.siwc_protocol import ProtocolError
+
+class HLTError(ProtocolError):
     """Fixed error code, never embed wire payloads or credentials."""
 
 def require(value,reason):

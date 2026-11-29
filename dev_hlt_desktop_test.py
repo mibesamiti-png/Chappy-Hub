@@ -149,7 +149,9 @@ class DesktopIntegrationTests(unittest.TestCase):
         manifest=u.validate(json.loads(raw))
         self.assertEqual(manifest["revision"],34)
         self.assertEqual(manifest["commit"],"8ddf6b7eb2984acbe80f6ac1a67f4f6df3f435d9")
-        files={n:git_bytes(ROOT,"show","HEAD:"+n) for n in u.UPDATE_FILES}
+        published=Path(os.environ["CHAPPY_HUB_REV34_SOURCE"]).resolve()
+        self.assertEqual(git_bytes(published,"rev-parse","HEAD").decode().strip(),manifest["commit"])
+        files={n:git_bytes(published,"show","HEAD:"+n) for n in u.UPDATE_FILES}
         old={n:git_bytes(previous,"show","HEAD:"+n) for n in u.UPDATE_FILES}
         self.assertEqual({n:hashlib.sha256(b).hexdigest() for n,b in files.items()},manifest["files"])
         def reader(url,limit):

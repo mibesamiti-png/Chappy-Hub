@@ -1,5 +1,9 @@
 # HLT independent integration roadmap
 
+## Current installed acceptance checkpoint (2026-11-29 JST)
+Supersedes historical "real two-cycle OPEN" below: HLT-04 bounded fixed synthetic real-AI two-cycle engineering acceptance PASS (owner-export evidence, offline integrity checked). See HLT_INSTALLED_REAL_ACCEPTANCE_20261129.md. 2/2 cycles, 18/40 saved mutations, 8/10 AI attempts, 1 fixed computation, 11055/30000 provider-reported tokens, terminal EVALUATOR_STOP, no errors, 24/24 response/payload/answer digests matched. Initial actual pairing and provider egress demonstrated. No claim of scientific or independent-provenance success. UX-01 full operation count, installed restart/recovery, HLT-07, D3/CTL-001 remain open; D6 locked. No fabricated overall percentage or new grant. No more live trials needed for HLT-04. Next assess remaining integration/quality gates offline.
+
+
 ## Final integration delivery gate (2026-11-29 JST)
 This section supersedes candidate/pending descriptions below.
 - Hub PR11 merged to the existing integrated channel. Payload source d90922177b4e71e23bf1c95cef3ba75f6832f52e has exactly the tested 64dd9f6c24367d69f25a7931654849d78a627800 tree. HLT CI46246249825 and foundation CI46246254311 succeeded.

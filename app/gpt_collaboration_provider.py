@@ -6,8 +6,9 @@ from app.siwc_desktop_core import ensure_session
 from app.siwc_transport import infer_once,answer_text
 
 class GPTProvider:
-    def __init__(self,vault,catalog,*,on_response=lambda _:None):
+    def __init__(self,vault,catalog,*,on_response=lambda _:None,before_request=lambda:None):
         self.vault=vault;self.catalog=list(catalog);self.on_response=on_response
+        self.before_request=before_request
     async def complete(self,history,prompt,model,*,stopped,on_delta):
         def work():
             if stopped():raise ProtocolError("停止しました")
@@ -19,6 +20,7 @@ class GPTProvider:
             parameters=inspect.signature(infer_once).parameters
             streaming=("on_delta" in parameters and "stopped" in parameters) or any(
                 p.kind==inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+            self.before_request()
             if streaming:
                 r=infer_once(session,req,on_delta=on_delta,stopped=stopped)
             else:

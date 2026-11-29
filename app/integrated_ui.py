@@ -11,6 +11,8 @@ from app.foundation_projects import Workspace,LocalTools
 from app.siwc_protocol import ProtocolError
 from app.deepseek_provider import DeepSeekClient,DeepSeekError,DeepSeekProvider,MODELS,EFFORTS,normalize_key,request_body,answer_text,local_turn,github_turn
 from app.collaboration_ledger import Ledger,ReviewArchive
+from app.ai_collaboration import Participant,run_shared_review
+from app.gpt_collaboration_provider import GPTProvider
 from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
 
@@ -18,7 +20,7 @@ def chat_provider(chat):
     # Legacy GPT conversations have no provider attribute. Unknown providers
     # must never silently route to GPT.
     value=chat.get("settings",{}).get("provider","GPT")
-    return value if value in ("GPT","DeepSeek") else "未対応"
+    return ("共同" if value=="Joint" else value) if value in ("GPT","DeepSeek","Joint") else "未対応"
 
 def visible_integrated_chats(book,query="",provider="すべて"):
     return {cid:c for cid,c in book.visible(query).items()
@@ -45,19 +47,21 @@ class IntegratedApp(FoundationApp):
         self.dsmodel.bind("<<ComboboxSelected>>",self.save_model)
         self.dseffort.bind("<<ComboboxSelected>>",self.save_model)
         left=self.sessions.master
-        self.provider_filter=ttk.Combobox(left,values=("すべて","GPT","DeepSeek"),state="readonly",width=14)
+        self.provider_filter=ttk.Combobox(left,values=("すべて","GPT","DeepSeek","共同"),state="readonly",width=14)
         self.provider_filter.set("すべて")
         self.provider_filter.pack(fill="x",before=self.search_entry,pady=(0,4))
         self.provider_filter.bind("<<ComboboxSelected>>",lambda _:self.safe(self.reload_sessions))
         self.new.configure(text="＋ GPT会話",command=lambda:self.safe(self.new_session))
         self.new_ds=ttk.Button(left,text="＋ DeepSeek会話",command=lambda:self.safe(self.new_deepseek))
         self.new_ds.pack(fill="x",after=self.new,pady=(0,4))
-        self.controls.extend([self.new_ds])
+        self.new_joint=ttk.Button(left,text="＋ AI共同対話",command=lambda:self.safe(self.new_joint_session))
+        self.new_joint.pack(fill="x",after=self.new_ds,pady=(0,4))
+        self.controls.extend([self.new_ds,self.new_joint])
         bar=ttk.Frame(root,padding=(8,3));bar.pack(fill="x",before=left.master)
         self.provider_label=tk.StringVar(value="会話：未選択")
         ttk.Label(bar,textvariable=self.provider_label,width=22).pack(side="left",padx=3)
         ttk.Button(bar,text="DeepSeek接続設定",command=self.deepseek_settings).pack(side="left",padx=3)
-        ttk.Button(bar,text="AI共同対話",command=lambda:self.safe(self.open_lab)).pack(side="left",padx=3)
+        ttk.Button(bar,text="旧Lab・履歴",command=lambda:self.safe(self.open_lab)).pack(side="left",padx=3)
         ttk.Button(bar,text="利用量（分離表示）",command=lambda:self.safe(self.usage_window)).pack(side="left",padx=3)
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
@@ -127,20 +131,25 @@ class IntegratedApp(FoundationApp):
     def _create_conversation(self,provider):
         if self.busy or self.lab_open:raise ProtocolError("実行中です")
         if not self.book:raise ProtocolError("先にChatGPTの保存済みアカウントを復元・認証してください")
-        name=simpledialog.askstring(provider+"会話","会話名",initialvalue=provider+"会話",parent=self.root)
+        label="共同" if provider=="Joint" else provider
+        name=simpledialog.askstring(label+"会話","会話名",initialvalue=label+"会話",parent=self.root)
         if not name:return
         self.save_draft()
-        if self.provider_filter.get() not in ("すべて",provider):self.provider_filter.set(provider)
+        if self.provider_filter.get() not in ("すべて",label):self.provider_filter.set(label)
         if self.search.get():self.search.set("")
         cid=self.book.create(name)
         settings={"provider":provider,"budget":asdict(Budget(turns=1,requests=12,early_done=False))}
         if provider=="DeepSeek":settings.update(model=MODELS[0],effort="none")
+        elif provider=="Joint":
+            settings.update(model=self.catalog[0]["slug"] if self.catalog else "",dsmodel=MODELS[0],effort="none",
+                            budget=asdict(Budget(turns=3,requests=12,early_done=False)))
         elif self.catalog:settings["model"]=self.catalog[0]["slug"]
         self.book.update(cid,settings=settings)
         self.reload_sessions()
 
     def new_session(self):self._create_conversation("GPT")
     def new_deepseek(self):self._create_conversation("DeepSeek")
+    def new_joint_session(self):self._create_conversation("Joint")
 
     def _sync_model_controls(self):
         p=self.provider()
@@ -148,16 +157,17 @@ class IntegratedApp(FoundationApp):
         self.capability_label.set({
             "GPT":"GPT：プロジェクト・GitHub操作対応（個別承認）",
             "DeepSeek":"DeepSeek：ローカル・GitHub操作対応（推論none・個別承認）。",
+            "共同":"GPT＋DeepSeek：交互に回答・レビュー。送信毎に承認。ツール操作なし。",
             "未対応":"未対応のプロバイダです。送信できません。",
             None:"会話を選択するか、新規会話を作成してください。"
         }[p])
         for w in (self.model,self.dsmodel,self.dseffort):
             w.pack_forget()
-        widgets=(self.model,) if p=="GPT" else (self.dsmodel,self.dseffort) if p=="DeepSeek" else ()
+        widgets=(self.model,) if p=="GPT" else (self.dsmodel,self.dseffort) if p=="DeepSeek" else (self.model,self.dsmodel,self.dseffort) if p=="共同" else ()
         for w in widgets:
             w.pack(side="left",padx=4,before=self.model_anchor)
             w.configure(state="disabled" if self.busy else "readonly")
-        self.send.configure(state="normal" if not self.busy and p in ("GPT","DeepSeek") else "disabled")
+        self.send.configure(state="normal" if not self.busy and p in ("GPT","DeepSeek","共同") else "disabled")
 
     def restore_model(self):
         if not hasattr(self,"dsmodel"):return super().restore_model()
@@ -168,9 +178,12 @@ class IntegratedApp(FoundationApp):
             if p=="DeepSeek":
                 self.dsmodel.set(settings.get("model",MODELS[0]))
                 self.dseffort.set(settings.get("effort","none"))
-            elif p=="GPT" and self.catalog:
+            elif p in ("GPT","共同") and self.catalog:
                 idx=next((i for i,m in enumerate(self.catalog) if m["slug"]==settings.get("model")),0)
                 self.model.current(idx)
+            if p=="共同":
+                self.dsmodel.set(settings.get("dsmodel",MODELS[0]))
+                self.dseffort.set(settings.get("effort","none"))
         self._sync_model_controls()
 
     def save_model(self,event=None):
@@ -179,6 +192,11 @@ class IntegratedApp(FoundationApp):
         if p=="GPT":
             if event is None or event.widget is self.model:return super().save_model(event)
             return
+        if p=="共同":
+            settings=self.book.chats[self.cid].get("settings",{})
+            if self.model.current()>=0:settings["model"]=self.catalog[self.model.current()]["slug"]
+            settings.update(dsmodel=self.dsmodel.get(),effort=self.dseffort.get())
+            self.book.update(self.cid,settings=settings);return
         if p!="DeepSeek" or (event is not None and event.widget not in (self.dsmodel,self.dseffort)):return
         settings=self.book.chats[self.cid].get("settings",{})
         settings.update(model=self.dsmodel.get(),effort=self.dseffort.get())
@@ -197,7 +215,8 @@ class IntegratedApp(FoundationApp):
     def _send_prompt(self,run_id=None):
         if self.lab_open:raise ProtocolError("共同対話画面を閉じてください")
         p=self.provider()
-        if p not in ("GPT","DeepSeek"):raise ProtocolError("対応する会話を選択してください")
+        if p not in ("GPT","DeepSeek","共同"):raise ProtocolError("対応する会話を選択してください")
+        if p=="共同":return self.send_joint(run_id)
         if p=="GPT":
             if run_id:
                 r=self.store.read().get("runs",{}).get(run_id,{})
@@ -307,10 +326,106 @@ class IntegratedApp(FoundationApp):
         self.streams.pop(cid,None)
         self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit,objective),root)
 
+
+    def joint_options(self,settings,budget):
+        d=tk.Toplevel(self.root);d.title("AI共同対話の設定");d.geometry("600x320")
+        d.transient(self.root);d.grab_set()
+        values={}
+        for key,label,options,default in [
+            ("mode","対話形式",("review","discussion"),settings.get("joint_mode","review")),
+            ("first","最初のAI",("GPT","DeepSeek"),settings.get("joint_first","GPT"))]:
+            ttk.Label(d,text=label).pack(anchor="w",padx=12)
+            w=ttk.Combobox(d,values=options,state="readonly");w.set(default);w.pack(fill="x",padx=12,pady=3)
+            values[key]=w
+        for name in ("GPT","DeepSeek"):
+            ttk.Label(d,text=name+" の担当（任意）").pack(anchor="w",padx=12)
+            w=ttk.Entry(d);w.insert(0,settings.get("joint_roles",{}).get(name,""));w.pack(fill="x",padx=12,pady=3)
+            values[name]=w
+        ttk.Label(d,text=f"最大 {budget.turns} 回の回答／{budget.requests} リクエスト／{budget.seconds} 秒。\n"
+                  "DeepSeekは有料API。各送信先と本文を個別確認します。\n"
+                  "この対話はテキスト限定。過去の会話は自動共有しません。").pack(anchor="w",padx=12,pady=8)
+        result=[]
+        def ok():
+            roles={n:values[n].get().strip() for n in ("GPT","DeepSeek")}
+            if any(len(v)>500 for v in roles.values()):
+                messagebox.showerror("設定","担当は500文字以内です",parent=d);return
+            result.append((values["mode"].get(),values["first"].get(),roles));d.destroy()
+        ttk.Button(d,text="開始",command=ok).pack(side="right",padx=12)
+        ttk.Button(d,text="キャンセル",command=d.destroy).pack(side="right")
+        self.root.wait_window(d)
+        return result[0] if result else None
+
+    def send_joint(self,run_id=None):
+        if run_id:raise ProtocolError("共同対話の再開は未対応です。保存済み回答を確認して新規実行してください")
+        if self.busy or self.current_run() or self.lab_open:raise ProtocolError("実行中です")
+        if not self.deepseek_key or not self.catalog or self.model.current()<0:
+            raise ProtocolError("GPTの認証・モデルとDeepSeekキーを確認してください")
+        if self.enabled.get() or self.write_enabled.get():
+            raise ProtocolError("共同対話はテキスト限定です。GitHub連携を無効にしてください")
+        if any(getattr(r,"github_write",False) for r,_,_ in self.scheduler.jobs.values()):
+            raise ProtocolError("GitHub書き込みタスクの終了を待ってください")
+        cid=self.cid;book=self.book;task=self.prompt.get("1.0","end").strip()
+        if not task:return
+        if len(task)>12000:raise ProtocolError("共同対話の課題は12000文字以内です")
+        self.save_model();settings=book.chats[cid].get("settings",{})
+        if settings.get("project") or settings.get("instructions"):
+            raise ProtocolError("共同対話ではプロジェクト・会話指示を自動共有しません。課題本文に明示してください")
+        b=Budget(**settings.get("budget",{}));b.turns=int(self.count.get())
+        if not 2<=b.turns<=10:raise ProtocolError("共同対話の合計回答数は2～10です")
+        if b.end_text or b.objective_path:raise ProtocolError("共同対話は固定回答回数で終了します")
+        b.early_done=False;b.validate()
+        gm=settings["model"];dm=settings["dsmodel"];effort=settings["effort"]
+        if dm not in MODELS or effort not in EFFORTS:raise ProtocolError("DeepSeekモデル設定が不正です")
+        config=self.joint_options(settings,b)
+        if config is None:return
+        mode,first,roles=config
+        catalog=list(self.catalog);client=DeepSeekClient(self.deepseek_key);control=Control()
+        runtime=Runtime(self.store,cid,"",b,control,lambda k,v:self.events.put((k,v)))
+        runtime.data.update(provider="Joint",prompt=task);runtime.save()
+        settings.update(budget=asdict(b),joint_mode=mode,joint_first=first,joint_roles=roles)
+        book.update(cid,settings=settings)
+        def approve(name,model,prompt):
+            event=threading.Event();result=[]
+            self.events.put(("approval",(name+" / 共同対話送信",{"model":model,"input":prompt},event,result,control)))
+            while not event.wait(.1):
+                if control.stop.is_set():return False
+            return bool(result and result[0]) and not control.stop.is_set()
+        def participant(name,model):
+            rid=None
+            def before():
+                nonlocal rid
+                runtime.before_request()
+                with self.ledger_lock:rid=self.ledger.begin(name,model)
+            def report(response):
+                runtime.on_response(response)
+                with self.ledger_lock:self.ledger.record(rid,response)
+            provider=(GPTProvider(self.vault,catalog,before_request=before,on_response=report) if name=="GPT"
+                      else DeepSeekProvider(client,effort=effort,max_output=2048,before_request=before,on_response=report))
+            async def complete(history,prompt,model,**kwargs):
+                nonlocal rid
+                rid=None
+                try:return await provider.complete(history,prompt,model,**kwargs)
+                except DeepSeekError as e:raise ProtocolError(str(e)) from None
+                finally:
+                    if rid is not None:
+                        with self.ledger_lock:self.ledger.finish_unknown(rid)
+            return Participant(name,model,complete)
+        agents=[participant("GPT",gm),participant("DeepSeek",dm)]
+        if first=="DeepSeek":agents.reverse()
+        def commit(record,index):
+            label=f'{record["participant"]} / {record["role"]}'
+            book.commit(cid,task if index==1 else "共同対話を継続",label+"\n"+record["output"])
+            self.events.put(("history",cid))
+        self.streams.pop(cid,None)
+        self.scheduler.submit(runtime,lambda:run_shared_review(runtime,task,agents,approve=approve,
+                              commit=commit,mode=mode,roles=roles))
+        self.early_done.set(False)
+
     def open_lab(self):
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に共同対話を開いてください")
         if any(isinstance(w,tk.Toplevel) and w.winfo_exists() for w in self.root.winfo_children()):
             raise ProtocolError("他の設定・実行状況ウィンドウを閉じてください")
+        if not messagebox.askyesno("旧Lab","旧Labは既存履歴用です。旧方式の実行は共通予算に含まれません。開きますか？"):return
         from dev_ai_collaboration_lab import run
         self.save_draft();self.lab_open=True
         self.root.withdraw()
@@ -326,7 +441,7 @@ class IntegratedApp(FoundationApp):
             with self.ledger_lock:rows=self.ledger.totals()
             data=["基盤エンジン：日別共有予算集計（GPT・DeepSeekを含む）",
                   json.dumps(state.get("usage_daily",{}),ensure_ascii=False,indent=2),
-                  "\n詳細記録：共同対話Labおよび基盤DeepSeek（上段との重複あり、合算しない）"]
+                  "\n詳細記録：旧Lab・統合共同対話・基盤DeepSeek（上段との重複あり、合算しない）"]
             for (date,name,model),t in sorted(rows.items()):
                 data.append(f"{date} / {name} / {model} | 要求 {t['requests']} | 不明 {t['unknown']} | 入力 {t['input_tokens']} | 出力 {t['output_tokens']}")
                 if name=="DeepSeek":data.append("概算USD %.8f～%.8f"%(t["cost_low"],t["cost_high"]))

@@ -417,3 +417,65 @@ class GitHubDeepSeekTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((root/"sub").is_dir())
             self.assertEqual(self.sent[-1]["tool_choice"],"none")
             self.assertEqual(len(self.sent[0]["tools"]),8)
+
+
+class SharedReviewTests(unittest.TestCase):
+    def fixture(self,turns=3,requests=3):
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_runtime import Runtime,Budget,Control
+        from app.ai_collaboration import Participant
+        self.store=Store(Vault());self.runtime=Runtime(self.store,"joint","",Budget(
+            turns=turns,requests=requests,interval=0,early_done=False),Control())
+        self.prompts=[];self.commits=[];self.approvals=[]
+        def agent(name):
+            async def complete(history,prompt,model,**kw):
+                self.assertEqual(history,[])
+                self.runtime.before_request()
+                self.prompts.append((name,prompt))
+                self.runtime.on_response({"usage":{"input_tokens":2,"output_tokens":3}})
+                return name+" output"
+            return Participant(name,name+" model",complete)
+        self.agents=[agent("GPT"),agent("DeepSeek")]
+    def run_review(self,allow=lambda *_:True):
+        from app.ai_collaboration import run_shared_review
+        def approve(*args):
+            self.approvals.append(args);return allow(*args)
+        run_shared_review(self.runtime,"fixture",self.agents,approve=approve,
+                          commit=lambda record,index:self.commits.append((record,index)),
+                          roles={"GPT":"設計","DeepSeek":"検証"})
+    def test_shared_runtime_handoff_and_budget(self):
+        self.fixture();self.run_review()
+        state=self.store.read();r=state["runs"][self.runtime.id]
+        self.assertEqual((r["state"],r["turns"],r["requests"],r["input_tokens"],r["output_tokens"]),("completed",3,3,6,9))
+        self.assertEqual([x[0] for x in self.prompts],["GPT","DeepSeek","GPT"])
+        self.assertIn("GPT output",self.prompts[1][1]);self.assertIn("担当：検証",self.prompts[1][1])
+        self.assertEqual(len(r["joint_records"]),3)
+        self.assertEqual(len(self.commits),3)
+        self.assertEqual(next(iter(state["usage_daily"].values()))["requests"],3)
+    def test_shared_cap_keeps_partial_and_no_retry(self):
+        from app.siwc_protocol import ProtocolError
+        self.fixture();self.store.change(lambda s:s.update(usage_limits={"daily_requests":1}))
+        with self.assertRaises(ProtocolError):self.run_review()
+        r=self.store.read()["runs"][self.runtime.id]
+        self.assertEqual((r["state"],r["turns"],r["requests"]),("needs_review",1,1))
+        self.assertEqual(len(r["joint_records"]),1)
+        self.assertEqual(len(self.commits),1)
+        self.assertEqual(len(self.prompts),1)
+    def test_denied_next_response_preserves_first(self):
+        from app.siwc_protocol import ProtocolError
+        self.fixture()
+        with self.assertRaises(ProtocolError):self.run_review(lambda name,*_:name=="GPT")
+        r=self.store.read()["runs"][self.runtime.id]
+        self.assertEqual((r["state"],r["requests"],r["turns"]),("stopped",1,1))
+        self.assertEqual(len(r["joint_records"]),1)
+    def test_gpt_before_request_hook(self):
+        import asyncio
+        from app.gpt_collaboration_provider import GPTProvider
+        order=[]
+        def infer(*args,**kwargs):order.append("infer");return response()
+        with patch("app.gpt_collaboration_provider.ensure_session",return_value=object()),patch("app.gpt_collaboration_provider.infer_once",infer):
+            p=GPTProvider(object(),[{"slug":"gpt-test"}],before_request=lambda:order.append("reserve"),
+                          on_response=lambda r:order.append("report"))
+            asyncio.run(p.complete([],"task","gpt-test",stopped=lambda:False,on_delta=lambda _:None))
+        self.assertEqual(order,["reserve","infer","report"])

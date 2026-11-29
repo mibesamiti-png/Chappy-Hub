@@ -140,7 +140,7 @@ def trading_lab_mailbox_progress(comments,*,include_state=False):
                 current["items"][-1].update(state="completed" if obj["status"]=="PASS" else "failed",
                     evidence="外部報告 "+obj["status"]+" / 結果コメント "+str(last)+" / 命令SHA照合済み / 数値未独立検証")
         items=[row for s in sessions for row in s["items"]]
-        if not items:items=[{"id":"mailbox","label":"人工試験の通信履歴","state":"unknown","evidence":"結果報告なし。新しい実行権限は付与されません。"}]
+        if not items:items=[{"id":"mailbox-empty","label":"人工試験の通信履歴","state":"unknown","evidence":"結果報告なし。新しい実行権限は付与されません。"}]
         progress=parse_external_progress(json.dumps({"schema":"chappy-external-progress-v1","source":"Chappy-Trading-Lab","project":"PR47-synthetic","revision":"V2-"+str(last),"items":items},ensure_ascii=False))
         if not include_state:return progress
         latest=sessions[-1] if sessions else None

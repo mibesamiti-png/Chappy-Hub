@@ -1166,6 +1166,7 @@ class TradingLabPreflightTests(unittest.TestCase):
         states={i["id"]:i["state"] for i in out["items"]}
         self.assertEqual(states["owner"],"completed");self.assertEqual(states["lease"],"completed")
         self.assertEqual(states["grant"],"blocked");self.assertEqual(states["mailbox"],"blocked")
+        self.assertEqual(states["mailbox-empty"],"unknown")
         self.assertEqual({i["id"]:i["state"] for i in trading_lab_preflight(account,pr,queue,dict(lease,status="active",owner="someone"),m)["items"]}["lease"],"blocked")
         self.assertEqual({i["id"]:i["state"] for i in trading_lab_preflight({"id":1},pr,queue,lease,m)["items"]}["owner"],"blocked")
     def test_preflight_fixed_reads_and_blob_validation(self):

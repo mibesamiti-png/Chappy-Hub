@@ -5,11 +5,11 @@ import threading
 import tkinter as tk
 from tkinter import ttk,messagebox,simpledialog
 from dataclasses import asdict
-from app.foundation_ui import FoundationApp
+from app.foundation_ui import FoundationApp,ROOT
 from app.foundation_runtime import Budget,Control,Runtime
 from app.foundation_projects import Workspace,LocalTools
 from app.siwc_protocol import ProtocolError
-from app.deepseek_provider import DeepSeekClient,DeepSeekError,DeepSeekProvider,MODELS,EFFORTS,normalize_key,request_body,answer_text,local_turn
+from app.deepseek_provider import DeepSeekClient,DeepSeekError,DeepSeekProvider,MODELS,EFFORTS,normalize_key,request_body,answer_text,local_turn,github_turn
 from app.collaboration_ledger import Ledger,ReviewArchive
 from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
@@ -147,7 +147,7 @@ class IntegratedApp(FoundationApp):
         self.provider_label.set("会話："+(p or "未選択"))
         self.capability_label.set({
             "GPT":"GPT：プロジェクト・GitHub操作対応（個別承認）",
-            "DeepSeek":"DeepSeek：ローカルプロジェクト対応（推論none・個別承認）。GitHubは未対応。",
+            "DeepSeek":"DeepSeek：ローカル・GitHub操作対応（推論none・個別承認）。",
             "未対応":"未対応のプロバイダです。送信できません。",
             None:"会話を選択するか、新規会話を作成してください。"
         }[p])
@@ -206,7 +206,6 @@ class IntegratedApp(FoundationApp):
         if self.busy or self.current_run():raise ProtocolError("この会話は実行中です")
         if run_id:raise ProtocolError("この候補ではDeepSeek実行の再開は未対応です。履歴を確認し、新規実行してください")
         if not self.deepseek_key:raise ProtocolError("DeepSeek接続設定でAPIキーを設定してください")
-        if self.enabled.get() or self.write_enabled.get():raise ProtocolError("DeepSeekのGitHub操作は未対応です。GitHub連携を無効にしてください")
         cid=self.cid;book=self.book;settings=book.chats[cid].get("settings",{})
         pid=settings.get("project","")
         project=self.store.read().get("projects",{}).get(pid)
@@ -215,6 +214,25 @@ class IntegratedApp(FoundationApp):
         if project:
             if not project["permissions"].get("send_files"):raise ProtocolError("プロジェクトの外部送信権限を確認してください")
             root=project["root"];local=LocalTools(Workspace(root,self.store,pid),project["permissions"])
+        github=None;write_base=None
+        if self.write_enabled.get() and not self.enabled.get():
+            raise ProtocolError("GitHub書き込みにはGitHub連携を有効にしてください")
+        if self.enabled.get():
+            parts=self.repo.get().strip().split("/")
+            files=list((ROOT/".github-mcp-probe").rglob("github-mcp-server.exe"))
+            if len(parts)!=2 or len(files)!=1 or not self.token:
+                raise ProtocolError("GitHubリポジトリ・トークン・MCPを確認してください")
+            branch=self.branch.get().strip()
+            github=(str(files[0].resolve()),parts[0],parts[1],"refs/heads/"+branch,self.token)
+            # Reuse the existing bridge validators before queuing any job.
+            from app.github_mcp_bridge import GitHubReadBridge
+            GitHubReadBridge(parts[0],parts[1],github[3])
+            if self.write_enabled.get():
+                from app.github_project_write_tools import ProjectWriteTools
+                write_base=self.writebase.get().strip()
+                ProjectWriteTools(parts[0],parts[1],branch,write_base)
+                if self.scheduler.jobs:raise ProtocolError("GitHub書き込みは他タスク終了後に開始してください")
+                if not root:root=str(ROOT/".github-write-resource")
         if any(getattr(r,"github_write",False) for r,_,_ in self.scheduler.jobs.values()):
             raise ProtocolError("GitHub書き込みタスクの終了を待ってください")
         prompt=self.prompt.get("1.0","end").strip()
@@ -222,7 +240,7 @@ class IntegratedApp(FoundationApp):
         self.save_model();settings=book.chats[cid].get("settings",{})
         model=settings["model"];effort=settings.get("effort","none")
         b=Budget(**settings.get("budget",{}));b.turns=int(self.count.get());b.early_done=bool(self.early_done.get());b.validate()
-        if local and effort!="none":raise ProtocolError("プロジェクト操作は現在、推論強度 none のみ対応です")
+        if (local or github) and effort!="none":raise ProtocolError("ツール操作は現在、推論強度 none のみ対応です")
         if b.objective_path and not local:raise ProtocolError("ファイル完了条件にはプロジェクトが必要です")
         objective=None
         if b.objective_path:
@@ -231,9 +249,10 @@ class IntegratedApp(FoundationApp):
             def objective():
                 try:return hashlib.sha256(local.workspace.read(b.objective_path).encode()).hexdigest()==b.objective_sha256
                 except (OSError,ProtocolError,UnicodeError):return False
-        if not messagebox.askyesno("DeepSeek実行",f"有料API。最大{b.turns}ターン／{b.requests}リクエスト／{b.seconds}秒。\n出力上限：テキスト1024／プロジェクト4096トークン/回。プロジェクトでは1ターン最大3ツール操作。各送信とファイル操作を確認します。トークン上限は進行中の要求分だけ超過する場合があります。"):return
+        if not messagebox.askyesno("DeepSeek実行",f"有料API。最大{b.turns}ターン／{b.requests}リクエスト／{b.seconds}秒。\n出力上限：テキスト1024／プロジェクト4096トークン/回。ツール操作は1ターン最大3回。各送信とファイル・GitHub操作を確認します。トークン上限は進行中の要求分だけ超過する場合があります。"):return
         client=DeepSeekClient(self.deepseek_key);control=Control()
         runtime=Runtime(self.store,cid,pid,b,control,lambda k,v:self.events.put(("run" if k=="run" else k,v)))
+        runtime.github_write=write_base is not None
         runtime.data.update(provider="DeepSeek",model=model,prompt=prompt);runtime.save()
         settings["budget"]=asdict(b);book.update(cid,settings=settings)
         def approve(name,args):
@@ -268,7 +287,15 @@ class IntegratedApp(FoundationApp):
                 allowed=approve(name,{"project":project["name"],"root":root,"operation":args})
                 if allowed:r.check()
                 return allowed
+            def approve_remote(name,args):
+                r.check()
+                allowed=approve("GitHub / "+name,args)
+                if allowed:r.check()
+                return allowed
             try:
+                if github:
+                    return asyncio.run(github_turn(context,current,model,local,send,approve_local,
+                        github,write_base,approve_github=approve_remote,on_tool=r.on_tool,stopped=control.stop.is_set))
                 if local:
                     return local_turn(context,current,model,local,send,approve_local,
                         on_tool=r.on_tool,stopped=control.stop.is_set)

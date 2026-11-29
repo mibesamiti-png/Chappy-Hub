@@ -337,3 +337,83 @@ class LocalProjectTests(unittest.TestCase):
         before=len(self.tools)
         with self.assertRaises(DeepSeekError):self.run_turn([self.call("local_read",{"path":123})])
         self.assertEqual(len(self.tools),before)
+
+
+class GitHubDeepSeekTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from app.github_mcp_bridge import GitHubReadBridge
+        from app.github_repository_tools import RepositoryReadTools
+        from dev_github_mcp_bridge_test import SCHEMA
+        from dev_github_mcp_repository_test import schemas
+        from dev_github_project_write_test import bridge
+        self.read=GitHubReadBridge("owner","repo","refs/heads/chappy-work/test");self.read.bind([SCHEMA])
+        self.meta=RepositoryReadTools("owner","repo");self.meta.bind(schemas())
+        self.write=bridge()
+        self.sent=[];self.calls=[];self.approvals=[];self.files={};self.prs=[]
+    def reply(self,name,args,cid="call1"):
+        return {"status":"completed","output":[{"type":"function_call","status":"completed","call_id":cid,
+                "name":name,"arguments":json.dumps(args)}]}
+    async def invoke_read(self,name,args):
+        self.calls.append((name,args))
+        return {"content":[{"type":"text","text":"fixture"}]}
+    async def invoke_write(self,name,args):
+        from app.github_project_write_tools import blob_sha
+        self.calls.append((name,args))
+        if name=="read_before":return self.files.get(args["path"])
+        if name=="find_pr":return self.prs
+        if name=="create_or_update_file":
+            self.files[args["path"]]={"content":args["content"],"sha":blob_sha(args["content"])}
+            return {}
+        if name=="create_pull_request":
+            self.prs.append({"number":1,"draft":True,"title":args["title"],"body":args["body"],
+                "head":{"ref":args["head"]},"base":{"ref":args["base"]}})
+            return {}
+        self.fail("unexpected tool")
+    async def run_turn(self,replies,write=False,allow=True,local=None,**kwargs):
+        def send(body):
+            self.sent.append(body);return replies.pop(0)
+        def approve(name,args):
+            self.approvals.append((name,args));return allow
+        readers=[(self.read,self.invoke_read),(self.meta,self.invoke_read)]
+        if write:readers.append((self.write,self.invoke_write))
+        return await tool_turn([],"work","deepseek-flash",local,send,approve,readers=readers,
+                               approve_github=approve,**kwargs)
+    async def test_file_and_metadata_read(self):
+        self.assertEqual(await self.run_turn([self.reply("get_file_contents",{"path":"README.md"}),
+            self.reply("get_pull_request",{"number":8},"call2"),response("done")]),"done")
+        self.assertEqual(self.calls[0][1],{"owner":"owner","repo":"repo","ref":"refs/heads/chappy-work/test","path":"README.md"})
+        self.assertEqual(self.calls[1][1]["pullNumber"],8)
+        self.assertIn("fixture",self.sent[1]["input"][-1]["output"])
+        self.assertNotIn("namespace",self.sent[1]["input"][-2])
+        self.assertEqual(len(self.sent[0]["tools"]),4)
+    async def test_write_and_draft_verified(self):
+        self.assertEqual(await self.run_turn([self.reply("write_project_file",{"path":"a.txt","content":"x","message":"test"}),
+            self.reply("create_draft_pr",{"title":"test","body":"body"},"call2"),response("done")],write=True),"done")
+        self.assertEqual(self.files["a.txt"]["content"],"x")
+        self.assertTrue(self.prs[0]["draft"])
+        self.assertTrue(json.loads(self.sent[-1]["input"][-1]["output"])["verified"])
+        self.assertEqual([x[0] for x in self.approvals],["WRITE FILE","CREATE DRAFT PR"])
+        self.assertEqual(self.approvals[0][1]["branch"],"chappy-work/test")
+    async def test_reject_write_readonly_scope_and_denial(self):
+        from app.siwc_protocol import ProtocolError
+        write=self.reply("write_project_file",{"path":"a.txt","content":"x","message":"test"})
+        with self.assertRaises(DeepSeekError):await self.run_turn([write])
+        with self.assertRaises(DeepSeekError):await self.run_turn([self.reply("get_pull_request",{"number":True})])
+        with self.assertRaises(DeepSeekError):await self.run_turn([self.reply("get_file_contents",{"path":"x","owner":"other"})])
+        with self.assertRaises(ProtocolError):await self.run_turn([write],write=True,allow=False)
+        self.assertEqual(self.files,{})
+        self.assertEqual([x[0] for x in self.calls],["read_before"])
+    async def test_local_and_remote_share_call_limit(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools,register_project
+        with TemporaryDirectory() as d:
+            root=Path(d).resolve();store=Store(Vault());pid=register_project(store,root,"fixture")
+            local=LocalTools(Workspace(root,store,pid),{"send_files":True,"write":True})
+            self.assertEqual(await self.run_turn([self.reply("local_mkdir",{"path":"sub"}),
+                self.reply("list_issues",{},"call2"),response("done")],local=local,max_calls=2),"done")
+            self.assertTrue((root/"sub").is_dir())
+            self.assertEqual(self.sent[-1]["tool_choice"],"none")
+            self.assertEqual(len(self.sent[0]["tools"]),8)

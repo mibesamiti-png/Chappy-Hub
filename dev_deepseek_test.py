@@ -97,3 +97,40 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TypeError):
                 await p.complete([],"x","gpt-test",stopped=lambda:False,on_delta=lambda _:None)
         self.assertEqual(len(calls),1)
+
+
+    async def test_discussion_roles_and_limit(self):
+        calls=[]
+        async def complete(h,p,m,**kw):
+            calls.append((m,p));return "answer"
+        agents=[Participant("GPT","gpt-test",complete),Participant("DeepSeek","deepseek-flash",complete)]
+        r,reason=await review_exchange("task",agents,approve=lambda *_:True,limit=5,mode="discussion",roles_by_agent={"GPT":"設計","DeepSeek":"検証"})
+        self.assertEqual((len(r),reason),(5,"limit"))
+        self.assertIn("担当：設計",calls[0][1])
+        self.assertIn("担当：検証",calls[1][1])
+        self.assertIn("議論をまとめて",calls[-1][1])
+        with self.assertRaises(ValueError):await review_exchange("task",agents,approve=lambda *_:True,limit=11)
+
+    async def test_ledger_persistence_and_unknown(self):
+        from copy import deepcopy
+        from app.collaboration_ledger import Ledger,AccountedParticipant,ReviewArchive
+        class Vault:
+            def __init__(self):self.s={}
+            def load(self):return deepcopy(self.s)
+            def save(self,s):self.s=deepcopy(s)
+        v=Vault();ledger=Ledger(v)
+        client=DeepSeekClient("sk-abc123456789")
+        p=DeepSeekProvider(client)
+        a=AccountedParticipant("DeepSeek","deepseek-flash",p,ledger)
+        with patch.object(client,"response",return_value=response()):
+            await a.complete([],"test","deepseek-flash",stopped=lambda:False,on_delta=lambda _:None)
+        with patch.object(client,"response",side_effect=DeepSeekError("fixture")):
+            with self.assertRaises(DeepSeekError):
+                await a.complete([],"test","deepseek-flash",stopped=lambda:False,on_delta=lambda _:None)
+        t=list(Ledger(v).totals().values())[0]
+        self.assertEqual((t["requests"],t["unknown"],t["input_tokens"],t["output_tokens"]),(2,1,12,37))
+        av=Vault();archive=ReviewArchive(av);rid=archive.begin("task","discussion",3)
+        archive.append(rid,{"participant":"GPT","role":"draft","output":"answer"})
+        archive.finish(rid,"stopped")
+        self.assertEqual(ReviewArchive(av).list()[0]["state"],"stopped")
+        self.assertEqual(ReviewArchive(av).list()[0]["records"][0]["output"],"answer")

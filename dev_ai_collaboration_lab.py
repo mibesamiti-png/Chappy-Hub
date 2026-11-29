@@ -13,8 +13,9 @@ from app.deepseek_provider import (DeepSeekClient,DeepSeekProvider,DeepSeekError
                                    normalize_key,usage_summary,estimate_usd)
 from app.gpt_collaboration_provider import GPTProvider
 from app.ai_collaboration import Participant,review_exchange
+from app.collaboration_ledger import Ledger,AccountedParticipant,ReviewArchive
 
-def run(vault,keyvault):
+def run(vault,keyvault,ledger,archive):
     root=tk.Tk();root.title("Chappy Hub - AI共同開発 Lab");root.geometry("920x700")
     frame=ttk.Frame(root,padding=10);frame.pack(fill="both",expand=True)
     events=queue.Queue();stop=threading.Event();busy=False;catalog=[];histories={}
@@ -46,9 +47,17 @@ def run(vault,keyvault):
     ttk.Label(bar,text="GPT").pack(side="left",padx=4)
     gptmodel=ttk.Combobox(bar,state="readonly",width=22);gptmodel.pack(side="left")
     modebar=ttk.Frame(frame);modebar.pack(fill="x")
-    mode=ttk.Combobox(modebar,state="readonly",values=("DeepSeek単独","GPT単独","GPT→DeepSeek→GPT","DeepSeek→GPT→DeepSeek"),width=26)
+    mode=ttk.Combobox(modebar,state="readonly",values=("DeepSeek単独","GPT単独","GPT→DeepSeek→GPT","DeepSeek→GPT→DeepSeek","対話：GPTから","対話：DeepSeekから"),width=26)
     mode.current(0);mode.pack(side="left")
-    ttk.Label(modebar,text="共同レビューは最大3回・各送信を承認").pack(side="left",padx=6)
+    ttk.Label(modebar,text="最大応答回数").pack(side="left",padx=4)
+    rounds=ttk.Combobox(modebar,state="readonly",values=tuple(str(n) for n in range(2,11)),width=3);rounds.set("3");rounds.pack(side="left")
+    rolebar=ttk.Frame(frame);rolebar.pack(fill="x",pady=3)
+    ttk.Label(rolebar,text="GPT担当").pack(side="left")
+    gptrole=ttk.Entry(rolebar,width=25);gptrole.pack(side="left",padx=4)
+    ttk.Label(rolebar,text="DeepSeek担当").pack(side="left")
+    dsrole=ttk.Entry(rolebar,width=25);dsrole.pack(side="left",padx=4)
+    archive_on=tk.BooleanVar(value=False)
+    archivecheck=ttk.Checkbutton(rolebar,text="対話を暗号化保存",variable=archive_on);archivecheck.pack(side="left")
     prompt=tk.Text(frame,height=5,wrap="word");prompt.pack(fill="x",pady=5)
     prompt.insert("1.0","Pythonで整数リストの中央値を求める方法を簡潔に提案してください。")
     out=tk.Text(frame,wrap="word",state="disabled");out.pack(fill="both",expand=True)
@@ -105,13 +114,18 @@ def run(vault,keyvault):
         choice=mode.current();text=prompt.get("1.0","end").strip()
         if not text or len(text)>12000:return
         dm=dsmodel.get();ef=effort.get();gm=gptmodel.get()
+        limit=int(rounds.get()) if choice>=2 else 1
+        roles={"GPT":gptrole.get(),"DeepSeek":dsrole.get()}
+        if any(len(v)>500 for v in roles.values()):messagebox.showerror("担当","担当は500文字以内です");return
+        save_review=archive_on.get() and choice>=2
+        collaboration_mode="discussion" if choice>=4 else "review"
         if choice!=0 and gm not in {x["slug"] for x in catalog}:
             messagebox.showinfo("GPT","先に認証確認を押してモデルを選んでください");return
         client=None
         if choice!=1:
             try:client=DeepSeekClient(key.get())
             except DeepSeekError as e:messagebox.showerror("キー",str(e));return
-        if not messagebox.askyesno("実行確認","単独は1回、共同レビューは最大3回の推論です。DeepSeekは有料（1回最大出力1024）。API利用上限は引き続き適用されます。開始しますか？"):return
+        if not messagebox.askyesno("実行確認",f"最大{limit}回の推論。DeepSeekは有料（1回最大出力1024）。各送信内容を個別確認します。開始しますか？"):return
         selected_catalog=list(catalog)
         def report(name,model,r):
             u=usage_summary(r);cost=estimate_usd(model,u) if name=="DeepSeek" else None
@@ -120,10 +134,10 @@ def run(vault,keyvault):
             agents={}
             if client:
                 ds=DeepSeekProvider(client,effort=ef,max_output=1024,on_response=lambda r:report("DeepSeek",dm,r))
-                agents["DeepSeek"]=Participant("DeepSeek",dm,ds.complete)
+                agents["DeepSeek"]=AccountedParticipant("DeepSeek",dm,ds,ledger)
             if choice!=0:
                 gp=GPTProvider(vault,selected_catalog,on_response=lambda r:report("GPT",gm,r))
-                agents["GPT"]=Participant("GPT",gm,gp.complete)
+                agents["GPT"]=AccountedParticipant("GPT",gm,gp,ledger)
             async def execute():
                 if choice<2:
                     name=("DeepSeek","GPT")[choice];agent=agents[name];h=histories.get((name,agent.model),[])
@@ -137,18 +151,45 @@ def run(vault,keyvault):
                     histories[(name,agent.model)]=h+[{"role":"user","content":text},{"role":"assistant","content":a}]
                     events.put(("append","\n"))
                 else:
-                    order=("GPT","DeepSeek") if choice==2 else ("DeepSeek","GPT")
-                    records,reason=await review_exchange(text,[agents[n] for n in order],approve=approve,stopped=stop.is_set,
-                        notify=lambda r:events.put(("append",f"\n{r['participant']} / {r['role']}\n{r['output']}\n")))
-                    events.put(("append",f"\n共同レビュー終了：{len(records)}/3 ({reason})\n"))
+                    order=("GPT","DeepSeek") if choice in (2,4) else ("DeepSeek","GPT")
+                    rid=archive.begin(text,collaboration_mode,limit) if save_review else None
+                    reason="interrupted"
+                    def notify(r):
+                        if rid:archive.append(rid,r)
+                        events.put(("append",f"\n{r['participant']} / {r['role']}\n{r['output']}\n"))
+                    try:
+                        records,reason=await review_exchange(text,[agents[n] for n in order],approve=approve,stopped=stop.is_set,
+                            notify=notify,limit=limit,mode=collaboration_mode,roles_by_agent=roles)
+                        events.put(("append",f"\n共同対話終了：{len(records)}/{limit} ({reason})\n"))
+                    finally:
+                        if rid:archive.finish(rid,reason)
             asyncio.run(execute())
         start(work)
     buttons=ttk.Frame(frame);buttons.pack(fill="x",pady=4)
     sendbutton=ttk.Button(buttons,text="送信・開始",command=send);sendbutton.pack(side="left")
     balbutton=ttk.Button(buttons,text="残高確認",command=balance);balbutton.pack(side="left",padx=4)
     ttk.Button(buttons,text="停止",command=stop.set).pack(side="left")
-    controls=[key,pastebutton,savebutton,forgetbutton,loadbutton,dsmodel,effort,gptmodel,mode,prompt,sendbutton,balbutton]
-    combos=(dsmodel,effort,gptmodel,mode)
+    def show_usage():
+        try:
+            rows=ledger.totals()
+            append("\n=== 保存済み利用量（日別・モデル別）===\n")
+            for (date,name,model),t in sorted(rows.items()):
+                append(f"{date} / {name} / {model}\n  要求記録 {t['requests']}回（不明 {t['unknown']}） 入力 {t['input_tokens']} / 出力 {t['output_tokens']} / キャッシュ {t['cached_tokens']} / 推論 {t['reasoning_tokens']}（詳細不明 {t['details_unknown']}）\n")
+                if name=="DeepSeek":append("  概算 USD %.8f～%.8f（判明分のみ）\n"%(t["cost_low"],t["cost_high"]))
+            append("GPTプラン残量・消費率は取得不可。推論・キャッシュは入出力の内数。\n")
+        except Exception as e:messagebox.showerror("利用量",type(e).__name__)
+    def show_reviews():
+        try:
+            items=archive.list()
+            if not items:append("\n保存済み共同対話なし\n");return
+            # Keep UI bounded: latest saved run, including partial results.
+            item=items[-1];append("\n=== 最後の保存済み共同対話 ===\n"+item["date"]+" / "+item["state"]+"\n"+item["task"]+"\n")
+            for r in item["records"]:append("\n"+r["participant"]+" / "+r["role"]+"\n"+r["output"]+"\n")
+        except Exception as e:messagebox.showerror("対話履歴",type(e).__name__)
+    usagebutton=ttk.Button(buttons,text="累積利用量",command=show_usage);usagebutton.pack(side="left",padx=4)
+    archivebutton=ttk.Button(buttons,text="最後の保存対話",command=show_reviews);archivebutton.pack(side="left")
+    controls=[rounds,gptrole,dsrole,archivecheck,usagebutton,archivebutton,key,pastebutton,savebutton,forgetbutton,loadbutton,dsmodel,effort,gptmodel,mode,prompt,sendbutton,balbutton]
+    combos=(dsmodel,effort,gptmodel,mode,rounds)
     def poll():
         nonlocal busy,catalog
         try:
@@ -192,5 +233,7 @@ def main():
         lock.seek(0)
         try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
         except OSError:raise SystemExit("Chappy Hubの他のGUIを閉じてください")
-        run(vault,keyvault)
+        usagevault=WindowsVault();usagevault.path=vault.path.parent/"collaboration-usage.dpapi"
+        reviewvault=WindowsVault();reviewvault.path=vault.path.parent/"collaboration-reviews.dpapi"
+        run(vault,keyvault,Ledger(usagevault),ReviewArchive(reviewvault))
 if __name__=="__main__":main()

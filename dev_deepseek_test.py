@@ -947,7 +947,7 @@ class ReadableDetailsTests(unittest.TestCase):
         from app.foundation_conversations import readable_details
         prompt='共同開発の工程：レビュー\n'+json.dumps({"task":"日本語\n次の行","prior_public_outputs":[{"participant":"GPT","output":"結果\n二行目"}]},ensure_ascii=False)
         code='print("{literal}")\n# \\n is code'
-        obj={"model":"gpt-test","details":json.dumps({"project":r"C:\\Users\\Owner","operation":{"input":[{"role":"user","content":prompt}],"source":code,"content":"{\\"a\\":1}"}})}
+        obj={"model":"gpt-test","details":json.dumps({"project":r"C:\\Users\\Owner","operation":{"input":[{"role":"user","content":prompt}],"source":code,"content":'{"a":1}'}})}
         # Literal code and a JSON-looking file content must not be decoded as envelopes.
         before=json.dumps(obj,ensure_ascii=False)
         out=readable_details(obj)

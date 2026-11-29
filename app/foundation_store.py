@@ -556,7 +556,7 @@ def owner_policy_packet(store, *, account, project, conversation, revisions, pro
 
 
 def select_memory_for_source(store, source_adapter, *, account, project, conversation,
-                             run_id, result_sha256, fields):
+                             run_id, result_sha256, fields, claims=None):
     """Local automatic selection for a trusted task's exact source and fields.
 
     This is not a natural-language search or provider authorization. No
@@ -572,6 +572,17 @@ def select_memory_for_source(store, source_adapter, *, account, project, convers
             or any(type(f) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",f) is None for f in fields)
             or len(set(fields))!=len(fields)):
         raise ProtocolError("MEMORY_SELECTION_FORMAT")
+    # A trusted caller can optionally ask the same snapshot to validate
+    # typed candidate claims. Every requested field must be covered once.
+    if claims is not None:
+        if (type(claims) is not list or len(claims)!=len(fields)
+                or any(type(c) is not dict or set(c)!={"field","value","unit"}
+                    or type(c["field"]) is not str or c["field"] not in fields
+                    or type(c["value"]) is not int or not 0<=c["value"]<=2**63-1
+                    or type(c["unit"]) is not str
+                    or c["unit"] not in ("bars","minutes","synthetic_volume_units") for c in claims)
+                or len({c["field"] for c in claims})!=len(fields)):
+            raise ProtocolError("MEMORY_SELECTION_CLAIMS")
     state=store.read()
     books=state.get("books",{})
     chats=books.get(account,{}) if type(books) is dict else {}
@@ -604,6 +615,31 @@ def select_memory_for_source(store, source_adapter, *, account, project, convers
              if row["verification"]=="RECEIPT_BOUND_MISMATCH"]
     failures=[{"id":row["id"],"event_sha256":row["record"]["event_sha256"],
                "event":deepcopy(row["record"]["event"])} for row in matches[:8]]
-    return {"classification":"LOCAL_PREVIEW_ONLY","authority":"NOT_ESTABLISHED",
+    result={"classification":"LOCAL_PREVIEW_ONLY","authority":"NOT_ESTABLISHED",
             "external_egress":"NOT_AUTHORIZED","evidence":evidence,"unknown":unknown,
             "failures":failures,"failure_total":len(matches),"failure_truncated":len(matches)>8}
+    if claims is None:return result
+    by_field=dict(zip(fields,ids))
+    comparisons=[]
+    for claim in claims:
+        ident=by_field[claim["field"]]
+        row=rows.get(ident)
+        if row is None:
+            comparison={"status":"UNKNOWN","reason":"EVIDENCE_NOT_FOUND",
+                "claim":deepcopy(claim),"knowledge_id":ident,"expected_revision":None,
+                "observed":None,"classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
+                "authority":"NOT_ESTABLISHED","interpretation":"NOT_VERIFIED"}
+        else:
+            comparison=k._compare_claim(rows,knowledge_id=ident,
+                expected_revision=row["history"][-1]["sha256"],**claim)
+        comparisons.append(comparison)
+    statuses=[x["status"] for x in comparisons]
+    # A verified typed value is not proof of an interpretation, successful
+    # project completion, or authority to apply any change.
+    gate=("HOLD_MISMATCH" if any(x in ("VALUE_MISMATCH","UNIT_MISMATCH") for x in statuses)
+          else "HOLD_UNKNOWN" if "UNKNOWN" in statuses else "ALL_TYPED_VALUES_MATCH")
+    result.update(claim_comparisons=comparisons,typed_value_gate=gate,
+                  unknown_count=statuses.count("UNKNOWN"),
+                  mismatch_count=sum(x in ("VALUE_MISMATCH","UNIT_MISMATCH") for x in statuses),
+                  interpretation="NOT_VERIFIED",execution_authority="NOT_ESTABLISHED")
+    return result

@@ -940,3 +940,25 @@ class ScopedBatchToolsTests(unittest.TestCase):
             t=ScopedBatchTools(LocalTools(ws,{"send_files":True,"write":True}),plan,"one",1,revoked,[])
             with self.assertRaises(ProtocolError):t.execute({"name":"local_write","arguments":json.dumps({"path":"one.txt","content":"one"}),"call_id":"test"},lambda *_:True)
             self.assertFalse((root/"one.txt").exists())
+
+
+class ReadableDetailsTests(unittest.TestCase):
+    def test_nested_approval_and_prompt_preserves_code_and_content(self):
+        from app.foundation_conversations import readable_details
+        prompt='共同開発の工程：レビュー\n'+json.dumps({"task":"日本語\n次の行","prior_public_outputs":[{"participant":"GPT","output":"結果\n二行目"}]},ensure_ascii=False)
+        code='print("{literal}")\n# \\n is code'
+        obj={"model":"gpt-test","details":json.dumps({"project":r"C:\\Users\\Owner","operation":{"input":[{"role":"user","content":prompt}],"source":code,"content":"{\\"a\\":1}"}})}
+        # Literal code and a JSON-looking file content must not be decoded as envelopes.
+        before=json.dumps(obj,ensure_ascii=False)
+        out=readable_details(obj)
+        for expected in ("使用モデル：gpt-test","送信内容：","作業指示：","日本語","次の行","前工程からの引き継ぎ","担当AI：GPT","二行目",'print("{literal}")',r"C:\\Users\\Owner"):
+            self.assertIn(expected,out)
+        self.assertNotIn('\\n次の行',out)
+        self.assertEqual(json.dumps(obj,ensure_ascii=False),before)
+    def test_arbitrary_json_code_and_malformed_string_unchanged(self):
+        from app.foundation_conversations import readable_message,readable_details
+        code='{"a":1}'
+        self.assertEqual(readable_message(code),code)
+        self.assertIn(code,readable_details({"content":code}))
+        self.assertIn('{"x":1,"x":2}',readable_details({"details":'{"x":1,"x":2}'}))
+        self.assertIn("実行状態：completed",readable_message('{"run_id":"a","state":"completed","results":[]}'))

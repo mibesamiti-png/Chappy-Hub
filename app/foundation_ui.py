@@ -12,7 +12,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from dev_siwc_desktop import App as BaseApp
-from app.foundation_conversations import ConversationBook, display_text
+from app.foundation_conversations import ConversationBook, display_text, readable_details, readable_message
 from app.foundation_store import Store, vault_lock
 from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs
 from app.foundation_projects import Workspace, LocalTools, register_project
@@ -126,16 +126,29 @@ class FoundationApp(BaseApp):
 
     def approve_dialog(self,name,args):
         # All local file reads explicitly authorize sending that result to the selected AI.
-        d=tk.Toplevel(self.root);d.title('操作の承認：'+name);d.geometry('800x580');d.transient(self.root);d.grab_set()
-        ttk.Label(d,text='対象・内容・差分を確認してください。読み取り結果は選択したAIへ送信されます。').pack(pady=8)
-        text=tk.Text(d,wrap='word');text.pack(fill='both',expand=True,padx=8)
-        text.insert('1.0',json.dumps(args,ensure_ascii=False,indent=2));text.configure(state='disabled')
+        previous=self.root.grab_current()
+        d=tk.Toplevel(self.root);d.title('操作の承認：'+name);d.geometry('900x680');d.transient(previous or self.root);d.grab_set()
+        ttk.Label(d,text=name,font=('TkDefaultFont',12,'bold')).pack(anchor='w',padx=10,pady=(8,2))
+        ttk.Label(d,text='送信・対象・変更内容を確認してください。読み取り結果は選択したAIへ送信されます。').pack(anchor='w',padx=10)
+        tabs=ttk.Notebook(d);tabs.pack(fill='both',expand=True,padx=8,pady=6)
+        raw=json.dumps(args,ensure_ascii=False,indent=2)
+        for label,content,font in [('読みやすい表示',readable_details(args),('TkDefaultFont',11)),('生データ（JSON）',raw,('Consolas',10))]:
+            frame=ttk.Frame(tabs);tabs.add(frame,text=label)
+            scroll=ttk.Scrollbar(frame);scroll.pack(side='right',fill='y')
+            text=tk.Text(frame,wrap='word',font=font,yscrollcommand=scroll.set);text.pack(fill='both',expand=True)
+            scroll.configure(command=text.yview);text.insert('1.0',content);text.configure(state='disabled')
         result=[False]
         def accept():result[0]=True;d.destroy()
+        def copy_raw():
+            self.root.clipboard_clear();self.root.clipboard_append(raw)
         bar=ttk.Frame(d);bar.pack(fill='x',pady=8)
+        ttk.Button(bar,text='生JSONをコピー',command=copy_raw).pack(side='left',padx=8)
         ttk.Button(bar,text='拒否',command=d.destroy).pack(side='right',padx=8)
         ttk.Button(bar,text='この操作を承認',command=accept).pack(side='right')
-        self.root.wait_window(d);return result[0]
+        try:self.root.wait_window(d)
+        finally:
+            if previous and previous.winfo_exists():previous.grab_set()
+        return result[0]
 
     def reload_sessions(self):
         if not self.book:return
@@ -172,7 +185,7 @@ class FoundationApp(BaseApp):
         self.transcript.tag_configure('code',font=('Consolas',10),background='#eef0f4')
         if self.book and self.cid:
             for msg in self.book.history(self.cid):
-                text=display_text(msg['content']) if msg['role']=='assistant' else msg['content']
+                text=readable_message(display_text(msg['content']) if msg['role']=='assistant' else msg['content'])
                 self.transcript.insert('end',{'user':'あなた','assistant':'AI'}.get(msg['role'],msg['role'])+'\n')
                 for i,part in enumerate(re.split(r'```[^\n]*\n|```',text)):
                     self.transcript.insert('end',part,('code',) if i%2 else ())

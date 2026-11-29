@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import ttk,messagebox,simpledialog
 from dataclasses import asdict
 from app.foundation_ui import FoundationApp,ROOT
+from app.foundation_conversations import readable_details,readable_message
 from app.foundation_runtime import Budget,Control,Runtime
 from app.foundation_projects import Workspace,LocalTools
 from app.siwc_protocol import ProtocolError
@@ -382,24 +383,73 @@ class IntegratedApp(FoundationApp):
         ttk.Label(d,text="限定モードは既存ファイル変更・任意ファイル読取・フォルダ作成を拒否。途中のAPI確認は省略。").pack(anchor="w")
         publish=tk.BooleanVar(value=False)
         ttk.Checkbutton(d,text="終了後にGitHubへ測定結果JSONを報告（別途承認・workブランチのみ）",variable=publish).pack(anchor="w")
-        view=tk.Text(d,wrap="word");view.pack(fill="both",expand=True)
+        tabs=ttk.Notebook(d);tabs.pack(fill="both",expand=True,pady=4)
+        def pane(label,font):
+            frame=ttk.Frame(tabs);tabs.add(frame,text=label)
+            scroll=ttk.Scrollbar(frame);scroll.pack(side="right",fill="y")
+            w=tk.Text(frame,wrap="word",font=font,yscrollcommand=scroll.set,state="disabled")
+            w.pack(fill="both",expand=True);scroll.configure(command=w.yview);return w
+        view=pane("指示書・測定結果",("TkDefaultFont",11))
+        log=pane("AI会話・進捗",("TkDefaultFont",11))
+        rawview=pane("生データ（JSON）",("Consolas",10))
+        log.tag_configure("GPT",foreground="#185a9d",font=("TkDefaultFont",11,"bold"))
+        log.tag_configure("DeepSeek",foreground="#6a3d9a",font=("TkDefaultFont",11,"bold"))
+        log.tag_configure("system",foreground="#555555",font=("TkDefaultFont",10,"bold"))
         status=tk.StringVar(value="未取得");ttk.Label(d,textvariable=status).pack(anchor="w")
-        loaded=[];messages=[];active=threading.Event();control=Control()
+        progress=ttk.Progressbar(d,mode="determinate",maximum=1);progress.pack(fill="x",padx=4)
+        loaded=[];messages=[];active=threading.Event();control=Control();shown=[{}];records=[]
+        def fill(w,content):
+            w.configure(state="normal");w.delete("1.0","end");w.insert("1.0",content);w.configure(state="disabled")
         def show(data):
-            view.delete("1.0","end");view.insert("1.0",json.dumps(data,ensure_ascii=False,indent=2))
+            shown[0]=data;fill(view,readable_details(data));update_raw()
+        def update_raw():
+            fill(rawview,json.dumps({"data":shown[0],"conversation":records},ensure_ascii=False,indent=2))
+        def log_line(header,body,tag="system"):
+            log.configure(state="normal");log.insert("end",header+"\n",tag)
+            if body:log.insert("end",body+"\n")
+            log.insert("end","\n");log.configure(state="disabled");log.see("end")
+        def log_record(record):
+            records.append(record)
+            log_line(record["job"]+" / "+record["participant"]+" / "+record["role"],
+                     readable_message(record["output"]),record["participant"])
+            progress.configure(value=len(records));update_raw()
+        def restore_history():
+            runs=self.store.read().get("runs",{})
+            saved=[(k,v) for k,v in runs.items() if v.get("provider")=="Batch"]
+            if not saved:raise ProtocolError("保存済みジョブ履歴がありません")
+            chooser=tk.Toplevel(d);chooser.title("保存済みジョブ履歴");chooser.geometry("720x300");chooser.transient(d);chooser.grab_set()
+            listing=tk.Listbox(chooser);listing.pack(fill="both",expand=True)
+            saved.reverse()
+            for rid,run in saved:
+                listing.insert("end",run.get("day","")+" / "+run.get("batch_plan",{}).get("id",rid)+" / "+run.get("state",""))
+            def load():
+                if not listing.curselection():return
+                rid,run=saved[listing.curselection()[0]]
+                records.clear();fill(log,"");progress.configure(maximum=max(1,run.get("budget",{}).get("turns",len(run.get("batch_records",[])))),value=0)
+                for record in run.get("batch_records",[]):log_record(record)
+                show(run.get("batch_summary") or {"run_id":rid,"state":run.get("state"),"results":run.get("batch_results",[])})
+                loaded.clear();status.set("保存済み履歴（読み取り専用）");tabs.select(1);chooser.destroy()
+            ttk.Button(chooser,text="履歴を表示",command=load).pack()
+            try:d.wait_window(chooser)
+            finally:
+                if d.winfo_exists():d.grab_set()
         def poll():
             if not d.winfo_exists():return
             while messages:
                 kind,data=messages.pop(0)
                 if kind=="plan":
-                    loaded[:]=[data];show(data);status.set("取得済み・指示を確認して開始");active.clear()
+                    loaded[:]=[data];records.clear();fill(log,"");show(data);progress.configure(maximum=3*len(data["plan"]["jobs"]),value=0)
+                    tabs.select(0);status.set("取得済み・指示を確認して開始");active.clear()
                 elif kind=="progress":
-                    status.set(data)
+                    status.set(data);log_line(data,"")
+                elif kind=="record":
+                    log_record(data)
                 elif kind=="done":
-                    show(data);status.set("終了："+data.get("state",data.get("status","")));active.clear()
+                    show(data);log_line("実行終了",readable_details(data));status.set("終了："+data.get("state",data.get("status","")));active.clear()
                 else:show({"error":data});status.set("停止");active.clear()
             fetchbutton.configure(state="disabled" if active.is_set() else "normal")
             startbutton.configure(state="normal" if loaded and not active.is_set() else "disabled")
+            historybutton.configure(state="disabled" if active.is_set() else "normal")
             d.after(150,poll)
         def fetch_plan():
             if active.is_set():return
@@ -439,7 +489,8 @@ class IntegratedApp(FoundationApp):
                     "この実行限り、固定GPT・DeepSeekモデルへの課題・許可済み成果データ送信を一括承認。指定パスへのハッシュ一致の新規書込のみ。範囲外は停止。GitHub報告は別途承認。"
                     if limited else "各API送信・ファイル操作は個別承認。工程開始の重複確認なし。")
                     +" DeepSeekは有料。最初の不一致で停止。トークン上限は処理中要求分を超える場合があります。"}):return
-            d.grab_set();control.stop.clear();active.set();loaded.clear()
+            d.grab_set();control.stop.clear();active.set();loaded.clear();records.clear();fill(log,"")
+            progress.configure(maximum=3*len(plan["jobs"]),value=0);tabs.select(1)
             import uuid
             budget=Budget(turns=3*len(plan["jobs"]),requests=12*len(plan["jobs"]),tools=9*len(plan["jobs"]),
                           seconds=900,tokens=100000,interval=0,early_done=False)
@@ -514,7 +565,7 @@ class IntegratedApp(FoundationApp):
             def work():
                 try:
                     result=run_job_batch(runtime,plan,workspace,[participant("GPT",gm_id),participant("DeepSeek",dm_id)],
-                        approve=stage_approve,notify=lambda rec:messages.append(("progress",rec["job"]+" / "+rec["role"]+" 完了")))
+                        approve=stage_approve,notify=lambda rec:messages.append(("record",rec)))
                 except Exception as e:
                     result={"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],
                             "results":runtime.data.get("batch_results",[]),"error":str(e) if isinstance(e,ProtocolError) else "ジョブ処理エラー"}
@@ -532,12 +583,16 @@ class IntegratedApp(FoundationApp):
             if active.is_set():control.stop.set();return
             d.destroy()
         def copy():
-            self.root.clipboard_clear();self.root.clipboard_append(view.get("1.0","end-1c"))
+            self.root.clipboard_clear();self.root.clipboard_append(json.dumps(shown[0],ensure_ascii=False,indent=2))
+        def copy_log():
+            self.root.clipboard_clear();self.root.clipboard_append(log.get("1.0","end-1c"))
         bar=ttk.Frame(d);bar.pack(fill="x")
         fetchbutton=ttk.Button(bar,text="指示書取得",command=lambda:self.safe(fetch_plan));fetchbutton.pack(side="left")
         startbutton=ttk.Button(bar,text="承認して連続実行",state="disabled",command=lambda:self.safe(start_batch));startbutton.pack(side="left")
         ttk.Button(bar,text="停止",command=control.stop.set).pack(side="left")
-        ttk.Button(bar,text="結果コピー",command=copy).pack(side="left")
+        ttk.Button(bar,text="結果JSONコピー",command=copy).pack(side="left")
+        ttk.Button(bar,text="会話コピー",command=copy_log).pack(side="left")
+        historybutton=ttk.Button(bar,text="過去の実行",command=lambda:self.safe(restore_history));historybutton.pack(side="left")
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
         d.protocol("WM_DELETE_WINDOW",close);poll()
 
@@ -859,11 +914,11 @@ class IntegratedApp(FoundationApp):
                     if d.winfo_exists():d.grab_set()
             if debug_records:
                 record=debug_records.pop(0)
-                output.delete("1.0","end");output.insert("1.0",json.dumps(record,ensure_ascii=False,indent=2))
+                output.delete("1.0","end");output.insert("1.0",readable_details(record))
             if results:
                 result=results.pop(0);active.clear()
                 if result.get("source") is not None:final_source[:]=[result["source"]]
-                output.delete("1.0","end");output.insert("1.0",json.dumps(result,ensure_ascii=False,indent=2))
+                output.delete("1.0","end");output.insert("1.0",readable_details(result))
                 ready=readiness()
                 gate.set("固定検証合格（この画面・設定のみ）" if ready else "未合格：生成コードは実行不可")
                 set_active(False)

@@ -88,3 +88,93 @@ class ConversationBook:
         if len(messages) > 280 or sum(len(m['content']) for m in messages) > 340000:
             raise ProtocolError('履歴は保存されています。コンテキスト引き継ぎを作成してから再開してください')
         return messages
+
+
+# Presentation only. Original request objects, code, history and export stay intact.
+DETAIL_LABELS={
+    "model":"使用モデル","details":"詳細","operation":"操作内容","project":"プロジェクト",
+    "repository":"リポジトリ","branch":"ブランチ","commit":"固定コミット","path":"ファイルパス",
+    "input":"送信内容","output":"応答内容","role":"役割","content":"内容","task":"作業指示",
+    "prior_public_outputs":"前工程からの引き継ぎ","participant":"担当AI","stage":"工程番号",
+    "job":"ジョブ","jobs":"ジョブ一覧","plan":"指示書","snapshot":"固定指示書",
+    "objective_path":"成果ファイル","objective_sha256":"期待SHA256","blob_sha":"Git blob SHA",
+    "source_commit":"取得元コミット","source_blob":"取得元blob","id":"ID","run_id":"実行ID",
+    "status":"判定","state":"実行状態","results":"測定結果","completed":"完了ジョブ数",
+    "total":"全ジョブ数","requests":"APIリクエスト数","usage_missing":"利用量不明件数",
+    "limited_auto":"限定自動実行","report_status":"GitHub報告状態","report":"GitHub報告",
+    "observed_operations":"観測した操作","tool":"ツール","tools":"利用可能ツール",
+    "arguments":"引数","function_call":"関数呼出","function_call_output":"関数結果",
+    "diff":"変更差分","source":"ソースコード","stdout":"標準出力","stderr":"標準エラー",
+    "error":"エラー","note":"注意事項","max_requests":"最大リクエスト数","max_seconds":"最大秒数",
+    "models":"使用モデル一覧","type":"種類","name":"名前","parameters":"引数定義",
+    "untrusted_local_data":"ローカル操作結果","message":"メッセージ",
+    "properties":"プロパティ","required":"必須項目","description":"説明",
+}
+def _detail_json(text):
+    import json
+    def unique(pairs):
+        d=dict(pairs)
+        if len(d)!=len(pairs):raise ValueError("duplicate")
+        return d
+    try:
+        if not isinstance(text,str) or len(text)>400000:return None
+        x=json.loads(text,object_pairs_hook=unique)
+        return x if isinstance(x,(dict,list)) else None
+    except (ValueError,TypeError,RecursionError):return None
+
+def readable_details(value):
+    """Lossless readable view of structured envelopes; not an API serializer.
+    Parse only known envelope positions. Never interpret source/diff/content as
+    JSON just because it looks like code. Raw view remains available."""
+    lines=[]
+    def emit(v,depth=0,key=None):
+        pad="  "*depth
+        if depth>24:
+            import json
+            lines.append(pad+json.dumps(v,ensure_ascii=False,indent=2));return
+        if isinstance(v,str) and key in ("details","operation","arguments","input","output"):
+            decoded=_detail_json(v)
+            if decoded is not None:v=decoded
+        if isinstance(v,str) and key in ("content","input","details"):
+            # Known collaboration prompt ends in one JSON envelope on its own line.
+            start=v.find('\n{"task":')
+            if start!=-1:
+                data=_detail_json(v[start+1:])
+                if isinstance(data,dict) and set(data)=={"task","prior_public_outputs"}:
+                    lines.extend(pad+x for x in v[:start].split('\n'))
+                    emit(data,depth+1);return
+        if isinstance(v,dict):
+            if not v:lines.append(pad+"（空のオブジェクト）")
+            for k,x in v.items():
+                label=DETAIL_LABELS.get(k,k)
+                if isinstance(x,(dict,list)) or isinstance(x,str) and ('\n' in x or k in ("details","operation","arguments","input","output","content","task","diff","source","stdout","stderr")):
+                    lines.append(pad+label+"：");emit(x,depth+1,k)
+                else:
+                    lines.append(pad+label+"："+scalar(x))
+        elif isinstance(v,list):
+            if not v:lines.append(pad+"（なし）")
+            for n,x in enumerate(v,1):
+                if isinstance(x,(dict,list)):
+                    lines.append(pad+"["+str(n)+"]");emit(x,depth+1,key)
+                else:emit(x,depth,key)
+        elif isinstance(v,str):
+            lines.extend(pad+x for x in v.split('\n'))
+        else:lines.append(pad+scalar(v))
+    def scalar(x):
+        if x is True:return "はい"
+        if x is False:return "いいえ"
+        if x is None:return "null"
+        return str(x)
+    emit(value)
+    return '\n'.join(lines)
+
+def readable_message(text):
+    """Only transform a complete, recognized protocol/report envelope in chat."""
+    data=_detail_json(text.strip())
+    if isinstance(data,dict) and (
+        {"status","state","providers","observed_operations"}<=set(data) or
+        {"run_id","state","results"}<=set(data) or
+        {"task","prior_public_outputs"}==set(data) or
+        {"model","details"}==set(data)):
+        return readable_details(data)
+    return text

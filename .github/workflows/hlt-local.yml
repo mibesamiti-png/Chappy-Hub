@@ -11,7 +11,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,6 +43,17 @@ jobs:
       - name: Cross-repository compatibility with signed Lab v0.8.52
         env:
           CHAPPY_HLT_LAB: ${{ github.workspace }}/.hlt-lab-current
+        run: python -m unittest -v dev_hlt_cross_test
+
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Trading-Lab
+          ref: '93e8cf7b82d26e1aa9411e5d7e23bb44e329d1a5'
+          path: .hlt-lab-latest
+          persist-credentials: false
+      - name: Cross-repository compatibility with signed Lab v0.8.54
+        env:
+          CHAPPY_HLT_LAB: ${{ github.workspace }}/.hlt-lab-latest
         run: python -m unittest -v dev_hlt_cross_test
 
       - name: Existing DPAPI primitive handoff on Windows

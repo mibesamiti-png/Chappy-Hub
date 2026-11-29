@@ -28,6 +28,30 @@ class Vault:
 
 @unittest.skipUnless(os.environ.get("CHAPPY_HLT_LAB"),"pinned Lab checkout required")
 class CrossRepositoryTests(unittest.TestCase):
+    def wait_for_fixture_run(self,scheduler,store,rid):
+        """Bounded CI watchdog, not a production runtime limit.
+
+        Stay inside the mocked provider context until completion or cancellation.
+        Slow hosted Windows durable writes previously exceeded 15 seconds.
+        Report only synthetic progress counters on timeout, never response text.
+        """
+        import time
+        def pending():
+            with scheduler.lock:return rid in scheduler.jobs
+        started=time.monotonic()
+        deadline=started+60
+        while pending() and time.monotonic()<deadline:time.sleep(.02)
+        elapsed=round(time.monotonic()-started,3)
+        saved=store.read()["runs"][rid]
+        progress={k:saved.get(k) for k in ("state","phase","requests","tools","turns")}
+        print("HLT_FIXTURE_WAIT",json.dumps({"seconds":elapsed,**progress}),flush=True)
+        if pending():
+            scheduler.stop(rid)
+            drain=time.monotonic()+15
+            while pending() and time.monotonic()<drain:time.sleep(.02)
+            self.fail("HLT fixture watchdog exceeded 60s; cancellation drain="+str(not pending())+
+                      "; progress="+json.dumps(progress))
+
     def test_two_cycles_real_lab_http_kernel_and_existing_providers(self):
         from unittest.mock import patch
         root=Path(os.environ["CHAPPY_HLT_LAB"]).resolve()
@@ -152,8 +176,7 @@ class CrossRepositoryTests(unittest.TestCase):
              patch.object(gpt,"text_request",side_effect=lambda model,messages,catalog:messages[-1]["content"]),\
              patch.object(gpt,"infer_once",side_effect=infer):
             rid=service.submit()
-            end=time.monotonic()+15
-            while rid in scheduler.jobs and time.monotonic()<end:time.sleep(.01)
+            self.wait_for_fixture_run(scheduler,store,rid)
         self.assertNotIn(rid,scheduler.jobs)
         saved=store.read()["runs"][rid]
         self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
@@ -252,8 +275,8 @@ class CrossRepositoryTests(unittest.TestCase):
                 with patch.object(gpt,"ensure_session",return_value=object()),\
                      patch.object(gpt,"text_request",side_effect=lambda model,messages,catalog:messages[-1]["content"]),\
                      patch.object(gpt,"infer_once",side_effect=infer):
-                    rid=svc.submit();end=time.monotonic()+15
-                    while rid in scheduler.jobs and time.monotonic()<end:time.sleep(.01)
+                    rid=svc.submit()
+                    self.wait_for_fixture_run(scheduler,store,rid)
                 self.assertNotIn(rid,scheduler.jobs)
                 self.assertEqual(store.read()["runs"][rid]["hlt_terminal"]["completed_cycles"],2)
                 self.assertEqual(len(calls),8);self.assertEqual(f.computations,1)
@@ -407,8 +430,8 @@ class CrossRepositoryTests(unittest.TestCase):
         with patch.object(gpt,"ensure_session",return_value=object()),\
              patch.object(gpt,"text_request",side_effect=lambda model,messages,catalog:messages[-1]["content"]),\
              patch.object(gpt,"infer_once",side_effect=infer):
-            rid=svc.submit();end=time.monotonic()+15
-            while rid in scheduler.jobs and time.monotonic()<end:time.sleep(.01)
+            rid=svc.submit()
+            self.wait_for_fixture_run(scheduler,store,rid)
         self.assertNotIn(rid,scheduler.jobs)
         state=store.read();run=state["runs"][rid]
         self.assertEqual(calls,[1]);self.assertEqual(run["requests"],1)

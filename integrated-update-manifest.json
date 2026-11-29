@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "76a35b77d87e50c51d03ab595f5e1cfa34718c1f",
-  "revision": 24,
-  "notes": "保存済みの人工HLT判断・通信証拠を読み取り専用で確認できます。取消済み試験の再実行や許可の追加は行いません。",
+  "commit": "1c9a9cbaede2fab2ad75431a60155771c51b4927",
+  "revision": 25,
+  "notes": "人工HLTの提案なし応答の既存条件を明記し、不正な応答をLabへ送る前に停止します。取消済み試験は再実行しません。",
   "files": {
-    "app/integrated_ui.py": "b4bc3ae5483462027e6ce7f70cb0eeb8305145878bd5ea0197703ed1bf031aa1",
+    "app/integrated_ui.py": "7dc452286771de1b6f06909d73339b9df56645acd2be1b9d3a05c4a5092929ce",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",

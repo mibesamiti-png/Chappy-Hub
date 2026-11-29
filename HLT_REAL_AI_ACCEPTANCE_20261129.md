@@ -1,22 +1,38 @@
-# Real-AI installed synthetic acceptance — 2026-11-29 JST
+# Fixed synthetic real-AI acceptance — 2026-11-29 JST
 
-## 実機・実AI人工受入の中間結果（2026-11-29 JST）
-利用者から固定人工データ限定・30分以内・最大2サイクル・AI判断10回・報告30,000トークン、DeepSeek従量課金を同範囲に限る明示承認を取得。既存PR47の12件枠とは別の新規有限セッションとして、18:32:24に初回設定。期限の延長・許可の復活なし。
+## Outcome
+Not accepted: the installed real-AI run safely stopped after one GPT PLAN; no fixed calculation or completed cycle. The finite session is permanently revoked. No retry was performed, no grant/expiry/budget was reset, and updates preserve cancellation and consumption.
 
-実機 Hub Rev.23 / Lab v0.8.50。保存済みGPT/DeepSeek認証、Windows DPAPI接続ファイルの取り込みと実ローカル署名通信を確認。初回承認後、個別ジョブの手動開始なしで進行したが、18:36:31頃に needs_review で停止。
-- GPT gpt-6.2-sol の PLAN 1要求。実報告入力281 / 出力158 = 439トークン、利用量不明0。
-- DeepSeek 0要求・この試験のDeepSeek費用0 USD。GPTの実請求額は取得不可（ゼロ費用とは断定しない）。
-- 変異要求2件：seq1 NEED_DECISION receipt保存（SHA256 099a9e631224b754b3ecb970271bf3fdf08feeea8c3267792ef2e5638e09f906）、seq2 claim保存・receipt未確定。自動再送なし。
-- Labローカルjournalの重複防止要求記録9件（status/receipt/tick/stopを含む、停止後read-only集計）。「2/40」は状態遷移枠消費数でありHTTP総数ではない。
-- 固定計算claim/resultなし。完了サイクル0。研究・2026封印データはロック維持。
-- Hub停止操作で永続取消、署名付き STOPPED 応答を実機表示確認。Labのセッション取消記録もread-onlyで確認。
-- 通常運転のジョブ開始/結果伝達要求0件。初回ファイル選択時は利用者の案内1件あり、全工程無介入のUX-01成功とは判定しない。
+## Approved limits and measured facts
+User explicitly approved fixed artificial data only, <=30 minutes, <=2 cycles, <=10 AI judgments, <=30,000 reported tokens, and DeepSeek charges only within this test. Lab initial setup was saved at 18:32:24 JST. GPT returned and the run stopped around 18:36:31; signed stop was confirmed before 18:41. This was within the original finite period; subsequent work is offline diagnosis and software delivery, with zero new provider calls.
+| Fact | Observed |
+|---|---|
+| GPT requests | 1, model gpt-6.2-sol, stage PLAN |
+| GPT reported usage | input 281 + output 158 = 439 tokens; usage missing 0 |
+| GPT actual billed cost | unavailable; not claimed as zero |
+| DeepSeek requests / test charge | 0 / 0 USD |
+| Authenticated unique HLT requests | 9 persisted anti-replay entries, including status/tick/receipt/stop; update/GitHub traffic is separate |
+| Mutation budget consumed | 2 of 40; not the HTTP total |
+| seq1 receipt | NEED_DECISION, completed_cycles=0; SHA256 099a9e631224b754b3ecb970271bf3fdf08feeea8c3267792ef2e5638e09f906 |
+| seq2 | durable claim; receipt absent; no replay or fabricated completion |
+| Fixed computations / completed cycles | 0 / 0; no fixture claim or result |
+| Local/peer cancellation | Hub saved revoked=true; verified signed STOPPED / REVOKED; Lab revocation record present and listener drained |
+| Routine owner job/result relay | no per-job start or manual result relay; initial file-selector guidance 1 message |
+| UX-01 | full acceptance NOT passed; bounded automatic progression observed until safety stop |
 
-原因境界：Labの第2変異要求はclaim後、kernel結果の永続receipt確定に到達していない。Hubには保存済みAI判断があるが既存UIが表示しないため、再実行せずに調べる読み取り専用証拠表示をPR #12で追加。エラー詳細の根因はまだ未確定で、推測を実証扱いしない。新しいAI試行は行わず、消費済み・取消済みセッションを保持する。
+## Root cause and offline evidence
+Rev.24's read-only evidence UI showed the saved GPT no_proposal with zero budget/tests but an explanation in stop_condition. Existing Lab plan_validate requires all five proposal text fields empty for no_proposal. Passing the observed answer shape with the saved request record into the unchanged validator reproduced PLAN_NO_PROPOSAL; an empty-field abstention passed. This offline check invoked no kernel, provider, or active grant. The Hub prompt omitted the existing abstention semantics and did not explain that template placeholders are not execution-budget limits. Lab's rejection after mutation claim left seq2 uncertain; this has been preserved.
 
-D3/CTL-001は引き続きBLOCKED/UNVERIFIED。実市場研究、再取得、既存研究再実行、新規定期実行なし。2サイクル実AI受入とUX-01の正式ゲートは未達。
+Hub PR #13 explains the existing contract and rejects malformed no_proposal (also nested revision proposals) locally before a Lab mutation. The fix does not weaken Lab validation, force a proposal, authorize new execution, or demonstrate live-AI success. A valid AI abstention may still stop the next separately approved test.
 
-## Diagnostic follow-up
-Hub PR #12 merged payload `76a35b77d87e50c51d03ab595f5e1cfa34718c1f`; candidate `4db2a71fe8839fadcdbf4b4e6ff2ba2e55ac79f4`. HLT Windows/Linux CI 46248801532 and foundation CI 46248805553 SUCCESS. Read-only saved-evidence projection has an explicit test excluding pairing/authentication/unrelated chats; no grant creation or network operation. Rev.24 keeps the existing 21 updater files; every delivered file's Git blob matches the merged source before manifest SHA256 publication. Local narrow suite: 25 PASS/1 DPAPI skip. Wider restricted-token suite: 136 PASS/1 Docker skip/3 Tk init errors; CI supplies actual Tk coverage.
+## Delivery and test evidence
+Hub PR #12: saved-evidence view; HLT Windows/Linux CI 46248801532 and foundation CI 46248805553 SUCCESS. Installed Rev.24 automatic update/restart observed, delivered integrated_ui.py SHA256 b4bc3ae5483462027e6ce7f70cb0eeb8305145878bd5ea0197703ed1bf031aa1; cancelled state, consumption and saved decision survived.
+Hub PR #13 candidate caaa29454e35a73504ac6f905d26469b37b7cb64. Local HLT: 26 PASS / 1 installed-DPAPI skip; offline original Lab validator rejection reproduced. HLT Windows/Linux CI 46249293797 and foundation CI 46249297156 SUCCESS. Rev.25 merged payload 1c9a9cbaede2fab2ad75431a60155771c51b4927. Delivery checked all 21 Git blob identities against the tested local files before SHA256 manifest publication. Existing updater's exact 21-file allowlist and source/hash pinning retained.
+Lab remains signed v0.8.50 at 175fee5d6e79379161147549e573a7634eccbabe; original release CI 46246245452 SUCCESS. No Lab permission or update-channel change.
 
-Three roadmaps remain distinct: Hub H01-H12 9/12 implementation/CI (75%), limited PC evidence only; HLT design 2/8 and implementation reference 62.5%, full installed acceptance still open after this failure; Lab required gates partial (reference 64.3%), D3/CTL-001 BLOCKED and D6 LOCKED. No formal progress inflated by the partial real-AI test.
+## Three roadmaps and continuation
+- Hub H01-H12: 9/12 implementation/CI (75%), limited PC evidence; no formal gate inflated by this failed acceptance.
+- HLT-00..07: design acceptance 2/8; implementation reference 62.5%; full installed acceptance still OPEN.
+- Trading Lab: reference 64.3%, required D gates partial; D3/CTL-001 BLOCKED/UNVERIFIED, D6 LOCKED. Original private registry, exact common research DB, original result/checkpoint identity and independent-session continuity remain unverified. Synthetic communication is not proof of research inheritance.
+
+Next: complete the reviewed contract-fix delivery and verify preserved stopped state. Preserve the unresolved seq2 and original revoked grant. A later real-AI acceptance needs a new explicit finite authorization; do not reuse this session. No PR47 COMMAND/PLAN, market research, sealed 2026 access, private data disclosure, reacquisition, research rerun, paid fallback or new schedule.

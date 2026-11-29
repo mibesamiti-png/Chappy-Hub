@@ -1,0 +1,17 @@
+{
+  "schema": "chappy-jobs-v2",
+  "id": "docker-fixture-02",
+  "jobs": [
+    {
+      "id": "isolated",
+      "task": "単体Pythonの人工試験。sample-run.py に、リスト [2,3,5] の合計を計算して標準出力するコードを新規保存する。GPTは設計とレビュー、DeepSeekは実装。AIはコードを実行しない。Chappy Hubの隔離実行が終了コードと期待出力を確認する。",
+      "objective_path": "sample-run.py",
+      "before_sha256": null,
+      "read_files": [],
+      "objective": {
+        "kind": "python_stdout",
+        "stdout": "10\n"
+      }
+    }
+  ]
+}

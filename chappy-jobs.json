@@ -1,0 +1,34 @@
+{
+  "schema": "chappy-jobs-v2",
+  "id": "development-fixture-02",
+  "jobs": [
+    {
+      "id": "data",
+      "task": "人工開発試験。GPTは要件を整理し、DeepSeekは local_write で sample-data.json を新規作成。JSONオブジェクト {\"values\":[2,3,5],\"total\":10} と一致するデータを保存し、GPTは読み戻し結果を確認。指定外のファイル操作は禁止。",
+      "objective_path": "sample-data.json",
+      "before_sha256": null,
+      "read_files": [],
+      "objective": {
+        "kind": "json_equals",
+        "value": {
+          "values": [
+            2,
+            3,
+            5
+          ],
+          "total": 10
+        }
+      }
+    },
+    {
+      "id": "source",
+      "task": "人工開発試験。前ジョブの sample-data.json を local_read で確認して、Pythonの関数 sum_values(values) と短い使用例を含む sample-code.py を新規作成。設計GPT、実装DeepSeek、レビューGPTの役割を守る。実装の正しさは主張せず、今回は構文判定のみ。指定外のファイル操作は禁止。",
+      "objective_path": "sample-code.py",
+      "before_sha256": null,
+      "read_files": [],
+      "objective": {
+        "kind": "python_syntax"
+      }
+    }
+  ]
+}

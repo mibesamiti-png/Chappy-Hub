@@ -208,3 +208,54 @@ def recover_runs(store):
         for run in s.get('runs',{}).values():
             if run['state'] in ('queued','running','paused'):run['state']='interrupted'
     store.change(action)
+
+
+def local_run_memory(store, run_id, *, project, conversation):
+    """M1 read-only local projection of the durable runtime, not resume authority.
+
+    Single Store snapshot, explicit run/project/conversation binding.
+    No model egress, no inferred facts, no change to existing checkpoints.
+    The original answer remains an unverified model claim.
+    """
+    state=store.read()
+    runs=state.get("runs", {})
+    if type(run_id) is not str or type(runs) is not dict:
+        raise ProtocolError("MEMORY_RUN")
+    r=runs.get(run_id)
+    if (type(r) is not dict or r.get("id")!=run_id
+            or r.get("project")!=project or r.get("conversation")!=conversation):
+        raise ProtocolError("MEMORY_SCOPE")
+    def excerpt(value, limit):
+        if value is None:return {"text":None,"truncated":False}
+        if type(value) is not str:raise ProtocolError("MEMORY_TEXT")
+        return {"text":value[:limit],"truncated":len(value)>limit}
+    phase=r.get("phase")
+    if phase not in ("checkpoint","request_in_flight","response_received","tool_in_flight"):
+        raise ProtocolError("MEMORY_PHASE")
+    b=r.get("budget")
+    if type(b) is not dict:raise ProtocolError("MEMORY_BUDGET")
+    counters={}
+    for k in ("turns","requests","tools","input_tokens","output_tokens","usage_missing"):
+        v=r.get(k)
+        if type(v) is not int or v<0:raise ProtocolError("MEMORY_COUNTER")
+        counters[k]=v
+    limits={k:b.get(k) for k in ("turns","requests","tools","seconds","tokens")}
+    terminal=r.get("hlt_terminal")
+    # Do not infer live grant, retry safety or success from a saved phase.
+    return {
+        "schema":1,"classification":"LOCAL_ONLY","source":"SAVED_RUNTIME",
+        "run_id":run_id,"project":project,"conversation":conversation,
+        "purpose":excerpt(r.get("prompt"),4096),
+        "progress":{"state":r.get("state"),"phase":phase,"counters":counters,
+                    "elapsed_seconds":r.get("seconds"),"hlt_terminal":terminal},
+        "last_judgment":{"provenance":"UNVERIFIED_MODEL_OUTPUT",
+                         **excerpt(r.get("last_answer"),4096)},
+        "unresolved":{"error":excerpt(r.get("error"),1000),
+                      "checkpoint_uncertain":phase!="checkpoint",
+                      "additional_issues":"NOT_ASSESSED"},
+        "stop_conditions":{"limits":limits,"end_text":excerpt(b.get("end_text"),1000),
+                           "early_done":b.get("early_done"),
+                           "objective_sha256":b.get("objective_sha256")},
+        "measurements":{"status":"NOT_PROJECTED","source":"EXISTING_RESULT_JOURNAL"},
+        "authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED",
+    }

@@ -16,7 +16,7 @@ from unittest.mock import patch
 from app.foundation_store import Store
 from app.foundation_conversations import ConversationBook, display_text
 from app.foundation_projects import Workspace, LocalTools, register_project
-from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs
+from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs, local_run_memory
 from app.foundation_python import trusted_smoke, execute_generated, inspect_libraries, create_venv
 from app.siwc_protocol import ProtocolError
 from app.siwc_desktop_core import turn
@@ -34,6 +34,42 @@ class FoundationTests(unittest.TestCase):
         self.root=Path(self.temp.name).resolve();self.vault=Vault();self.store=Store(self.vault)
         self.pid=register_project(self.store,self.root,'fixture')
         self.w=Workspace(self.root,self.store,self.pid)
+
+    def test_short_memory_restores_one_saved_run_without_mutation(self):
+        r=self.runtime()
+        r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")
+        r.save()
+        before=deepcopy(self.vault.state)
+        view=local_run_memory(Store(self.vault),r.id,project=self.pid,conversation="chat")
+        self.assertEqual(view["purpose"]["text"],"目的")
+        self.assertEqual(view["last_judgment"]["provenance"],"UNVERIFIED_MODEL_OUTPUT")
+        self.assertEqual(view["last_judgment"]["text"],"AIの仮説")
+        self.assertEqual(view["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(view["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(view["stop_conditions"]["limits"]["requests"],12)
+        self.assertEqual(view["measurements"]["status"],"NOT_PROJECTED")
+        view["progress"]["counters"]["requests"]=99
+        self.assertEqual(self.vault.state,before)
+        self.assertEqual(local_run_memory(Store(self.vault),r.id,project=self.pid,conversation="chat")["progress"]["counters"]["requests"],0)
+
+    def test_short_memory_scope_unknown_and_uncertain(self):
+        r=self.runtime()
+        r.data.update(prompt="x"*4100,phase="request_in_flight",last_answer="y"*4200)
+        r.save()
+        for rid,p,c in ((r.id,"other","chat"),(r.id,self.pid,"other"),("missing",self.pid,"chat")):
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_SCOPE"):
+                local_run_memory(self.store,rid,project=p,conversation=c)
+        v=local_run_memory(self.store,r.id,project=self.pid,conversation="chat")
+        self.assertTrue(v["unresolved"]["checkpoint_uncertain"])
+        self.assertTrue(v["purpose"]["truncated"])
+        self.assertTrue(v["last_judgment"]["truncated"])
+        self.assertEqual(len(v["last_judgment"]["text"]),4096)
+        self.assertEqual(v["authority"],"NOT_ESTABLISHED")
+        r.data.pop("prompt");r.save()
+        self.assertIsNone(local_run_memory(self.store,r.id,project=self.pid,conversation="chat")["purpose"]["text"])
+        r.data["requests"]=True;r.save()
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_COUNTER"):
+            local_run_memory(self.store,r.id,project=self.pid,conversation="chat")
 
     def test_legacy_migration_delete_restore_duplicate_search(self):
         self.vault.state['books']={'account':{'old':{'name':'旧会話','messages':[{'role':'user','content':'needle'}]}}}

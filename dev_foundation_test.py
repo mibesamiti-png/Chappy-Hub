@@ -883,6 +883,59 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
         self.assertEqual(out["failures"],[])
 
+
+    def test_memory_router_mixed_sources_same_run_id_and_isolated_errors(self):
+        from app.foundation_store import (LocalKnowledge,LocalFailure,MemorySourceRouter,
+            GRID_MEMORY_SOURCE,HLT_MEMORY_SOURCE,create_fixed_grid_receipt,
+            fixed_grid_facts,select_memory_for_source)
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid)
+        receipt=create_fixed_grid_receipt(self.store,self.pid)
+        grid_ids=k.capture(fixed_grid_facts)
+        # Deliberately collide run IDs across distinct source namespaces.
+        fact={"source":HLT_MEMORY_SOURCE,"run_id":receipt["run_id"],
+              "result_sha256":"b"*64,"field":"separate_tail_minutes","value":4,"unit":"minutes"}
+        hlt_id=k.capture(lambda *_:[deepcopy(fact)])[0]
+        hlt_calls=[]
+        def hlt(state,project,rid):
+            hlt_calls.append((project,rid));return [deepcopy(fact)]
+        router=MemorySourceRouter(hlt)
+        before=self.store.read()
+        rows=k.inspect(router)
+        self.assertEqual(len(rows),4)
+        self.assertTrue(all(r["verification"]=="RECEIPT_BOUND" for r in rows))
+        self.assertEqual(hlt_calls,[(self.pid,receipt["run_id"])])
+        self.assertEqual(self.store.read(),before)
+        grid=next(r for r in rows if r["history"][-1]["fact"]["field"]=="overlap_cells")
+        LocalFailure(self.store,self.pid).record_synthetic_mismatch(router,
+            knowledge_id=grid["id"],expected_revision=grid["history"][-1]["sha256"],value=3,unit="cells")
+        hrow=next(r for r in rows if r["id"]==hlt_id)
+        LocalFailure(self.store,self.pid).record_synthetic_mismatch(router,
+            knowledge_id=hlt_id,expected_revision=hrow["history"][-1]["sha256"],value=0,unit="minutes")
+        args={"account":"account","project":self.pid,"conversation":"chat"}
+        hscope={**args,"run_id":fact["run_id"],"result_sha256":fact["result_sha256"],
+                "fields":[fact["field"]]}
+        gscope={**args,**receipt,"source":GRID_MEMORY_SOURCE,"fields":["overlap_cells"]}
+        hlt_calls.clear()
+        gout=select_memory_for_source(self.store,router,**gscope)
+        self.assertEqual(hlt_calls,[])
+        self.assertEqual([f["event"]["observed"]["source"] for f in gout["failures"]],[GRID_MEMORY_SOURCE])
+        hout=select_memory_for_source(self.store,router,**hscope)
+        self.assertEqual([f["event"]["observed"]["source"] for f in hout["failures"]],[HLT_MEMORY_SOURCE])
+        def unavailable(*a):raise ProtocolError("source unavailable")
+        bad=MemorySourceRouter(unavailable)
+        rows=k.inspect(bad)
+        self.assertEqual(next(r for r in rows if r["id"]==hlt_id)["verification"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        self.assertTrue(all(r["verification"]=="RECEIPT_BOUND" for r in rows if r["id"] in grid_ids))
+        fake=MemorySourceRouter(lambda *a:fixed_grid_facts(*a))
+        self.assertEqual(next(r for r in k.inspect(fake) if r["id"]==hlt_id)["verification"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        self.store.change(lambda s:s["fixed_grid_receipts_v1"][self.pid][receipt["run_id"]]
+                          ["payload"]["measurements"].update(overlap_cells=3))
+        rows=k.inspect(router)
+        self.assertEqual(next(r for r in rows if r["id"]==hlt_id)["verification"],"RECEIPT_BOUND")
+        self.assertTrue(all(r["verification"]=="EVIDENCE_UNAVAILABLE_OR_CHANGED" for r in rows if r["id"] in grid_ids))
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

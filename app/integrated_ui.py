@@ -407,6 +407,7 @@ class IntegratedApp(FoundationApp):
     def batch_dialog(self):
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools
         from app.github_mcp_bridge import GitHubReadBridge
+        from app.ai_collaboration import batch_history_status,batch_discovery_status
         if self.batch_window and self.batch_window.winfo_exists():self.batch_window.lift();return
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
         missing=[label for label,value in (("GitHub連携の有効チェック",self.enabled.get()),("GitHubトークン",self.token),
@@ -457,6 +458,39 @@ class IntegratedApp(FoundationApp):
         status=tk.StringVar(value="未取得");ttk.Label(d,textvariable=status).pack(anchor="w")
         progress=ttk.Progressbar(d,mode="determinate",maximum=1);progress.pack(fill="x",padx=4)
         loaded=[];messages=[];active=threading.Event();control=Control();shown=[{}];records=[]
+        watcher={"enabled":False,"remaining":0,"due":0,"path":None,"project":None,"previous":None}
+        watch_status=tk.StringVar(value="追加指示の確認：OFF")
+        ttk.Label(d,textvariable=watch_status).pack(anchor="w")
+        def stop_watch(reason="OFF"):
+            watcher["enabled"]=False
+            watch_status.set("追加指示の確認："+reason)
+        def selected_pid():
+            idx=pidvar.current()
+            if not 0<=idx<len(pids):raise ProtocolError("プロジェクトを選択してください")
+            return pids[idx]
+        def start_watch():
+            if active.is_set() or self.scheduler.jobs or loaded:raise ProtocolError("実行終了後・未処理指示がない時に開始してください")
+            name=path.get().strip();pid=selected_pid()
+            if not self.approve_dialog("追加指示の読取予約",{"repository":owner+"/"+repo,"branch":branch,"path":name,
+                "project":allowed[pid]["root"],"interval_seconds":30,"max_checks":10,
+                "note":"この画面を開いている間だけ固定パスを取得。新規指示を見つけたら停止。API実行・ファイル変更は行いません。"}):return
+            watcher.update(enabled=True,remaining=10,due=time.monotonic(),path=name,project=pid,previous=None)
+            watch_status.set("追加指示の確認：予約済み")
+        def watch_tick():
+            if not watcher["enabled"] or active.is_set() or self.scheduler.jobs or loaded:return
+            if selected_pid()!=watcher["project"] or path.get().strip()!=watcher["path"]:
+                stop_watch("対象変更のため停止");return
+            if watcher["remaining"]<=0:stop_watch("上限到達");return
+            if time.monotonic()<watcher["due"]:return
+            watcher["remaining"]-=1;name=watcher["path"];pid=watcher["project"];previous=watcher["previous"]
+            active.set();watch_status.set("追加指示の取得中（残り "+str(watcher["remaining"])+" 回）")
+            def work():
+                try:
+                    snap=fetch_batch_plan(token,owner,repo,branch,name)
+                    check=batch_discovery_status(previous,snap,self.store.read().get("runs",{}),pid)
+                    messages.append(("watch_result",(snap,check)))
+                except Exception as e:messages.append(("watch_error",str(e) if isinstance(e,ProtocolError) else "追加指示取得エラー"))
+            threading.Thread(target=work,daemon=True).start()
         def fill(w,content):
             w.configure(state="normal");w.delete("1.0","end");w.insert("1.0",content);w.configure(state="disabled")
         def show(data):
@@ -516,6 +550,24 @@ class IntegratedApp(FoundationApp):
                 if kind=="plan":
                     loaded[:]=[data];resume_data.clear();records.clear();fill(log,"");show(data);progress.configure(maximum=3*len(data["plan"]["jobs"]),value=0)
                     tabs.select(0);status.set("取得済み・指示を確認して開始");active.clear()
+                elif kind=="watch_result":
+                    snap,check=data;active.clear()
+                    if not watcher["enabled"]:continue
+                    watcher["previous"]=snap
+                    if check["status"]=="NEW":
+                        stop_watch("新規指示を取得・承認待ち")
+                        loaded[:]=[snap];resume_data.clear();records.clear();fill(log,"");show(snap)
+                        progress.configure(maximum=3*len(snap["plan"]["jobs"]),value=0);tabs.select(0)
+                        status.set("新規指示：確認して実行してください")
+                    elif check["status"]=="ID_CONFLICT":
+                        stop_watch("指示IDの内容変更を検出")
+                        show({"snapshot":snap,"history_check":check});status.set("新しい指示IDが必要です")
+                    elif watcher["remaining"]<=0:stop_watch("上限到達・新規なし")
+                    else:
+                        watcher["due"]=time.monotonic()+30
+                        watch_status.set("追加指示の確認：既知の指示／残り "+str(watcher["remaining"])+" 回")
+                elif kind=="watch_error":
+                    active.clear();stop_watch("取得エラー");show({"error":data})
                 elif kind=="progress":
                     status.set(data);log_line(data,"")
                 elif kind=="record":
@@ -526,9 +578,12 @@ class IntegratedApp(FoundationApp):
             fetchbutton.configure(state="disabled" if active.is_set() else "normal")
             startbutton.configure(state="normal" if loaded and not active.is_set() else "disabled")
             historybutton.configure(state="disabled" if active.is_set() else "normal")
+            watchbutton.configure(state="disabled" if active.is_set() or loaded or watcher["enabled"] else "normal")
+            watch_tick()
             d.after(150,poll)
         def fetch_plan():
             if active.is_set():return
+            stop_watch()
             name=path.get().strip()
             if not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name}):return
             d.grab_set();loaded.clear();active.set();status.set("固定コミット取得中")
@@ -538,7 +593,8 @@ class IntegratedApp(FoundationApp):
             threading.Thread(target=work,daemon=True).start()
         def start_batch():
             if active.is_set() or self.scheduler.jobs or not loaded:raise ProtocolError("指示書を取得し、全タスクを終了してください")
-            snap=loaded[0];plan=snap["plan"];pid=pids[pidvar.current()]
+            stop_watch()
+            snap=loaded[0];plan=snap["plan"];pid=selected_pid()
             project=self.store.read()["projects"][pid];perms=project["permissions"]
             if not perms.get("send_files") or not perms.get("write"):raise ProtocolError("プロジェクト権限が変更されました")
             workspace=Workspace(project["root"],self.store,pid)
@@ -550,6 +606,12 @@ class IntegratedApp(FoundationApp):
             if v2 and not limited:raise ProtocolError("v2は明示的な限定自動実行の承認が必要です")
             gm_id=self.catalog[gm.current()]["slug"];dm_id=dm.get();catalog=list(self.catalog)
             start_index=0
+            if not resume_id:
+                history_check=batch_history_status(self.store.read().get("runs",{}),snap,pid)
+                if history_check["status"]!="NEW":
+                    show({"snapshot":snap,"history_check":history_check})
+                    loaded.clear()
+                    raise ProtocolError("同一指示は実行済みまたは記録済みです。履歴を確認してください。内容変更の場合は新しい指示IDが必要です。")
             if resume_id:
                 if not old or old.get("batch_snapshot")!=snap or old.get("project")!=pid or old.get("batch_root")!=project["root"] or old.get("batch_models")!=[gm_id,dm_id]:
                     raise ProtocolError("再開時の範囲・モデルが異なります")
@@ -703,6 +765,7 @@ class IntegratedApp(FoundationApp):
             try:self.scheduler.submit(runtime,work,project["root"])
             except Exception:active.clear();raise
         def close():
+            stop_watch()
             if active.is_set():control.stop.set();return
             d.destroy()
         def copy():
@@ -718,6 +781,10 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="会話コピー",command=copy_log).pack(side="left")
         historybutton=ttk.Button(bar,text="過去の実行",command=lambda:self.safe(restore_history));historybutton.pack(side="left")
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
+        watchbar=ttk.Frame(d);watchbar.pack(fill="x",pady=3)
+        watchbutton=ttk.Button(watchbar,text="追加指示を自動確認（最大10回）",command=lambda:self.safe(start_watch));watchbutton.pack(side="left")
+        ttk.Button(watchbar,text="自動確認を停止",command=stop_watch).pack(side="left")
+        ttk.Button(watchbar,text="取得済み指示を閉じる",command=lambda:(loaded.clear(),resume_data.clear(),status.set("未取得")) if not active.is_set() else None).pack(side="left")
         d.protocol("WM_DELETE_WINDOW",close);poll()
 
     def prepare_live_fixture(self):

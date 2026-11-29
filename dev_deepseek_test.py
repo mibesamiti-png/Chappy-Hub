@@ -1052,3 +1052,21 @@ class BatchWriteEvidenceTests(unittest.TestCase):
         for bad in (None,"","with space","line\nbreak","\x00","日本語","x"*513):
             self.assertFalse(valid_github_token(bad))
         self.assertTrue(valid_github_token("github_pat_fixture"))
+
+
+class BatchDiscoveryTests(unittest.TestCase):
+    def test_history_identity_ignores_head_path_and_json_order(self):
+        from app.ai_collaboration import batch_history_status,batch_discovery_status
+        plan={"schema":"chappy-jobs-v1","id":"one","jobs":[{"id":"j","task":"create","objective_path":"out.txt","objective_sha256":"a"*64}]}
+        snap={"repository":"owner/repo","branch":"work","commit":"a"*40,"path":"old.json","plan":plan}
+        runs={"r":{"provider":"Batch","project":"p","batch_snapshot":snap,"state":"completed","phase":"checkpoint","batch_results":[{"status":"PASS"}]}}
+        later=dict(snap,commit="b"*40,path="new.json",plan=dict(reversed(list(plan.items()))))
+        self.assertEqual(batch_history_status(runs,later,"p")["status"],"ALREADY_RECORDED")
+        self.assertEqual(batch_history_status(runs,later,"other")["status"],"NEW")
+        self.assertEqual(batch_history_status(runs,dict(later,branch="other"),"p")["status"],"NEW")
+        changed=dict(later,plan=dict(plan,jobs=[dict(plan["jobs"][0],task="changed")]))
+        self.assertEqual(batch_history_status(runs,changed,"p")["status"],"ID_CONFLICT")
+        self.assertEqual(batch_discovery_status(snap,later,{},"p")["status"],"UNCHANGED")
+        self.assertEqual(batch_discovery_status(snap,dict(later,plan=dict(plan,id="two")),runs,"p")["status"],"NEW")
+        runs["r"]["state"]="interrupted"
+        self.assertEqual(batch_history_status(runs,later,"p")["status"],"ALREADY_RECORDED")

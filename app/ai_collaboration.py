@@ -496,3 +496,47 @@ def observed_development_write(workspace,job,events):
         digest=batch_file_digest(workspace,job["objective_path"])
         return digest if digest is not None and digest==row.get("sha256") and digest!=job["before_sha256"] else None
     except (OSError,ProtocolError):return None
+
+
+def batch_plan_identity(plan):
+    """Stable identity for the normalized instruction, independent of Git HEAD."""
+    import hashlib
+    from app.siwc_protocol import ProtocolError
+    plan=validate_batch_plan(json.dumps(plan,ensure_ascii=False))
+    try:
+        canonical=json.dumps(plan,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    except (ValueError,UnicodeError,RecursionError):
+        raise ProtocolError("指示書の正規化に失敗しました") from None
+
+def batch_history_status(runs,snapshot,project_id):
+    """Do not repeat recorded plans just because HEAD or JSON whitespace changed.
+    Same ID with changed instructions requires a new explicit plan ID.
+    Only a separate, validated checkpoint-resume route can bypass this gate."""
+    from app.siwc_protocol import ProtocolError
+    plan=snapshot["plan"];fingerprint=batch_plan_identity(plan)
+    matching=[];conflicts=[]
+    for rid,run in runs.items():
+        if run.get("provider")!="Batch" or run.get("project")!=project_id:continue
+        old=run.get("batch_snapshot")
+        if not isinstance(old,dict) or any(old.get(k)!=snapshot.get(k) for k in ("repository","branch")):continue
+        old_plan=old.get("plan")
+        if not isinstance(old_plan,dict) or old_plan.get("id")!=plan["id"]:continue
+        try:same=batch_plan_identity(old_plan)==fingerprint
+        except (ProtocolError,ValueError,TypeError,KeyError):same=False
+        row={"run_id":rid,"state":run.get("state"),"phase":run.get("phase"),
+             "completed":sum(x.get("status")=="PASS" for x in run.get("batch_results",[]) if isinstance(x,dict))}
+        (matching if same else conflicts).append(row)
+    if conflicts:status="ID_CONFLICT"
+    elif matching:status="ALREADY_RECORDED"
+    else:status="NEW"
+    return {"status":status,"plan_id":plan["id"],"plan_sha256":fingerprint,"matches":matching,"conflicts":conflicts}
+
+def batch_discovery_status(previous,snapshot,runs,project_id):
+    """Read-only polling classification; nothing here can execute AI or write."""
+    status=batch_history_status(runs,snapshot,project_id)
+    if status["status"]=="NEW" and previous is not None:
+        if (previous.get("repository")==snapshot.get("repository") and previous.get("branch")==snapshot.get("branch")
+            and batch_plan_identity(previous["plan"])==status["plan_sha256"]):
+            status["status"]="UNCHANGED"
+    return status

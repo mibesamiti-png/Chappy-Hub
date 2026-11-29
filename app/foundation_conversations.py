@@ -113,6 +113,8 @@ DETAIL_LABELS={
     "measured_sha256":"測定SHA256","evidence":"測定証拠","passed":"合格","code_executed":"コード実行",
     "kind":"判定方式","resume_id":"再開する実行","completed_jobs":"完了済みジョブ","isolation":"隔離実行設定",
     "observed_write":"実装書込の独立照合",
+    "history_check":"実行履歴照合","plan_sha256":"指示書の正規化SHA256","plan_id":"指示ID",
+    "matches":"一致する履歴","conflicts":"内容が異なる同一ID履歴","interval_seconds":"取得間隔（秒）","max_checks":"最大取得回数",
 }
 def _detail_json(text):
     import json

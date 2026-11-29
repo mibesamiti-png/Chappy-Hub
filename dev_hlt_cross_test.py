@@ -193,6 +193,31 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(len(analyses),2)
         self.assertTrue(all(x["numeric_review"]["status"]=="ALL_TYPED_VALUES_MATCH" for x in analyses))
         self.assertTrue(all(len(x["numeric_review"]["comparisons"])==7 for x in analyses))
+        from app.hlt_local import capture_verified_terminal_memory,local_knowledge_facts
+        from app.foundation_store import LocalKnowledge
+        captured=saved["hlt_memory_capture"]
+        self.assertEqual((captured["status"],captured["count"]),("CAPTURED",7))
+        self.assertEqual(captured["external_egress"],"NOT_AUTHORIZED")
+        rows=LocalKnowledge(store,"fixture").inspect(local_knowledge_facts)
+        self.assertEqual({r["id"] for r in rows},set(captured["knowledge_ids"]))
+        self.assertTrue(all(r["verification"]=="RECEIPT_BOUND" for r in rows))
+        stable=store.read()
+        self.assertEqual(capture_verified_terminal_memory(store,"fixture",rid),captured)
+        self.assertEqual(store.read(),stable)
+        from copy import deepcopy
+        old=Vault();old.save(stable)
+        for item in old.state["runs"][rid]["hlt_provider_attempts"]:item.pop("numeric_review",None)
+        old_before=old.load()
+        self.assertEqual(capture_verified_terminal_memory(Store(old),"fixture",rid)["status"],"NOT_ELIGIBLE")
+        self.assertEqual(old.load(),old_before)
+        old.save(stable)
+        item=next(x for x in old.state["runs"][rid]["hlt_provider_attempts"] if x["stage"]=="ANALYSIS")
+        item["provider_response_sha256"]="0"*64
+        from app.hlt_local import HLTError
+        old_before=old.load()
+        with self.assertRaisesRegex(HLTError,"HLT_TYPED_CAPTURE_RESPONSE"):
+            capture_verified_terminal_memory(Store(old),"fixture",rid)
+        self.assertEqual(old.load(),old_before)
         from app.hlt_local import verify_hlt_analysis_claims,HLTError,HLT_MEASUREMENT_UNITS
         before=store.read()
         q=next(t["result"]["request"] for t in before["hlt_sessions"][sid]["ticks"]

@@ -1053,6 +1053,14 @@ class BoundRun:
                     if result is not None:
                         rt.data["hlt_terminal"]={k:result.get(k) for k in ("state","reason","completed_cycles")}
                         rt.save()
+                        # Preserve terminal outcome even if local memory capture
+                        # fails. No remote retry, new calculation or new grant.
+                        try:
+                            rt.data["hlt_memory_capture"]=capture_verified_terminal_memory(rt.store,rt.project,rt.id)
+                        except Exception:
+                            rt.data["hlt_memory_capture"]={"status":"NEEDS_REVIEW","count":0,
+                                "reason":"LOCAL_CAPTURE_FAILED","external_egress":"NOT_AUTHORIZED"}
+                        rt.save()
                 except Exception:
                     if rt.data["state"]=="queued":rt.state("needs_review")
                     # A normal application close may preserve an exact checkpoint.
@@ -1255,3 +1263,48 @@ def capture_local_knowledge(store, project, run_id):
         require(len(facts)==7,"KNOWLEDGE_HLT_NO_EVIDENCE")
         return facts
     return LocalKnowledge(store,project).capture(source)
+
+
+def capture_verified_terminal_memory(store,project,run_id):
+    """Automatic local capture only for a newly verified fixed terminal trial.
+
+    The validated terminal and two bound analysis reviews must agree with
+    their original model answers and current saved receipt. No old trial
+    backfill, no partial failure capture, no new permissions or provider calls.
+    """
+    state=store.read()
+    r=state.get("runs",{}).get(run_id)
+    require(type(r) is dict and r.get("project")==project and r.get("id")==run_id,
+            "KNOWLEDGE_HLT_SCOPE")
+    terminal=r.get("hlt_terminal",{})
+    if (r.get("state") not in ("stopped","completed") or r.get("phase")!="checkpoint"
+            or terminal.get("state") not in ("STOPPED","COMPLETE")
+            or terminal.get("completed_cycles")!=2
+            or terminal.get("reason") not in ("EVALUATOR_STOP","FINITE_CYCLE_BUDGET")):
+        return {"status":"NOT_ELIGIBLE","count":0,"external_egress":"NOT_AUTHORIZED"}
+    attempts=[a for a in r.get("hlt_provider_attempts",[]) if a.get("stage")=="ANALYSIS"]
+    if len(attempts)!=2 or any(a.get("response_validation")!="VALIDATED"
+            or a.get("numeric_review",{}).get("status")!="ALL_TYPED_VALUES_MATCH" for a in attempts):
+        return {"status":"NOT_ELIGIBLE","count":0,"external_egress":"NOT_AUTHORIZED"}
+    sid=r["conversation"][4:]
+    ticks=state["hlt_sessions"][sid]["ticks"]
+    for a,cycle in zip(attempts,(1,2)):
+        require(a["cycle"]==cycle,"HLT_TYPED_CAPTURE_CYCLE")
+        matches=[t["result"]["request"] for t in ticks
+            if (t["result"] or {}).get("request",{}).get("request_sha256")==a["request_sha256"]
+            and t["result"]["request"]["stage"]=="ANALYSIS"
+            and t["result"]["request"]["cycle"]==cycle]
+        require(len(matches)==1,"HLT_TYPED_CAPTURE_CONTEXT")
+        q=matches[0]
+        raw=a.get("provider_response")
+        require(type(raw) is str and len(raw)<=8192
+            and hashlib.sha256(raw.encode("utf-8")).hexdigest()==a["provider_response_sha256"],
+            "HLT_TYPED_CAPTURE_RESPONSE")
+        parsed=strict_json(raw.encode("utf-8"))
+        require(type(parsed) is dict and "numeric_claims" in parsed,"HLT_TYPED_CAPTURE_RESPONSE")
+        verified=verify_hlt_analysis_claims(state,run_id,q,parsed["numeric_claims"])
+        require(verified==a["numeric_review"] and verified["status"]=="ALL_TYPED_VALUES_MATCH",
+                "HLT_TYPED_CAPTURE_REVIEW")
+    ids=capture_local_knowledge(store,project,run_id)
+    return {"status":"CAPTURED","count":len(ids),"knowledge_ids":ids,
+            "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}

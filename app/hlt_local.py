@@ -360,7 +360,10 @@ class DecisionJournal:
         if create:
             require(integer(max_decisions,1,10) and integer(deadline,1,2**63-1),"HLT_DECISION_LIMIT")
             def init(s):
-                journal._row(s)
+                transport=journal._row(s)
+                require(not transport["ticks"] and not transport["stop_latched"]
+                    and runtime.data["requests"]==runtime.data["tools"]==runtime.data["turns"]==0
+                    and runtime.data["state"]=="queued","HLT_DECISION_INITIAL_STATE")
                 rows=s.setdefault("hlt_decisions",{})
                 require(journal.sid not in rows,"HLT_DECISION_ALREADY_BOUND")
                 rows[journal.sid]={"binding":self.binding,"max_decisions":max_decisions,
@@ -405,6 +408,10 @@ class DecisionJournal:
         require(allowed(request) is True,"HLT_EGRESS_DENIED")
         identity={k:request[k] for k in ("cycle","stage","request_sha256")}
         def claim(s):
+            transport=self.j._row(s);ticks=transport["ticks"]
+            require(not transport["stop_latched"] and bool(ticks) and ticks[-1]["result"] is not None
+                and ticks[-1]["result"].get("state")=="NEED_DECISION"
+                and ticks[-1]["result"].get("request")==request,"HLT_DECISION_NOT_RECEIVED")
             r=self._row(s);rows=r["decisions"]
             for old in rows:
                 if (old["cycle"],old["stage"])==(identity["cycle"],identity["stage"]):
@@ -458,6 +465,7 @@ def run_finite_controller(client,journal,decisions,runtime,*,now,allowed,egress,
         guard();s=client.call("status")
         journal.check_status(s)
         require(integer(s["expires"],now()+1,2**63-1) and d["deadline"]<=s["expires"],"HLT_REMOTE_EXPIRY")
+    require(0<d["deadline"]-now()<=1800,"HLT_DEADLINE_OR_CLOCK")
     guard()
     if journal.pending():
         require(journal.reconcile(client)=="FOUND","HLT_PENDING_RECONCILE")
@@ -465,6 +473,7 @@ def run_finite_controller(client,journal,decisions,runtime,*,now,allowed,egress,
     end=last()
     if end is not None and end["state"] not in ("NEED_DECISION","SAVED"):
         return end
+    require(runtime.data["phase"]=="checkpoint" and runtime.data["state"] in ("queued","stopped","paused","interrupted"),"HLT_RUNTIME_CHECKPOINT")
     out=[None]
     def execute(_prompt,rt):
         status()
@@ -492,4 +501,6 @@ def run_finite_controller(client,journal,decisions,runtime,*,now,allowed,egress,
     runtime.run("HLT fixed artificial control",execute,commit,
         objective=lambda:out[0] is not None and out[0]["state"]=="COMPLETE",
         checkpoint_stop=lambda:out[0] is not None and out[0]["state"] not in ("NEED_DECISION","SAVED"))
+    if runtime.data["state"]=="budget_reached":
+        return {"state":"STOPPED","reason":"HUB_BUDGET_REACHED","completed_cycles":(last() or {}).get("completed_cycles")}
     return out[0]

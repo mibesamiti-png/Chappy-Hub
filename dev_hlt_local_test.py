@@ -284,3 +284,16 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(HLTError):dj.resolve(q,**kw)
         with self.assertRaises(HLTError):DecisionJournal(self.j,rt).resolve(q,**kw)
         self.assertEqual(calls,[1]);self.assertEqual(rt.data["requests"],1)
+
+    def test_decision_requires_exact_saved_request_and_initial_state(self):
+        from app.hlt_local import DecisionJournal
+        rt,dj=self.make_runtime();calls=[]
+        q=dict(cycle=1,stage="PLAN",context={},request_sha256=digest({}))
+        kw=dict(allowed=lambda _:True,now=lambda:NOW,decide=lambda *args:calls.append(1))
+        with self.assertRaises(HLTError):dj.resolve(q,**kw)
+        self.assertEqual(calls,[])
+        self.client(self.j).call("tick",{"response":None},seq=1)
+        with self.assertRaises(HLTError):dj.resolve(q,**kw)
+        self.assertEqual(calls,[])
+        self.j.store.change(lambda s:s.pop("hlt_decisions"))
+        with self.assertRaises(HLTError):DecisionJournal(self.j,rt,create=True,max_decisions=2,deadline=NOW+90)

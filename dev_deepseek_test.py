@@ -1214,3 +1214,80 @@ class TradingLabQueueBindingTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):trading_lab_queue_digest(queue,dict(lease,status="active",owner="other"))
         changed=deepcopy(queue);changed["tasks"][4].pop("decision")
         with self.assertRaises(ProtocolError):trading_lab_queue_digest(changed,lease)
+
+
+class TradingLabControllerBridgeTests(unittest.TestCase):
+    def test_real_upstream_controller_and_scanner_four_jobs(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from app.foundation_interfaces import (TradingLabControllerSession,auto_remote_record,SEQ_FILE,AUTO_REMOTE_FILE,
+            seq_ready_body,seq_receipt,seq_body,SEQ_COMMAND,SEQ_OPS,trading_lab_queue_digest)
+        from app.github_project_write_tools import prepare_trading_lab_controller
+        tasks=[{"id":"CTL-%03d"%i,"priority":i,"status":"blocked" if i==1 else "approval_required" if i==6 else "completed",
+                "depends_on":["CTL-%03d"%(i-1)] if i>=3 else []} for i in range(1,7)]
+        tasks[4]["decision"]="no_go_for_new_predictive_models_on_this_branch"
+        queue={"schema_version":1,"revision":2,"holdout":{"year":2026,"status":"locked"},"tasks":tasks}
+        lease={"schema_version":1,"status":"idle","owner":None,"expires_utc":None,"task_ids":[]}
+        record={"schema":2,"scope":"SYNTHETIC_ONLY","session_id":"b"*32,"queue_sha256":trading_lab_queue_digest(queue,lease),
+                "operation":"SEQUENTIAL_SYNTHETIC","operations":list(SEQ_OPS),"max_commands":4,"market_access":"LOCKED","holdout":"LOCKED"}
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();grant=auto_remote_record(100,"a"*32)
+            (root/AUTO_REMOTE_FILE).write_text(json.dumps(grant),encoding="utf-8")
+            (root/SEQ_FILE).write_text(json.dumps(record),encoding="utf-8")
+            comments=[];posted=[]
+            def add(body):
+                c={"id":len(comments)+1,"author_association":"OWNER","user":{"id":290672948},"body":body}
+                comments.append(c);return c
+            add(seq_ready_body(record))
+            def read():return list(comments)
+            def context():
+                return {"account":{"id":290672948},"pr":{"number":47,"state":"open","base":{"repo":{"full_name":"mibesamiti-png/Chappy-Trading-Lab"}}},
+                        "queue":queue,"lease":lease,"comments":read()}
+            def post(body):
+                posted.append(body);return add(body)
+            ctl=TradingLabControllerSession(root,context,read,post,lambda:101)
+            self.assertEqual(posted,[])
+            with self.assertRaises(ValueError):ctl.start(ctl.plan["plan_sha256"])
+            ctl.start(ctl.plan["plan_sha256"],exclusive_confirmed=True)
+            for i in range(4):
+                self.assertEqual(ctl.tick()["state"],"POSTED")
+                self.assertEqual(ctl.tick()["state"],"WAIT_RESULT")
+                cmd=json.loads(posted[-1][len(SEQ_COMMAND):])
+                # Run upstream actual synthetic compute, not a hand-made reply.
+                add(seq_body(seq_receipt(cmd,True)))
+            self.assertEqual(ctl.tick()["state"],"COMPLETE")
+            self.assertEqual(len(posted),4)
+            self.assertEqual(len(list((root/"hub-controller-v2"/record["session_id"]).glob("send_*.json"))),4)
+            with self.assertRaises(ValueError):ctl.tick()
+            with self.assertRaises(ValueError):TradingLabControllerSession(root,context,read,post,lambda:101)
+    def test_revoked_grant_and_ambiguous_post_are_not_retried(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from app.foundation_interfaces import (TradingLabControllerSession,auto_remote_record,SEQ_FILE,AUTO_REMOTE_FILE,
+            seq_ready_body,SEQ_OPS,trading_lab_queue_digest)
+        tasks=[{"id":"CTL-%03d"%i,"priority":i,"status":"blocked" if i==1 else "approval_required" if i==6 else "completed"} for i in range(1,7)]
+        tasks[4]["decision"]="no_go_for_new_predictive_models_on_this_branch"
+        queue={"schema_version":1,"revision":2,"holdout":{"year":2026,"status":"locked"},"tasks":tasks}
+        lease={"schema_version":1,"status":"idle","owner":None,"expires_utc":None,"task_ids":[]}
+        record={"schema":2,"scope":"SYNTHETIC_ONLY","session_id":"c"*32,"queue_sha256":trading_lab_queue_digest(queue,lease),
+                "operation":"SEQUENTIAL_SYNTHETIC","operations":list(SEQ_OPS),"max_commands":4,"market_access":"LOCKED","holdout":"LOCKED"}
+        comments=[{"id":1,"author_association":"OWNER","user":{"id":290672948},"body":seq_ready_body(record)}]
+        def context():
+            return {"account":{"id":290672948},"pr":{"number":47,"state":"open","base":{"repo":{"full_name":"mibesamiti-png/Chappy-Trading-Lab"}}},
+                    "queue":queue,"lease":lease,"comments":comments}
+        for revoke in (True,False):
+            with TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve();calls=[]
+                (root/AUTO_REMOTE_FILE).write_text(json.dumps(auto_remote_record(100,"a"*32)),encoding="utf-8")
+                (root/SEQ_FILE).write_text(json.dumps(record),encoding="utf-8")
+                def post(body):calls.append(body);raise OSError("uncertain")
+                ctl=TradingLabControllerSession(root,context,lambda:comments,post,lambda:101)
+                ctl.start(ctl.plan["plan_sha256"],exclusive_confirmed=True)
+                if revoke:
+                    (root/AUTO_REMOTE_FILE).write_text('{"schema":1,"disabled":true}',encoding="utf-8")
+                    with self.assertRaises(ValueError):ctl.tick()
+                    self.assertEqual(calls,[])
+                else:
+                    self.assertEqual(ctl.tick()["state"],"POST_UNCERTAIN")
+                    self.assertEqual(len(calls),1)
+                with self.assertRaises(ValueError):ctl.tick()

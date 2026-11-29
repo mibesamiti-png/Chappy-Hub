@@ -232,3 +232,677 @@ def trading_lab_queue_digest(queue,lease):
         return hashlib.sha256(json.dumps(rows,sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
     except (ValueError,TypeError,KeyError,AttributeError):
         raise ProtocolError("Trading Labのキューまたはリースが承認済み人工試験範囲と異なります") from None
+
+
+# BEGIN CTL V2 compatibility code; pinned user-owned Trading Lab release d7a728f37745323be9fcc9f666e6b1c1e46ba7d8.
+# Static source reuse, no downloading/importing/executing a remote module at runtime.
+# The planner/controller are kept verbatim except for their module import boundary.
+import json,hashlib,math,os,re,stat
+from pathlib import Path
+
+RESEARCH_HORIZONS=(1,5,15,30)
+REMOTE_OWNER_ID=290672948
+REMOTE_OPERATION='adjacent-pair-missingness-v1'
+SEQ_READY='CTL_REMOTE_SEQUENCE_READY_V2\n'
+SEQ_COMMAND='CTL_REMOTE_SEQUENCE_COMMAND_V2\n'
+SEQ_RESULT='CTL_REMOTE_SEQUENCE_RESULT_V2\n'
+SEQ_FILE='remote_sequence_v2.local.json'
+SEQ_LIMIT=4
+SEQ_OPS_LEGACY=(REMOTE_OPERATION,'session-boundary-v1','horizon-completeness-v1')
+SEQ_STATS='descriptive-pattern-v1'
+SEQ_OPS=SEQ_OPS_LEGACY+(SEQ_STATS,)
+SEQ_SERVICE_BATCHES=3
+AUTO_REMOTE_FILE='remote_auto_permission.local.json'
+AUTO_REMOTE_SECONDS=86400
+AUTO_REMOTE_OPS=('adjacent-pair-missingness-v1','session-boundary-v1','horizon-completeness-v1','descriptive-pattern-v1')
+
+def drive_allowed(kind, allow_removable=False):
+    return kind == 3 or (allow_removable and kind == 2)
+
+def local_folder(value, allow_removable=False):
+    p = Path(value)
+    if not p.is_absolute() or '..' in p.parts or str(p).startswith(('\\\\', '//')):
+        raise ValueError('LOCAL_FOLDER_REQUIRED')
+    if os.name == 'nt':
+        import ctypes
+        get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+        get_drive_type.argtypes = [ctypes.c_wchar_p]
+        get_drive_type.restype = ctypes.c_uint
+        if not drive_allowed(get_drive_type(str(p.anchor)), allow_removable):
+            raise ValueError('LOCAL_DRIVE_REQUIRED' if allow_removable else 'FIXED_DRIVE_REQUIRED')
+    for part in p.parts:
+        if re.search(r'(^2026$|^2026[_-](?:holdout|test)|holdout|封印)', part, re.I):
+            raise ValueError('HOLDOUT_FOLDER_REFUSED')
+    for ancestor in reversed((p, *p.parents)):
+        info = ancestor.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise ValueError('DIRECTORY_OR_REPARSE_REFUSED')
+    return p
+
+def seq_batch_path(parent,batch):
+    if type(batch) is not int or not 1<=batch<=SEQ_SERVICE_BATCHES:
+        raise ValueError('SEQ_BATCH_NUMBER')
+    return parent if batch==1 else parent/('remote_sequence_batch_%02d'%batch)
+
+def seq_template(record,number,previous):
+    return {'schema':2,'session_id':record['session_id'],'queue_sha256':record['queue_sha256'],
+            'sequence':number,'previous_result_sha256':previous,'operation':REMOTE_OPERATION,
+            'parameters':{'missing_a':[2,3],'missing_b':[2,5]}}
+
+def seq_ready_body(record):
+    extension=('descriptive-pattern-v1: parametersにlength=2..60、horizon=1/5/15/30、pattern=flat/alternating/step、missing=昇順の異なる分位置（最大8件、0始まり）。' if SEQ_STATS in record['operations'] else '')
+    return (SEQ_READY+json.dumps(record,sort_keys=True)+'\n'
+            '最大4件、結果を確認してから次の指示を1件ずつ投稿。sequenceは1から連番、初回previous_result_sha256はnull、以後は直前の結果JSONのSHA256（ASCII・キー昇順・空白なし）。'
+            'operationはadjacent-pair-missingness-v1（parametersに内部位置2個ずつ、A連続/B非連続）、session-boundary-v1（parameters={}）、horizon-completeness-v1（parametersにhorizon=1/5/15/30、missing=0..29の整数1個）。'
+            +extension+'人工データのみ。任意コード・パス・URL・市場・封印は禁止。停止は次の指示を送らない。PR #47へマーカーとJSONのみ。\n'
+            +SEQ_COMMAND+json.dumps(seq_template(record,1,None),sort_keys=True))
+
+def seq_parse(raw,record,number,previous):
+    def unique(pairs):
+        obj={}
+        for k,v in pairs:
+            if k in obj:
+                raise ValueError('SEQ_DUPLICATE_KEY')
+            obj[k]=v
+        return obj
+    if type(raw) is not str or not 1<=len(raw)<=2048:
+        raise ValueError('SEQ_SIZE')
+    obj=json.loads(raw,object_pairs_hook=unique)
+    t=seq_template(record,number,previous)
+    if type(obj) is not dict or set(obj)!=set(t) or any(type(obj[k]) is not type(t[k]) or obj[k]!=t[k] for k in ('schema','session_id','queue_sha256','sequence','previous_result_sha256')):
+        raise ValueError('SEQ_IDENTITY')
+    p=obj['parameters']
+    if type(p) is not dict or obj['operation'] not in record['operations']:
+        raise ValueError('SEQ_OPERATION')
+    if obj['operation']==REMOTE_OPERATION:
+        if set(p)!={'missing_a','missing_b'}:
+            raise ValueError('SEQ_PARAMETERS')
+        remote_parse_command(json.dumps(dict(remote_command_template(record),**p)),record)
+    elif obj['operation']=='session-boundary-v1':
+        if p!={}:
+            raise ValueError('SEQ_PARAMETERS')
+    elif obj['operation']==SEQ_STATS:
+        seq_stats_validate(p)
+    elif set(p)!={'horizon','missing'} or type(p['horizon']) is not int or p['horizon'] not in (1,5,15,30) or type(p['missing']) is not int or not 0<=p['missing']<30:
+        raise ValueError('SEQ_PARAMETERS')
+    return obj
+
+def seq_observations(cmd,compute=False):
+    p=cmd['parameters']
+    if cmd['operation']==REMOTE_OPERATION:
+        return remote_compute(p) if compute else remote_expected(p)
+    if cmd['operation']=='session-boundary-v1':
+        return pilot_compare() if compute else pilot_expected()
+    if cmd['operation']==SEQ_STATS:
+        return seq_stats_observations(p,compute)
+    h,missing=p['horizon'],p['missing']
+    expected={'complete_windows':30//h-1,'missing_windows':1,'tail_minutes':0,'observed_volume':30-h}
+    if not compute:
+        return expected
+    rows=[(i,100+i,100+i,100+i,100+i,1) for i in range(30) if i!=missing]
+    a=aggregate_session_rows(rows,30,h)
+    actual={'complete_windows':len(a['bars']),'missing_windows':a['missing_windows'],
+            'tail_minutes':a['tail_minutes'],'observed_volume':sum(b[5] for b in a['bars'])}
+    if actual!=expected:
+        raise ValueError('SEQ_COMPUTE_MISMATCH')
+    return actual
+
+def seq_receipt(cmd,compute=False):
+    return {'schema':2,'session_id':cmd['session_id'],'sequence':cmd['sequence'],
+            'command_sha256':pilot_digest(cmd),'operation':cmd['operation'],'scope':'SYNTHETIC_ONLY',
+            'status':'PASS','observations':seq_observations(cmd,compute),'market_member_reads':0,
+            'holdout_evaluation':'NOT_PERFORMED','scientific_research_authorized':False}
+
+def seq_body(receipt):
+    return SEQ_RESULT+json.dumps(receipt,sort_keys=True)
+
+def seq_scan(comments,record):
+    if type(comments) is not list or len(comments)>=100:
+        raise ValueError('SEQ_MAIL_LIMIT')
+    ready=None; commands=[]; replies=[]
+    for c in comments:
+        if type(c) is not dict or type(c.get('body')) is not str:
+            raise ValueError('SEQ_MAIL_FORMAT')
+        body=c['body']
+        if not body.startswith((SEQ_READY,SEQ_COMMAND,SEQ_RESULT)):
+            continue
+        if (c.get('author_association')!='OWNER' or type(c.get('user')) is not dict or c['user'].get('id')!=REMOTE_OWNER_ID or
+                type(c.get('id')) is not int or c['id']<=0 or len(body)>8192):
+            raise ValueError('SEQ_AUTHOR')
+        if record is None:
+            raise ValueError('SEQ_ORPHAN')
+        if body.startswith(SEQ_READY):
+            if ready is not None or commands or body!=seq_ready_body(record):
+                raise ValueError('SEQ_READY_MISMATCH')
+            ready=c['id']
+        elif body.startswith(SEQ_COMMAND):
+            if ready is None or len(commands)!=len(replies) or len(commands)>=SEQ_LIMIT:
+                raise ValueError('SEQ_COMMAND_ORDER')
+            if c['id']<=(replies[-1][0] if replies else ready):
+                raise ValueError('SEQ_COMMAND_ORDER')
+            previous=pilot_digest(replies[-1][1]) if replies else None
+            commands.append((c['id'],seq_parse(body[len(SEQ_COMMAND):],record,len(commands)+1,previous)))
+        else:
+            if len(commands)!=len(replies)+1 or c['id']<=commands[-1][0]:
+                raise ValueError('SEQ_REPLY_ORDER')
+            expected=seq_receipt(commands[-1][1])
+            if body!=seq_body(expected):
+                raise ValueError('SEQ_REPLY_MISMATCH')
+            replies.append((c['id'],expected))
+    return ready,commands,replies
+
+def remote_command_template(record):
+    return {'schema':1,'session_id':record['session_id'],'queue_sha256':record['queue_sha256'],
+            'operation':REMOTE_OPERATION,'missing_a':[2,3],'missing_b':[2,5]}
+
+def remote_parse_command(raw,record):
+    def unique(pairs):
+        out={}
+        for k,v in pairs:
+            if k in out:
+                raise ValueError('REMOTE_DUPLICATE_KEY')
+            out[k]=v
+        return out
+    if type(raw) is not str or not 1<=len(raw)<=2048:
+        raise ValueError('REMOTE_COMMAND_SIZE')
+    obj=json.loads(raw,object_pairs_hook=unique)
+    expected=remote_command_template(record)
+    if type(obj) is not dict or set(obj)!=set(expected) or any(type(obj[k]) is not type(expected[k]) or obj[k]!=expected[k] for k in ('schema','session_id','queue_sha256','operation')):
+        raise ValueError('REMOTE_COMMAND_IDENTITY')
+    a,b=obj['missing_a'],obj['missing_b']
+    for mask in (a,b):
+        if type(mask) is not list or len(mask)!=2 or any(type(x) is not int or not 1<=x<=6 for x in mask) or not mask[0]<mask[1]:
+            raise ValueError('REMOTE_MASK')
+    if a[1]-a[0]!=1 or b[1]-b[0]<=1:
+        raise ValueError('REMOTE_COMPARISON')
+    return obj
+
+def remote_expected(cmd):
+    result={}
+    for label,mask in (('complete',[]),('contiguous',cmd['missing_a']),('dispersed',cmd['missing_b'])):
+        result[label]={'observed_minutes':8-len(mask),'adjacent_pairs':sum(i not in mask and i+1 not in mask for i in range(7))}
+    return result
+
+def remote_compute(cmd):
+    result={}
+    for label,mask in (('complete',[]),('contiguous',cmd['missing_a']),('dispersed',cmd['missing_b'])):
+        rows=[(i,100+i,100+i,100+i,100+i,1) for i in range(8) if i not in mask]
+        bars=aggregate_session_rows(rows,8,1)['bars']
+        result[label]={'observed_minutes':len(bars),'adjacent_pairs':sum(b[0]-a[0]==1 for a,b in zip(bars,bars[1:]))}
+    if result!=remote_expected(cmd):
+        raise ValueError('REMOTE_COMPUTE_MISMATCH')
+    return result
+
+def seq_stats_validate(p):
+    if (type(p) is not dict or set(p)!={'length','horizon','pattern','missing'} or
+            type(p['length']) is not int or not 2<=p['length']<=60 or
+            type(p['horizon']) is not int or p['horizon'] not in (1,5,15,30) or
+            type(p['pattern']) is not str or p['pattern'] not in ('flat','alternating','step') or
+            type(p['missing']) is not list or len(p['missing'])>8 or
+            any(type(x) is not int or not 0<=x<p['length'] for x in p['missing']) or
+            p['missing']!=sorted(set(p['missing']))):
+        raise ValueError('SEQ_STATS_PARAMETERS')
+
+def seq_stats_observations(p,compute=False):
+    seq_stats_validate(p)
+    length,h,pattern,missing=p['length'],p['horizon'],p['pattern'],set(p['missing'])
+    prices=[100 if pattern=='flat' or (pattern=='alternating' and i%2==0) or
+            (pattern=='step' and i<length//2) else 200 for i in range(length)]
+    # Independent oracle: enumerate complete windows using sets and compute
+    # returns exactly in units of 1/2 (prices are always 100 or 200).
+    windows=[None if missing.intersection(range(i,i+h)) else prices[i+h-1]
+             for i in range(0,length-length%h,h)]
+    units=[2*(b-a)//a for a,b in zip(windows,windows[1:]) if a is not None and b is not None]
+    n=len(units)
+    total=sum(units)
+    squares=sum(x*x for x in units)
+    absolute=sum(abs(x) for x in units)
+    complete=sum(x is not None for x in windows)
+    possible=max(0,len(windows)-1)
+    expected={'complete_bars':complete,'missing_windows':len(windows)-complete,
+              'tail_minutes':length%h,'possible_pairs':possible,'observed_pairs':n,
+              'unobserved_pairs':possible-n,'positive':sum(x>0 for x in units),
+              'negative':sum(x<0 for x in units),'zero':sum(x==0 for x in units),
+              'volume_sum':complete*h,
+              'mean_return_ratio':[total,2*n] if n else None,
+              'mean_absolute_return_ratio':[absolute,2*n] if n else None,
+              'sample_return_variance_ratio':[n*squares-total*total,4*n*(n-1)] if n>1 else None}
+    if compute:
+        rows=[(i,c,c,c,c,1) for i,c in enumerate(prices) if i not in missing]
+        result=describe_session_horizon([(length,rows)],h)
+        if any(result[k]!=v for k,v in expected.items() if not k.endswith('_ratio')):
+            raise ValueError('SEQ_STATS_COUNT_MISMATCH')
+        for key,ratio_key in (('mean_return','mean_return_ratio'),
+                              ('mean_absolute_return','mean_absolute_return_ratio'),
+                              ('sample_return_sd','sample_return_variance_ratio')):
+            ratio=expected[ratio_key]
+            v=result[key]
+            if ratio is None:
+                if v is not None:
+                    raise ValueError('SEQ_STATS_NULL_MISMATCH')
+            elif v is None or not math.isclose(v*v if key=='sample_return_sd' else v,
+                                                ratio[0]/ratio[1],rel_tol=1e-12,abs_tol=1e-15):
+                raise ValueError('SEQ_STATS_VALUE_MISMATCH')
+    return expected
+
+def describe_session_horizon(sessions,horizon,*,float_prices=False):
+    # Input sessions are independent (length, rows) pairs in normalized
+    # integer price units. Weight complete bars/pairs equally, not dates.
+    if type(sessions) not in (list,tuple) or not 1<=len(sessions)<=366:
+        raise ValueError('STATS_SESSION_LIMIT')
+    returns=[]
+    bars_count=0
+    volume_sum=0
+    missing_windows=0
+    tail_minutes=0
+    possible_pairs=0
+    positive=negative=zero=0
+    for length,rows in sessions:
+        result=aggregate_session_rows(rows,length,horizon,float_prices=float_prices)
+        bars=result['bars']
+        bars_count+=len(bars)
+        missing_windows+=result['missing_windows']
+        tail_minutes+=result['tail_minutes']
+        possible_pairs+=max(0,length//horizon-1)
+        previous=None
+        for bar in bars:
+            if any(v>10**18 for v in bar[1:]):
+                raise ValueError('STATS_VALUE_LIMIT')
+            volume_sum+=bar[5]
+            if previous is not None and bar[0]-previous[0]==horizon:
+                delta=bar[4]-previous[4]
+                returns.append(delta/previous[4])
+                positive+=delta>0
+                negative+=delta<0
+                zero+=delta==0
+            previous=bar
+    n=len(returns)
+    mean=math.fsum(returns)/n if n else None
+    return {'complete_bars':bars_count,'missing_windows':missing_windows,
+            'tail_minutes':tail_minutes,'possible_pairs':possible_pairs,
+            'observed_pairs':n,'unobserved_pairs':possible_pairs-n,
+            'positive':positive,'negative':negative,'zero':zero,
+            'mean_return':mean,
+            'mean_absolute_return':math.fsum(abs(x) for x in returns)/n if n else None,
+            'sample_return_sd':math.sqrt(math.fsum((x-mean)**2 for x in returns)/(n-1)) if n>1 else None,
+            'volume_sum':volume_sum,'mean_volume':volume_sum/bars_count if bars_count else None}
+
+def aggregate_session_rows(rows,session_minutes,horizon,*,float_prices=False):
+    if type(session_minutes) is not int or not 1<=session_minutes<=1440 or type(horizon) is not int or horizon not in RESEARCH_HORIZONS:
+        raise ValueError('SESSION_POLICY')
+    if type(rows) not in (list,tuple) or len(rows)>session_minutes:
+        raise ValueError('SESSION_ROWS')
+    by_minute={}
+    previous=-1
+    for row in rows:
+        if (type(row) not in (list,tuple) or len(row)!=6 or type(row[0]) is not int or type(row[5]) is not int or
+                (any(type(v) is not float or not math.isfinite(v) for v in row[1:5]) if float_prices else any(type(v) is not int for v in row[1:5]))):
+            raise ValueError('SESSION_ROW_SCHEMA')
+        minute,o,h,l,c,v=row
+        if not previous<minute<session_minutes or min(o,h,l,c)<=0 or h<max(o,l,c) or l>min(o,h,c) or v<0:
+            raise ValueError('SESSION_ROW_INVALID')
+        previous=minute
+        by_minute[minute]=(o,h,l,c,v)
+    bars=[]
+    missing=0
+    tail=session_minutes%horizon
+    for start in range(0,session_minutes-tail,horizon):
+        window=[by_minute.get(i) for i in range(start,start+horizon)]
+        if any(x is None for x in window):
+            missing+=1
+            continue
+        bars.append((start,window[0][0],max(x[1] for x in window),
+                     min(x[2] for x in window),window[-1][3],sum(x[4] for x in window)))
+    return {'bars':bars,'missing_windows':missing,'tail_minutes':tail,
+            'missing_minutes':session_minutes-len(rows)}
+
+def pilot_compare():
+    # Two invented sessions, four and six minutes. Compare the correct
+    # session-aware aggregation against an intentionally naive join.
+    a=[(i,10,10,10,10,1) for i in range(4)]
+    b=[(i,20,20,20,20,1) for i in range(6)]
+    separate=[aggregate_session_rows(rows,len(rows),5) for rows in (a,b)]
+    joined=aggregate_session_rows(a+[(i+4,*row[1:]) for i,row in enumerate(b)],10,5)
+    result={'separate_complete_bars':sum(len(r['bars']) for r in separate),
+            'separate_tail_minutes':sum(r['tail_minutes'] for r in separate),
+            'separate_volume':sum(bar[5] for r in separate for bar in r['bars']),
+            'joined_complete_bars':len(joined['bars']),
+            'joined_tail_minutes':joined['tail_minutes'],
+            'joined_volume':sum(bar[5] for bar in joined['bars']),
+            'joined_cross_boundary_bars':sum(bar[0]<4<bar[0]+5 for bar in joined['bars'])}
+    if result!=pilot_expected():
+        raise ValueError('PILOT_COMPARISON_MISMATCH')
+    return result
+
+def pilot_expected():
+    return {'separate_complete_bars':1,'separate_tail_minutes':5,'separate_volume':5,
+            'joined_complete_bars':2,'joined_tail_minutes':0,'joined_volume':10,
+            'joined_cross_boundary_bars':1}
+
+def pilot_digest(obj):
+    return hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
+
+def auto_remote_record(now,nonce):
+    if type(now) is not int or now<1 or type(nonce) is not str or not re.fullmatch('[0-9a-f]{32}',nonce):
+        raise ValueError('AUTO_REMOTE_GRANT')
+    return {'schema':1,'scope':'SYNTHETIC_ONLY','grant_id':nonce,
+            'issued_utc':now,'expires_utc':now+AUTO_REMOTE_SECONDS,
+            'max_total_commands':12,'operations':list(AUTO_REMOTE_OPS),
+            'market_access':'LOCKED','holdout':'LOCKED'}
+
+OPS = ('adjacent-pair-missingness-v1', 'session-boundary-v1',
+       'horizon-completeness-v1', 'descriptive-pattern-v1')
+
+
+def _int(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def build_plan(record, steps, issued, seconds, *, parse, digest):
+    if (type(record) is not dict or not _int(record.get('schema'), 2, 2) or
+            record.get('operation') != 'SEQUENTIAL_SYNTHETIC' or
+            record.get('scope') != 'SYNTHETIC_ONLY' or
+            record.get('market_access') != 'LOCKED' or record.get('holdout') != 'LOCKED' or
+            type(record.get('session_id')) is not str or not re.fullmatch(r'[0-9a-f]{32}', record['session_id']) or
+            type(record.get('queue_sha256')) is not str or not re.fullmatch(r'[0-9a-f]{64}', record['queue_sha256']) or
+            type(record.get('operations')) is not list or tuple(record['operations']) not in (OPS[:3], OPS) or
+            not _int(record.get('max_commands'), 4, 4)):
+        raise ValueError('PLAN_SESSION')
+    if not _int(issued, 1, 2**53-1) or not _int(seconds, 1, 600):
+        raise ValueError('PLAN_BUDGET')
+    if type(steps) is not list or not 1 <= len(steps) <= 4:
+        raise ValueError('PLAN_LENGTH')
+    clean = []
+    for n, step in enumerate(steps, 1):
+        if type(step) is not dict or set(step) != {'operation', 'parameters'}:
+            raise ValueError('PLAN_STEP')
+        cmd = dict(schema=2, session_id=record['session_id'], queue_sha256=record['queue_sha256'],
+                   sequence=n, previous_result_sha256=None if n == 1 else '0'*64, **step)
+        parsed = parse(json.dumps(cmd, allow_nan=False), record, n, cmd['previous_result_sha256'])
+        clean.append({k: parsed[k] for k in ('operation', 'parameters')})
+    if len({digest(step) for step in clean}) != len(clean):
+        raise ValueError('PLAN_DUPLICATE_STEP')
+    plan = dict(schema=1, scope='SYNTHETIC_ONLY', session_id=record['session_id'],
+                queue_sha256=record['queue_sha256'], issued=issued, expires=issued+seconds,
+                steps=clean, ready_sha256=digest(record))
+    return dict(plan, plan_sha256=digest(plan))
+
+
+def next_action(plan, record, comments, now, *, parse, scan, digest):
+    if type(plan) is not dict or not _int(plan.get('issued'), 1, 2**53-1) or not _int(plan.get('expires'), 2, 2**53+600):
+        raise ValueError('PLAN_FORMAT')
+    expected = build_plan(record, plan.get('steps'), plan['issued'], plan['expires']-plan['issued'], parse=parse, digest=digest)
+    if digest(plan) != digest(expected):
+        raise ValueError('PLAN_CHANGED')
+    if not _int(now, plan['issued'], plan['expires']-1):
+        return {'state': 'STOPPED', 'reason': 'PLAN_EXPIRED_OR_CLOCK', 'command': None}
+    ready, commands, replies = scan(comments, record)
+    if ready is None:
+        return {'state': 'WAIT_READY', 'command': None}
+    if len(commands) > len(plan['steps']) or len(replies) > len(commands) or len(commands)-len(replies) > 1:
+        raise ValueError('PLAN_HISTORY')
+    for index, (_, command) in enumerate(commands):
+        if {k: command[k] for k in ('operation', 'parameters')} != plan['steps'][index]:
+            raise ValueError('PLAN_HISTORY_CHANGED')
+    if len(commands) != len(replies):
+        return {'state': 'WAIT_RESULT', 'command': None}
+    if len(replies) == len(plan['steps']):
+        return {'state': 'COMPLETE', 'command': None}
+    previous = digest(replies[-1][1]) if replies else None
+    cmd = dict(schema=2, session_id=record['session_id'], queue_sha256=record['queue_sha256'],
+               sequence=len(replies)+1, previous_result_sha256=previous, **plan['steps'][len(replies)])
+    cmd = parse(json.dumps(cmd, allow_nan=False), record, len(replies)+1, previous)
+    return {'state': 'PROPOSE_COMMAND', 'command': cmd}
+
+READY='CTL_REMOTE_SEQUENCE_READY_V2\n'
+COMMAND='CTL_REMOTE_SEQUENCE_COMMAND_V2\n'
+RESULT='CTL_REMOTE_SEQUENCE_RESULT_V2\n'
+
+
+def session_comments(comments, record, *, scan):
+    """Validate every visible earlier complete session; never skip unknown history."""
+    if type(comments) is not list or len(comments)>=100:
+        raise ValueError('CONTROLLER_MAIL_LIMIT')
+    batches=[]
+    last=0
+    seen=set()
+    for item in comments:
+        if (type(item) is not dict or type(item.get('id')) is not int or
+                item['id']<=last or type(item.get('body')) is not str):
+            raise ValueError('CONTROLLER_MAIL_ORDER')
+        last=item['id']
+        body=item['body']
+        if body.startswith(READY):
+            try:
+                rec=json.loads(body.split('\n',2)[1])
+                nonce=rec['session_id']
+            except (ValueError,KeyError,TypeError,IndexError):
+                raise ValueError('CONTROLLER_READY')
+            if type(nonce) is not str or nonce in seen or len(batches)>=3:
+                raise ValueError('CONTROLLER_SESSIONS')
+            seen.add(nonce)
+            batches.append((rec,[item]))
+        elif body.startswith((COMMAND,RESULT)):
+            if not batches:
+                raise ValueError('CONTROLLER_ORPHAN')
+            batches[-1][1].append(item)
+    if not batches:
+        return []
+    for rec,items in batches[:-1]:
+        ready,cmds,replies=scan(items,rec)
+        if ready is None or len(cmds)!=4 or len(replies)!=4:
+            raise ValueError('CONTROLLER_PRIOR_INCOMPLETE')
+    rec,items=batches[-1]
+    if rec!=record:
+        raise ValueError('CONTROLLER_STALE_SESSION')
+    scan(items,record)
+    return items
+
+
+def _read(path):
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.is_symlink() or getattr(info,'st_file_attributes',0)&0x400:
+        raise ValueError('CONTROLLER_FILE')
+    with path.open('rb') as f:
+        raw=f.read(8193)
+    if len(raw)>8192:
+        raise ValueError('CONTROLLER_SIZE')
+    return json.loads(raw)
+
+
+def _once(path,value):
+    raw=json.dumps(value,sort_keys=True,ensure_ascii=True,allow_nan=False).encode()
+    if len(raw)>8192:
+        raise ValueError('CONTROLLER_SIZE')
+    with path.open('xb') as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _directory(path):
+    path=Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('CONTROLLER_LOCAL_ROOT')
+    for p in reversed((path,*path.parents)):
+        info=p.lstat()
+        if not stat.S_ISDIR(info.st_mode) or p.is_symlink() or getattr(info,'st_file_attributes',0)&0x400:
+            raise ValueError('CONTROLLER_LOCAL_ROOT')
+    return path
+
+
+def controller_tick(root,plan,record,*,read,post,live_record,allowed,now,parse,scan,digest):
+    """Return one state; at most one POST. The caller owns trusted auth and transport.
+
+    root must be a persistent private shared directory for cooperating controllers.
+    allowed(plan,record) must check the actual owner's current grant.
+    live_record(record) must independently re-fetch and validate queue and lease.
+    read/post are bound to the fixed authorized PR #47, never model-provided URLs.
+    """
+    def guard():
+        if allowed(plan,record) is not True:
+            raise ValueError('CONTROLLER_APPROVAL')
+        if digest(live_record(record))!=digest(record):
+            raise ValueError('CONTROLLER_LIVE_CHANGED')
+    guard()
+    items=session_comments(read(),record,scan=scan)
+    action=next_action(plan,record,items,now(),parse=parse,scan=scan,digest=digest)
+    if action['state'] in ('STOPPED','WAIT_READY'):
+        return action
+    root=_directory(root)
+    folder=root/record['session_id']
+    folder.mkdir(exist_ok=True)
+    folder=_directory(folder)
+    binding=folder/'plan.json'
+    try:
+        _once(binding,plan)
+    except FileExistsError:
+        pass
+    if digest(_read(binding))!=digest(plan):
+        raise ValueError('CONTROLLER_PLAN_BOUND')
+    _,commands,replies=scan(items,record)
+    # A local intent precedes each post. Existing remote commands without
+    # a matching local intent cannot be adopted by an active controller.
+    for i,(_,cmd) in enumerate(commands,1):
+        marker=folder/('send_%d.json'%i)
+        if _read(marker)!={'plan_sha256':plan['plan_sha256'],'command_sha256':digest(cmd)}:
+            raise ValueError('CONTROLLER_INTENT_MISMATCH')
+    if action['state']!='PROPOSE_COMMAND':
+        return action
+    command=action['command']
+    marker=folder/('send_%d.json'%command['sequence'])
+    intent={'plan_sha256':plan['plan_sha256'],'command_sha256':digest(command)}
+    # Revalidate immediately before claiming; if an earlier attempt has
+    # an uncertain post, never send another command automatically.
+    guard()
+    current=session_comments(read(),record,scan=scan)
+    fresh=next_action(plan,record,current,now(),parse=parse,scan=scan,digest=digest)
+    if current!=items or fresh!=action:
+        raise ValueError('CONTROLLER_TRANSCRIPT_CHANGED')
+    try:
+        _once(marker,intent)
+    except FileExistsError:
+        if _read(marker)!=intent:
+            raise ValueError('CONTROLLER_INTENT_MISMATCH')
+        return {'state':'POST_UNCERTAIN','command':None}
+    # If interruption or revoke occurs after claim, the claim stays.
+    guard()
+    if session_comments(read(),record,scan=scan)!=items:
+        raise ValueError('CONTROLLER_TRANSCRIPT_CHANGED')
+    if next_action(plan,record,items,now(),parse=parse,scan=scan,digest=digest)!=action:
+        return {'state':'STOPPED','command':None}
+    body=COMMAND+json.dumps(command,sort_keys=True,ensure_ascii=True,separators=(',',':'))
+    try:
+        response=post(body)
+    except Exception:
+        return {'state':'POST_UNCERTAIN','command':None}
+    after=session_comments(read(),record,scan=scan)
+    _,seen,results=scan(after,record)
+    n=command['sequence']
+    if (type(response) is not dict or type(response.get('id')) is not int or
+            len(seen)!=n or seen[-1]!=(response['id'],command)):
+        return {'state':'POST_UNCERTAIN','command':None}
+    return {'state':'POSTED','command':None,'comment_id':response['id']}
+# END CTL V2 compatibility code.
+
+
+def ctl_local_record(path):
+    """Read only the explicitly selected local Runner authority/READY records."""
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.is_symlink() or info.st_nlink!=1 or getattr(info,"st_file_attributes",0)&0x400:
+        raise ValueError("CTL_LOCAL_RECORD_PATH")
+    def unique(pairs):
+        obj=dict(pairs)
+        if len(obj)!=len(pairs):raise ValueError("CTL_LOCAL_RECORD_DUPLICATE")
+        return obj
+    with path.open("rb") as f:raw=f.read(8193)
+    if len(raw)>8192:raise ValueError("CTL_LOCAL_RECORD_SIZE")
+    value=json.loads(raw,object_pairs_hook=unique)
+    if type(value)is not dict:raise ValueError("CTL_LOCAL_RECORD_FORMAT")
+    return value
+
+def ctl_runner_grant(root,now):
+    grant=ctl_local_record(root/AUTO_REMOTE_FILE)
+    if grant!=auto_remote_record(grant.get("issued_utc"),grant.get("grant_id")) or type(now)is not int or not grant["issued_utc"]<=now<grant["expires_utc"]:
+        raise ValueError("CTL_RUNNER_GRANT_EXPIRED_OR_REVOKED")
+    return grant
+
+def ctl_context_record(context):
+    account,pr,queue,lease,comments=(context[k] for k in ("account","pr","queue","lease","comments"))
+    if type(account.get("id"))is not int or account["id"]!=REMOTE_OWNER_ID:
+        raise ValueError("CTL_OWNER")
+    if type(pr.get("number"))is not int or pr["number"]!=47 or pr.get("state")!="open" or pr.get("base",{}).get("repo",{}).get("full_name")!="mibesamiti-png/Chappy-Trading-Lab":
+        raise ValueError("CTL_PR")
+    digest=trading_lab_queue_digest(queue,lease)
+    mailbox=trading_lab_mailbox_progress(comments,include_state=True)
+    ready=[c for c in comments if c["body"].startswith(SEQ_READY)]
+    if not ready:raise ValueError("CTL_WAIT_READY")
+    record=json.loads(ready[-1]["body"].split("\n",2)[1])
+    if record["queue_sha256"]!=digest:raise ValueError("CTL_QUEUE_CHANGED")
+    items=session_comments(comments,record,scan=seq_scan)
+    return record,mailbox,items
+
+def ctl_fixed_steps(record):
+    steps=[{"operation":OPS[0],"parameters":{"missing_a":[2,3],"missing_b":[2,5]}},
+           {"operation":OPS[1],"parameters":{}},
+           {"operation":OPS[2],"parameters":{"horizon":5,"missing":7}}]
+    steps.append({"operation":OPS[3],"parameters":{"length":10,"horizon":5,"pattern":"alternating","missing":[]}}
+                 if OPS[3] in record["operations"] else {"operation":OPS[2],"parameters":{"horizon":30,"missing":0}})
+    return steps
+
+class TradingLabControllerSession:
+    """Single bounded synthetic session using the existing D4 controller.
+    The caller provides trusted, fixed endpoint transport. The preparation
+    itself cannot post; start requires explicit approval of the exact plan."""
+    def __init__(self,runner_root,read_context,read_comments,post,now,stopped=lambda:False):
+        self.root=local_folder(str(runner_root));self.context=read_context;self.read=read_comments;self.post=post;self.now=now;self.stopped=stopped
+        self.grant=ctl_runner_grant(self.root,now())
+        self.record,mail,items=ctl_context_record(read_context())
+        if mail["mailbox_state"]!="FRESH_READY_REPORTED":raise ValueError("CTL_NEW_READY_REQUIRED")
+        self.batch=mail["sessions"]
+        self.ready_path=seq_batch_path(self.root,self.batch)/SEQ_FILE
+        local_folder(str(self.ready_path.parent))
+        if ctl_local_record(self.ready_path)!=self.record:raise ValueError("CTL_LOCAL_READY_MISMATCH")
+        self.plan=build_plan(self.record,ctl_fixed_steps(self.record),now(),600,parse=seq_parse,digest=pilot_digest)
+        self.journal=self.root/"hub-controller-v2"
+        self.approved=False;self.finished=False
+    def preview(self):
+        return {"scope":"SYNTHETIC_ONLY","session":self.batch,"plan":self.plan,
+                "runner_grant_expires":self.grant["expires_utc"],
+                "limits":"固定PR47のみ、4件、600秒、他の制御主体との同時実行禁止",
+                "market_access":"LOCKED","holdout":"LOCKED"}
+    def start(self,approved_plan_sha256,*,exclusive_confirmed=False):
+        if self.approved or self.finished or exclusive_confirmed is not True or approved_plan_sha256!=self.plan["plan_sha256"]:
+            raise ValueError("CTL_EXPLICIT_PLAN_APPROVAL_REQUIRED")
+        self._local_gate()
+        self.journal.mkdir(exist_ok=True)
+        local_folder(str(self.journal))
+        self.approved=True
+    def _local_gate(self):
+        if self.stopped() or not self.plan["issued"]<=self.now()<self.plan["expires"] or ctl_runner_grant(self.root,self.now())!=self.grant:
+            raise ValueError("CTL_STOP_OR_GRANT_CHANGED")
+        local_folder(str(self.ready_path.parent))
+        if ctl_local_record(self.ready_path)!=self.record:raise ValueError("CTL_LOCAL_READY_CHANGED")
+    def _allowed(self,plan,record):
+        if not self.approved or self.finished or plan!=self.plan or record!=self.record:return False
+        self._local_gate()
+        return True
+    def _live(self,record):
+        self._local_gate()
+        current,_,_=ctl_context_record(self.context())
+        return current
+    def _post(self,body):
+        # The upstream controller has already durably claimed this exact
+        # command. Recheck local grant/time immediately before transmission.
+        self._local_gate()
+        return self.post(body)
+    def tick(self):
+        if not self.approved or self.finished:raise ValueError("CTL_NOT_RUNNING")
+        try:
+            result=controller_tick(self.journal,self.plan,self.record,read=self.read,post=self._post,
+                live_record=self._live,allowed=self._allowed,now=self.now,parse=seq_parse,scan=seq_scan,digest=pilot_digest)
+            if result["state"] in ("COMPLETE","STOPPED","POST_UNCERTAIN"):self.finished=True
+            return result
+        except Exception:
+            self.finished=True
+            raise

@@ -210,10 +210,9 @@ def fetch_trading_lab_progress(token,*,reader=rest_json):
     return trading_lab_mailbox_progress(comments)
 
 
-def fetch_trading_lab_preflight(token,*,reader=rest_json):
+def read_trading_lab_context(token,*,reader=rest_json):
     """Read only, fixed endpoint allowlist. Queue/lease content is read at an
     immutable resolved commit, verified against its Git blob, never written."""
-    from app.foundation_interfaces import trading_lab_mailbox_progress,trading_lab_preflight
     if not valid_github_token(token):raise ProtocolError("Trading Lab用のGitHubトークンが必要です")
     api="https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab"
     def pinned_json(branch,path):
@@ -238,5 +237,21 @@ def fetch_trading_lab_preflight(token,*,reader=rest_json):
     pr=reader(token,api+"/pulls/47")
     queue=pinned_json("main","TASK_QUEUE.json")
     lease=pinned_json("coordination/lease","coordination/lease.json")
-    mailbox=trading_lab_mailbox_progress(reader(token,api+"/issues/47/comments?per_page=100"),include_state=True)
-    return trading_lab_preflight(account,pr,queue,lease,mailbox)
+    comments=reader(token,api+"/issues/47/comments?per_page=100")
+    return {"account":account,"pr":pr,"queue":queue,"lease":lease,"comments":comments}
+
+def fetch_trading_lab_preflight(token,*,reader=rest_json):
+    from app.foundation_interfaces import trading_lab_mailbox_progress,trading_lab_preflight
+    c=read_trading_lab_context(token,reader=reader)
+    return trading_lab_preflight(c["account"],c["pr"],c["queue"],c["lease"],trading_lab_mailbox_progress(c["comments"],include_state=True))
+
+def prepare_trading_lab_controller(token,runner_root,*,reader=rest_json,poster=None,now=None,stopped=lambda:False):
+    """Fixed endpoint bridge. A real POST implementation is deliberately not
+    enabled until the local authority and transport are qualified in GUI."""
+    import time
+    from app.foundation_interfaces import TradingLabControllerSession
+    if not valid_github_token(token):raise ProtocolError("Trading Labの認証が必要です")
+    endpoint="https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments"
+    def disabled(body):raise ProtocolError("実送信は未開放です")
+    return TradingLabControllerSession(runner_root,lambda:read_trading_lab_context(token,reader=reader),
+        lambda:reader(token,endpoint+"?per_page=100"),poster or disabled,now or (lambda:int(time.time())),stopped)

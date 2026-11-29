@@ -967,6 +967,51 @@ class GuiTests(unittest.TestCase):
             try:root.destroy()
             except tk.TclError:pass
 
+
+    def test_memory_policy_gui_single_request_keeps_normal_history_unchanged(self):
+        import tkinter as tk
+        from app.foundation_ui import FoundationApp
+        from app.foundation_store import LocalPolicy
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            app.book=ConversationBook(h,'fixture');cid=app.book.create('単発方針試験')
+            with tempfile.TemporaryDirectory() as temp:
+                pid=register_project(app.store,Path(temp).resolve(),'fixture')
+                app.book.update(cid,settings={'project':pid})
+                app.book.commit(cid,'private existing question','private existing answer')
+                app.catalog=[{'slug':'fixture','display_name':'Synthetic model'}]
+                app.model['values']=['Synthetic model'];app.model.current(0)
+                app.reload_sessions()
+                rev=LocalPolicy(app.store,'fixture',pid).record_owner_selection(
+                    'development_priority','COMPLETE_FIRST',expected_revision=None)
+                scope={'account':'fixture','project':pid,'conversation':cid,
+                       'revisions':{'development_priority':rev}}
+                history=app.book.history(cid);approvals=[];calls=[]
+                async def fake_turn(*args,**kw):
+                    calls.append((args[1],args[2],kw['memory_scope']))
+                    self.assertTrue(kw['approve_request']({'model':'fixture','input':[]}))
+                    kw['before_request']();kw['on_response']({'usage':{'input_tokens':3,'output_tokens':2}})
+                    return 'local-only answer'
+                with patch('app.foundation_ui.live_turn',fake_turn), \
+                        patch.object(app,'approve_dialog',side_effect=lambda n,a:approvals.append(a) or True):
+                    rid=app.submit_policy_memory_request(scope=scope,prompt='new explicit task')
+                    deadline=time.monotonic()+5
+                    while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                    root.update()
+                run=app.store.read()['runs'][rid]
+                self.assertEqual(run['state'],'completed');self.assertEqual(run['requests'],1)
+                self.assertEqual(run['last_answer'],'local-only answer')
+                self.assertEqual(calls,[([], 'new explicit task',scope)])
+                self.assertEqual(len(approvals),1)
+                self.assertEqual(app.book.history(cid),history)
+                with self.assertRaisesRegex(ProtocolError,'MEMORY_POLICY_NO_RESUME'):
+                    Runtime(app.store,cid,pid,Budget(),Control(),run_id=rid)
+                app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
     def test_gui_send_stream_save_and_finite_completion(self):
         import tkinter as tk
         from app.foundation_ui import FoundationApp

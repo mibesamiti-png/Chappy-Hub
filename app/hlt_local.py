@@ -1174,4 +1174,22 @@ def local_knowledge_facts(state, project, run_id):
 
 def capture_local_knowledge(store, project, run_id):
     from app.foundation_store import LocalKnowledge
-    return LocalKnowledge(store,project).capture(lambda state,p:local_knowledge_facts(state,p,run_id))
+    def source(state,p):
+        r=state.get("runs",{}).get(run_id)
+        require(type(r) is dict and r.get("project")==p and r.get("phase")=="checkpoint"
+            and r.get("state") in ("stopped","completed") and type(r.get("hlt_terminal")) is dict
+            and type(r.get("conversation")) is str and r["conversation"].startswith("hlt:"),
+            "KNOWLEDGE_HLT_NOT_TERMINAL")
+        terminal=r["hlt_terminal"]
+        require(terminal.get("state") in ("STOPPED","COMPLETE")
+            and terminal.get("completed_cycles")==2
+            and terminal.get("reason") in ("EVALUATOR_STOP","FINITE_CYCLE_BUDGET"),
+            "KNOWLEDGE_HLT_NOT_TERMINAL")
+        facts=local_knowledge_facts(state,p,run_id)
+        ticks=state["hlt_sessions"][r["conversation"][4:]]["ticks"]
+        require(bool(ticks) and type(ticks[-1]["result"]) is dict
+            and all(ticks[-1]["result"].get(k)==terminal.get(k) for k in ("state","reason","completed_cycles")),
+            "KNOWLEDGE_HLT_NOT_TERMINAL")
+        require(len(facts)==7,"KNOWLEDGE_HLT_NO_EVIDENCE")
+        return facts
+    return LocalKnowledge(store,project).capture(source)

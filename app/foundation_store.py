@@ -143,13 +143,15 @@ class LocalKnowledge:
         No automatic egress, authority, or assumption that an old fact is current.
         """
         state=self.store.read();rows=self._rows(state)
-        out=[]
+        out=[];sources={}
         for key in sorted(rows):
             h=self._history(rows,key);last=h[-1];fact=last["fact"]
             status="DISABLED"
             if last["status"]=="ACTIVE":
                 try:
-                    source=source_adapter(state,self.project,fact["run_id"])
+                    rid=fact["run_id"]
+                    if rid not in sources:sources[rid]=source_adapter(state,self.project,rid)
+                    source=sources[rid]
                     status="RECEIPT_BOUND" if fact in source else "EVIDENCE_UNAVAILABLE_OR_CHANGED"
                 except (ValueError,KeyError,TypeError):
                     status="EVIDENCE_UNAVAILABLE_OR_CHANGED"
@@ -161,3 +163,20 @@ class LocalKnowledge:
                         "classification":"LOCAL_ONLY","authority":"NOT_ESTABLISHED",
                         "external_egress":"NOT_AUTHORIZED"})
         return out
+
+
+    def find(self, source_adapter, *, field=None, limit=32):
+        """Local bounded exact-field retrieval, only currently receipt-bound facts."""
+        from app.siwc_protocol import ProtocolError
+        import re
+        if (field is not None and (type(field) is not str or
+                re.fullmatch("[a-z][a-z0-9_]{0,63}",field) is None)) or type(limit) is not int or not 1<=limit<=128:
+            raise ProtocolError("KNOWLEDGE_QUERY")
+        matches=[]
+        for row in self.inspect(source_adapter):
+            fact=row["history"][-1]["fact"]
+            if row["verification"]=="RECEIPT_BOUND" and (field is None or fact["field"]==field):
+                matches.append({"id":row["id"],"fact":fact,"verification":row["verification"],
+                    "classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
+                    "authority":"NOT_ESTABLISHED"})
+        return {"items":matches[:limit],"total":len(matches),"truncated":len(matches)>limit}

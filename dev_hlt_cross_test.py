@@ -311,6 +311,9 @@ class CrossRepositoryTests(unittest.TestCase):
         item=next(x for x in rows if x["history"][0]["fact"]["field"]=="joined_tail_minutes")
         self.assertEqual(item["history"][0]["fact"]["value"],0)
         self.assertEqual(item["history"][0]["fact"]["unit"],"minutes")
+        self.assertEqual(kb.find(local_knowledge_facts,field="joined_tail_minutes")["items"][0]["fact"]["value"],0)
+        self.assertEqual(kb.find(local_knowledge_facts,limit=2)["total"],7)
+        self.assertTrue(kb.find(local_knowledge_facts,limit=2)["truncated"])
         with self.assertRaises(ProtocolError):kb.disable(item["id"],"0"*64)
         self.assertEqual(store.read(),first)
         kb.disable(item["id"],item["history"][0]["sha256"])
@@ -320,6 +323,7 @@ class CrossRepositoryTests(unittest.TestCase):
         item2=next(x for x in kb.inspect(local_knowledge_facts) if x["id"]==item["id"])
         self.assertEqual(item2["verification"],"DISABLED")
         self.assertEqual(len(item2["history"]),2)
+        self.assertEqual(kb.find(local_knowledge_facts,field="joined_tail_minutes")["items"],[])
         store.change(lambda s:s["projects"].update(other={"root":"synthetic-other"}))
         self.assertEqual(LocalKnowledge(store,"other").inspect(local_knowledge_facts),[])
         with self.assertRaises(ProtocolError):capture_local_knowledge(store,"other",rid)
@@ -330,6 +334,11 @@ class CrossRepositoryTests(unittest.TestCase):
         stale=LocalKnowledge(Store(bad),"fixture").inspect(local_knowledge_facts)
         self.assertTrue(all(x["verification"] in ("DISABLED","EVIDENCE_UNAVAILABLE_OR_CHANGED") for x in stale))
         self.assertTrue(any(x["verification"]=="EVIDENCE_UNAVAILABLE_OR_CHANGED" for x in stale))
+        self.assertEqual(LocalKnowledge(Store(bad),"fixture").find(local_knowledge_facts)["items"],[])
+        before=store.read()
+        with self.assertRaisesRegex(ProtocolError,"KNOWLEDGE_HLT_NOT_TERMINAL"):
+            capture_local_knowledge(store,"fixture",rt.id)
+        self.assertEqual(store.read(),before)
 
 
 

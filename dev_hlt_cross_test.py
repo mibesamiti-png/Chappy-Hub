@@ -12,7 +12,7 @@ import threading
 import unittest
 from functools import partial
 
-from app.hlt_local import Client,Pairing,StoreJournal,DecisionJournal,ProviderDecision,run_finite_controller
+from app.hlt_local import Client,Pairing,StoreJournal,DecisionJournal,ProviderDecision,run_finite_controller,trading_lab_template,SavedProjectBinding,STAGES
 from app.foundation_store import Store
 from app.foundation_runtime import Runtime,Budget,Control
 from app.collaboration_ledger import Ledger
@@ -32,8 +32,7 @@ class CrossRepositoryTests(unittest.TestCase):
         from unittest.mock import patch
         root=Path(os.environ["CHAPPY_HLT_LAB"]).resolve()
         sys.path[:0]=[str(root/"operations"),str(root/"tests")]
-        import runner_hlt_http as http
-        import runner_hlt_rpc as rpc
+        import runner_hlt_host as host
         import runner_hlt_journal as lj
         import test_runner_zip_synthetic_cycles as labtest
         from app import gpt_collaboration_provider as gpt
@@ -44,31 +43,35 @@ class CrossRepositoryTests(unittest.TestCase):
         now=lambda:f.now
         lj.provision(f.root,pair,sid,40)
         cancel=threading.Event();mutation=threading.Lock()
-        dispatch=partial(rpc.dispatch,root=f.root,key=key,pairing_id=pair,session_id=sid,now=now,
-            accept_fresh=lambda q:lj.accept_fresh(f.root,q,now=now()),
-            authorized=lambda:f.allow,can_read=lambda:f.allow,
-            snapshot=lambda:dict(state="WAITING",reason=None,expires=f.session["expires"],completed_cycles=0),
-            transition=f.run_tick,cancel=cancel,revoke=lambda:True,mutation_lock=mutation,app_version="0.8.49")
+        binding_host=host.LocalCycleHost(f.root,f.s,key=key,pairing_id=pair,session_id=sid,now=now,
+            pairing_valid=lambda:True,execution_allowed=lambda _:f.allow,context_allowed=lambda _:f.allow,
+            execution_lock=f.lock,cancel=cancel,app_version="0.8.49")
         # Reserve a loopback port for this test only, then use the real Lab listener.
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
-        with http.LoopbackServer(port,dispatch) as server:
+        with binding_host.listener(port) as server:
             worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
             try:
                 store=Store(Vault());p=Pairing(port,pair,sid,key)
-                j=StoreJournal(store,p,"fixture",create=True,max_ticks=40)
-                rt=Runtime(store,"hlt-cross","fixture",Budget(turns=40,requests=11,tools=40,
-                    seconds=180,early_done=False,interval=0),Control())
-                dj=DecisionJournal(j,rt,create=True,max_decisions=10,deadline=600)
-                c=Client(p,allowed=lambda _:not cancel.is_set(),record_intent=j.record_intent,
-                    record_receipt=j.record_receipt,now=now)
+                store.change(lambda s:s.update(projects={"fixture":{"root":str(f.root)}}))
+                roles={stage:dict(provider="DeepSeek",model="deepseek-flash") if stage in ("CRITIQUE","REASSESS") else dict(provider="GPT",model="fixture-model") for stage in STAGES}
+                binding=SavedProjectBinding.provision(store,"fixture",p,issued=now(),deadline=600,max_ticks=40,
+                    max_decisions=10,tokens=30000,roles=roles,approved=True)
+                binding=SavedProjectBinding(store,"fixture",sid)
+                j,rt,dj=binding.prepare(Control(),now=now())
+                c=Client(binding.pairing(),allowed=lambda _:binding.active(now()) and not cancel.is_set(),
+                    record_intent=j.record_intent,record_receipt=j.record_receipt,now=now)
                 ledger=Ledger(Vault());calls=[];pending=[]
                 def template(q):
                     ctx=q["context"];stage=q["stage"]
                     # Existing Lab fixture supplies valid synthetic answers, not actual AI judgments.
                     value=f.answer({"request":q})["payload"]
                     pending[:]=[value]
-                    return value
+                    result=trading_lab_template(q)
+                    self.assertEqual(set(result),set(value))
+                    for key in ('schema','request_id','proposal_sha256','critique_sha256','revision_sha256','revision','result_sha256','observed'):
+                        if key in result:self.assertEqual(result[key],value[key])
+                    return result
                 def fake_response(name):
                     calls.append(name)
                     return {"status":"completed","output":[{"type":"message","role":"assistant",
@@ -77,12 +80,12 @@ class CrossRepositoryTests(unittest.TestCase):
                 class FakeDeepSeek:
                     def response(self,*args,**kwargs):return fake_response("DeepSeek")
                 provider=ProviderDecision(ledger,threading.RLock(),
-                    select=lambda stage:("DeepSeek","deepseek-flash") if stage in ("CRITIQUE","REASSESS") else ("GPT","fixture-model"),
-                    template=template,egress=lambda name,model,q:True,vault=Vault(),
+                    select=binding.select,
+                    template=template,egress=lambda name,model,q:binding.egress(name,model,q,now()),vault=Vault(),
                     catalog=[{"slug":"fixture-model"}],deepseek_client=FakeDeepSeek())
                 with patch.object(gpt,"ensure_session",return_value=object()),patch.object(gpt,"text_request",return_value={}),\
                      patch.object(gpt,"infer_once",side_effect=lambda *args,**kw:fake_response("GPT")):
-                    result=run_finite_controller(c,j,dj,rt,now=now,allowed=lambda:True,egress=lambda q:True,decide=provider)
+                    result=run_finite_controller(c,j,dj,rt,now=now,allowed=lambda:binding.active(now()),egress=lambda q:binding.active(now()),decide=provider)
                 self.assertEqual(result["state"],"STOPPED")
                 self.assertEqual(result["reason"],"EVALUATOR_STOP")
                 self.assertEqual(result["completed_cycles"],2)

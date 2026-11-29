@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: 'fca8ac8574601185e3c8f89150479519c1d435a8'
+          ref: '4abf88c76c35cab4a3517e18037ee43646965727'
           path: .hlt-lab-fixture
           persist-credentials: false
       - name: Cross-repository synthetic kernel and provider adapters

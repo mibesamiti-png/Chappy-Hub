@@ -574,3 +574,149 @@ class ProviderDecision:
         finally:
             if rid is not None:
                 with self.lock:self.ledger.finish_unknown(rid)
+
+
+REVIEW_AXES=("novelty","usefulness","feasibility","scientific_validity","efficiency","stop_conditions")
+
+def trading_lab_template(request):
+    """Mirror only the five existing Lab response shapes and immutable IDs.
+    Lab remains the authoritative semantic validator. No data access or compute.
+    """
+    validate_tick({"state":"NEED_DECISION","request":request,"completed_cycles":request["cycle"]-1})
+    ctx=request["context"];stage=request["stage"];r=ctx.get("record")
+    require(type(r) is dict and r.get("schema")==1 and hexstr(r.get("queue_sha256"),64),"HLT_TEMPLATE_RECORD")
+    def plan(rid):
+        return dict(schema=1,request_id=rid,kind="no_proposal",data_scope="NONE",
+                    question="",novelty="",method="",expected_evidence="",stop_condition="",
+                    budget_minutes=0,max_tests=0,prior_tasks=[])
+    def assessments():return {k:{"status":"uncertain","evidence":""} for k in REVIEW_AXES}
+    rid=digest(r)
+    if stage=="PLAN":
+        require(keys(ctx,("record","previous")) and r.get("scope")=="PROPOSAL_ONLY"
+            and r.get("research_access")==r.get("holdout")=="LOCKED","HLT_TEMPLATE_SCOPE")
+        return plan(rid)
+    if stage=="CRITIQUE":
+        require(keys(ctx,("record","proposal")) and r.get("scope")=="REVIEW_ONLY"
+            and hexstr(r.get("proposal_sha256"),64) and digest(ctx["proposal"])==r["proposal_sha256"],"HLT_TEMPLATE_SCOPE")
+        return dict(schema=1,request_id=rid,proposal_sha256=r["proposal_sha256"],assessments=assessments(),improvement="")
+    if stage=="REVISION":
+        require(keys(ctx,("record","proposal","critique")) and r.get("scope")=="ONE_REVISION_ONLY"
+            and r.get("revision")==1 and hexstr(r.get("proposal_request_id"),64)
+            and hexstr(r.get("proposal_sha256"),64) and digest(ctx["proposal"])==r["proposal_sha256"]
+            and type(ctx["critique"]) is dict and digest(ctx["critique"].get("response"))==r.get("critique_sha256"),"HLT_TEMPLATE_SCOPE")
+        axes=ctx["critique"]["response"]["assessments"]
+        require(keys(axes,REVIEW_AXES),"HLT_TEMPLATE_AXES")
+        return dict(schema=1,request_id=rid,revision=1,proposal_sha256=r["proposal_sha256"],
+            critique_sha256=r["critique_sha256"],proposal=plan(r["proposal_request_id"]),
+            responses={k:"" for k in REVIEW_AXES if axes[k]["status"]!="supported"})
+    if stage=="REASSESS":
+        require(keys(ctx,("record","revision")) and r.get("scope")=="FINAL_REVIEW_ONLY"
+            and type(ctx["revision"]) is dict and digest(ctx["revision"].get("response"))==r.get("revision_sha256"),"HLT_TEMPLATE_SCOPE")
+        return dict(schema=1,request_id=rid,revision_sha256=r["revision_sha256"],assessments=assessments(),conclusion="")
+    require(stage=="ANALYSIS" and keys(ctx,("record","receipt","review")) and type(r.get("public")) is dict,"HLT_TEMPLATE_SCOPE")
+    p=r["public"];observed=p.get("result")
+    require(p.get("scope")=="FIXED_SYNTHETIC_RESULT_ONLY" and type(p.get("market_member_reads")) is int
+        and p["market_member_reads"]==0 and p.get("holdout_evaluation")==p.get("proposal_scientific_evaluation")=="NOT_PERFORMED"
+        and type(observed) is dict and bool(observed) and all(type(v) is int for v in observed.values()),"HLT_TEMPLATE_SCOPE")
+    return dict(schema=1,request_id=digest(p),result_sha256=digest(observed),observed=observed,
+        interpretation="",limitations="",decision="stop",next_question="",next_method="",
+        next_expected_evidence="",next_stop_condition="",budget_minutes=0,max_tests=0)
+
+
+class SavedProjectBinding:
+    """Explicitly provision a finite HLT scope in the existing encrypted Store.
+    Pairing import is trusted initial setup only. No automatic new grants,
+    project roots, API keys, provider selection or permission enlargement.
+    The host must enforce exclusive installation/Scheduler and current auth.
+    """
+    def __init__(self,store,project,session_id):
+        require(type(project) is str and bool(project) and hexstr(session_id,32),"HLT_PROJECT")
+        self.store=store;self.project=project;self.sid=session_id
+        self.snapshot()
+
+    @classmethod
+    def provision(cls,store,project,pairing,*,issued,deadline,max_ticks,max_decisions,tokens,roles,approved):
+        require(approved is True and integer(issued,1,2**63-1) and integer(deadline,issued+1,issued+1800)
+            and integer(max_ticks,1,40) and integer(max_decisions,1,10) and integer(tokens,1,100000)
+            and keys(roles,STAGES),"HLT_SETUP")
+        from app.deepseek_provider import MODELS
+        for role in roles.values():
+            require(keys(role,("provider","model")) and role["provider"] in ("GPT","DeepSeek")
+                and type(role["model"]) is str and 0<len(role["model"])<=128
+                and (role["provider"]!="DeepSeek" or role["model"] in MODELS),"HLT_SETUP_MODEL")
+        cfg=dict(schema=1,project=project,session_id=pairing.session_id,pairing_id=pairing.pairing_id,
+            port=pairing.port,app=pairing.app,key=pairing.key.hex(),issued=issued,deadline=deadline,
+            max_ticks=max_ticks,max_decisions=max_decisions,tokens=tokens,roles=roles,revoked=False,run_id=None)
+        def action(s):
+            require(project in s.get("projects",{}),"HLT_PROJECT_MISSING")
+            rows=s.setdefault("hlt_project_bindings",{})
+            require(pairing.session_id not in rows and len(rows)<16
+                and not any(x["project"]==project and not x["revoked"] and issued<x["deadline"] for x in rows.values()),"HLT_SETUP_ALREADY_BOUND")
+            rows[pairing.session_id]=cfg
+        store.change(action)
+        return cls(store,project,pairing.session_id)
+
+    def snapshot(self):
+        s=self.store.read();r=s.get("hlt_project_bindings",{}).get(self.sid)
+        require(type(r) is dict and r.get("schema")==1 and r.get("project")==self.project
+            and r.get("session_id")==self.sid and self.project in s.get("projects",{})
+            and hexstr(r.get("key"),64) and hexstr(r.get("pairing_id"),32)
+            and integer(r.get("port"),1,65535) and r.get("app")=="Chappy-Trading-Lab"
+            and integer(r.get("issued"),1,2**63-1) and integer(r.get("deadline"),r["issued"]+1,r["issued"]+1800)
+            and integer(r.get("max_ticks"),1,40) and integer(r.get("max_decisions"),1,10)
+            and integer(r.get("tokens"),1,100000) and type(r.get("revoked")) is bool
+            and keys(r.get("roles"),STAGES) and (r.get("run_id") is None or hexstr(r["run_id"],32)),"HLT_BINDING_CHANGED")
+        return r
+
+    def active(self,now):
+        r=self.snapshot()
+        return type(now) is int and not r["revoked"] and r["issued"]<=now<r["deadline"]
+
+    def pairing(self):
+        r=self.snapshot()
+        return Pairing(r["port"],r["pairing_id"],r["session_id"],bytes.fromhex(r["key"]),r["app"])
+
+    def select(self,stage):
+        r=self.snapshot()["roles"][stage]
+        return r["provider"],r["model"]
+
+    def egress(self,name,model,request,now):
+        if not self.active(now):return False
+        if self.select(request["stage"])!=(name,model):return False
+        trading_lab_template(request)
+        return True
+
+    def revoke(self):
+        def action(s):
+            r=s["hlt_project_bindings"][self.sid]
+            require(r["project"]==self.project,"HLT_BINDING_CHANGED")
+            r["revoked"]=True
+        self.store.change(action)
+
+    def prepare(self,control,*,now,notify=lambda *_:None):
+        """Initial locally approved start or exact checkpoint reopen.
+        Any partial initial setup or ambiguous Runtime state stops, not resets.
+        """
+        from app.foundation_runtime import Runtime,Budget
+        r=self.snapshot();require(self.active(now),"HLT_AUTHORITY")
+        p=self.pairing()
+        if r["run_id"] is None:
+            require(self.sid not in self.store.read().get("hlt_sessions",{}),"HLT_SETUP_INCOMPLETE")
+            j=StoreJournal(self.store,p,self.project,create=True,max_ticks=r["max_ticks"])
+            b=Budget(turns=r["max_ticks"],requests=r["max_decisions"]+1,tools=r["max_ticks"],
+                seconds=r["deadline"]-now,tokens=r["tokens"],early_done=False,interval=0)
+            rt=Runtime(self.store,"hlt:"+self.sid,self.project,b,control,notify)
+            dj=DecisionJournal(j,rt,create=True,max_decisions=r["max_decisions"],deadline=r["deadline"])
+            def bind(s):
+                row=s["hlt_project_bindings"][self.sid]
+                require(row==r,"HLT_BINDING_CHANGED")
+                row["run_id"]=rt.id
+            self.store.change(bind)
+        else:
+            j=StoreJournal(self.store,p,self.project)
+            saved=self.store.read().get("runs",{}).get(r["run_id"])
+            require(type(saved) is dict and saved.get("project")==self.project and saved.get("conversation")=="hlt:"+self.sid
+                and saved.get("state") in ("stopped","paused","interrupted") and saved.get("phase")=="checkpoint","HLT_RUNTIME_CHECKPOINT")
+            rt=Runtime(self.store,"hlt:"+self.sid,self.project,Budget(**saved["budget"]),control,notify,run_id=r["run_id"])
+            dj=DecisionJournal(j,rt)
+        return j,rt,dj

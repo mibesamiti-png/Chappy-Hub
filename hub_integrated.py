@@ -27,5 +27,8 @@ def factory(root,vault,original):
 
 if __name__=="__main__":
     from dev_siwc_desktop import _main_foundation
-    with exclusive(Path(__file__).resolve().parent):
+    from app.integrated_update import recover
+    root=Path(__file__).resolve().parent
+    with exclusive(root):
+        recover(root)
         _main_foundation(factory)

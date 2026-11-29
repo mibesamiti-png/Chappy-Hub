@@ -1,5 +1,9 @@
 """Unified candidate entry: foundation scheduler + isolated DeepSeek conversations + collaboration workspace."""
 import asyncio
+import os
+import subprocess
+import sys
+import time
 import json
 import threading
 import tkinter as tk
@@ -14,6 +18,7 @@ from app.collaboration_ledger import Ledger,ReviewArchive
 from app.ai_collaboration import Participant,run_shared_review,stage_tools
 from app.siwc_desktop_core import live_turn
 from app.gpt_collaboration_provider import GPTProvider
+from app import integrated_update
 from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
 
@@ -31,6 +36,9 @@ class IntegratedApp(FoundationApp):
     def __init__(self,root,vault,history_vault,original_vault=None):
         self.original_vault=original_vault or history_vault
         self.lab_open=False
+        self.integrated_checking=False
+        self.integrated_release=None
+        self.integrated_result=None
         self.deepseek_key=None
         super().__init__(root,vault,history_vault)
         root.title("Chappy Hub — 統合開発候補")
@@ -207,6 +215,20 @@ class IntegratedApp(FoundationApp):
         was_busy=self.busy
         super().poll()
         if was_busy!=self.busy:self._sync_model_controls()
+        result=self.integrated_result
+        if result is not None:
+            self.integrated_result=None;self.integrated_checking=False
+            if isinstance(result,tuple):
+                self.integrated_release=result
+                old,m=result
+                self.status.set(f"統合版：現在 {old} / 最新 {m['revision']}")
+                self.refresh_update_view()
+                if (self.store.read().get("integrated_update_settings",{}).get("automatic") and
+                    m["revision"]>old and self.update_idle()):
+                    self.safe(lambda:self.install_update(automatic=True))
+            else:
+                self.status.set("統合版の更新確認に失敗。現在の版を利用できます")
+                self.refresh_update_view()
 
     def start(self,fn):
         if self.lab_open:raise ProtocolError("共同対話を閉じてください")
@@ -521,10 +543,89 @@ class IntegratedApp(FoundationApp):
         if self.lab_open:return
         return super().close()
 
+    def update_idle(self):
+        return (not self.busy and not self.scheduler.jobs and not self.lab_open and
+                not self.scheduler.updating and not any(isinstance(w,tk.Toplevel) and w.winfo_exists()
+                for w in self.root.winfo_children()))
+
     def auto_check(self):
-        # Foundation dev2 manifests must not overwrite this candidate.
-        return
-    def check_updates(self):self.updates_dialog()
+        cfg=self.store.read().get("integrated_update_settings",{})
+        interval=max(1,int(cfg.get("minutes",10)))*60
+        if cfg.get("automatic",False) and self.update_idle() and not self.integrated_checking:
+            if self.integrated_release and self.integrated_release[1]["revision"]>self.integrated_release[0]:
+                # Recheck if a previous confirmation is stale; helper also checks exact manifest hash.
+                self.safe(lambda:self.install_update(automatic=True))
+            elif time.time()-cfg.get("last_check",0)>=interval:
+                self.check_updates()
+        if not self.scheduler.updating:self.root.after(10000,self.auto_check)
+
+    def check_updates(self):
+        if self.integrated_checking or self.scheduler.updating:return
+        self.integrated_checking=True
+        self.integrated_release=None
+        self.status.set("統合版の最新版を確認中…")
+        self.store.change(lambda s:s.setdefault("integrated_update_settings",{}).__setitem__("last_check",time.time()))
+        def work():
+            try:self.integrated_result=integrated_update.check(ROOT)
+            except Exception:self.integrated_result="error"
+        threading.Thread(target=work,daemon=True).start()
+        self.refresh_update_view()
+
+    def refresh_update_view(self):
+        view=getattr(self,"integrated_update_view",None)
+        if not view or not view.winfo_exists():return
+        if self.integrated_checking:label="確認中…"
+        elif self.integrated_release:
+            old,m=self.integrated_release
+            label=f"現在：{old} / 最新：{m['revision']}\n"+m.get("notes","")
+        else:
+            p=ROOT/integrated_update.VERSION
+            label="現在："+(p.read_text().strip() if p.is_file() else "未導入")+" / 最新：未確認"
+        self.integrated_update_info.set(label)
+
     def updates_dialog(self):
-        messagebox.showinfo("統合候補の更新","統合候補は基盤版と別配布です。専用更新チャンネルが整うまで自動更新は無効です。")
-    def install_update(self,automatic=False):raise ProtocolError("統合候補の自動更新は未対応")
+        view=getattr(self,"integrated_update_view",None)
+        if view and view.winfo_exists():view.lift();return
+        d=tk.Toplevel(self.root);d.title("統合版専用の更新");d.geometry("660x370")
+        self.integrated_update_view=d
+        cfg=self.store.read().get("integrated_update_settings",{})
+        automatic=tk.BooleanVar(value=cfg.get("automatic",False));minutes=tk.StringVar(value=str(cfg.get("minutes",10)))
+        ttk.Label(d,text="統合版専用チャンネル（基盤版・公開版とは別）",padding=10).pack()
+        ttk.Checkbutton(d,text="自動更新を有効化（全タスク終了後に再起動）",variable=automatic).pack(anchor="w",padx=12)
+        ttk.Label(d,text="確認間隔（分）").pack(anchor="w",padx=12)
+        ttk.Entry(d,textvariable=minutes).pack(fill="x",padx=12)
+        def save():
+            n=int(minutes.get())
+            if not 1<=n<=10080:raise ProtocolError("確認間隔は1～10080分です")
+            self.store.change(lambda s:s.__setitem__("integrated_update_settings",
+                              {"automatic":automatic.get(),"minutes":n,"last_check":0}))
+            d.destroy()
+        ttk.Button(d,text="設定を保存",command=lambda:self.safe(save)).pack(anchor="w",padx=12,pady=6)
+        self.integrated_update_info=tk.StringVar()
+        ttk.Label(d,textvariable=self.integrated_update_info,wraplength=620,padding=12).pack(fill="both",expand=True)
+        self.refresh_update_view()
+        bar=ttk.Frame(d);bar.pack(fill="x",padx=12,pady=8)
+        ttk.Button(bar,text="最新版を今すぐ確認",command=lambda:self.safe(self.check_updates)).pack(side="left")
+        def install():
+            if self.integrated_checking:raise ProtocolError("更新確認中です")
+            d.destroy();self.install_update()
+        ttk.Button(bar,text="更新して再起動",command=lambda:self.safe(install)).pack(side="left",padx=6)
+
+    def install_update(self,automatic=False):
+        if not self.update_idle():raise ProtocolError("全タスク終了・設定画面を閉じてから更新してください")
+        if not self.integrated_release:raise ProtocolError("先に最新版を確認してください")
+        old,m=self.integrated_release
+        if m["revision"]<=old:
+            if not automatic:messagebox.showinfo("更新","最新版です")
+            return
+        if not automatic and not messagebox.askyesno("統合版更新",m.get("notes","")+
+               "\n固定コミット・SHA256検証・バックアップ後に更新して再起動します。"):return
+        self.scheduler.updating=True
+        try:
+            self.save_draft()
+            flags={"creationflags":subprocess.CREATE_NO_WINDOW} if os.name=="nt" else {}
+            subprocess.Popen([sys.executable,str(ROOT/"integrated_update_helper.py"),
+                             "--manifest-hash",m["manifest_hash"]],cwd=ROOT,**flags)
+        except Exception:
+            self.scheduler.updating=False;raise
+        self.token=None;self.root.destroy()

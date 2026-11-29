@@ -547,3 +547,74 @@ class JointDevelopmentTests(unittest.TestCase):
                     approve_request=approved)),"ok")
             self.assertEqual(seen[0]["input"][-1]["content"],"fixture")
             infer.assert_called_once()
+
+
+class IntegratedUpdateTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from app import integrated_update as update
+        self.update=update;self.tmp=TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name).resolve();(self.root/"app").mkdir()
+        self.old=b"old=1\\n".replace(b"\\n",b"\n");self.new=b"new=2\n"
+        for n in update.UPDATE_FILES:(self.root/n).write_bytes(self.old)
+        (self.root/update.VERSION).write_text("1\n")
+        (self.root/"foundation_version.txt").write_text("99\n")
+        self.manifest={"channel":update.CHANNEL,"revision":2,"commit":"a"*40,
+            "files":{n:hashlib.sha256(self.new).hexdigest() for n in update.UPDATE_FILES},"notes":"fixture"}
+        self.calls=[]
+    def reader(self,url,limit):
+        self.calls.append(url)
+        if url==self.update.MANIFEST_URL:return json.dumps(self.manifest).encode()
+        self.assertTrue(url.startswith(self.update.BASE+"a"*40+"/"))
+        return self.new
+    def test_integrated_update_and_no_downgrade(self):
+        u=self.update;old,m=u.check(self.root,self.reader);self.assertEqual(old,1)
+        self.assertTrue(u.apply(self.root,m["manifest_hash"],self.reader))
+        self.assertEqual((self.root/u.VERSION).read_text().strip(),"2")
+        self.assertEqual((self.root/"foundation_version.txt").read_text().strip(),"99")
+        self.assertFalse(u.apply(self.root,m["manifest_hash"],self.reader))
+        self.assertTrue((self.root/u.BACKUP).is_file())
+    def test_channel_bootstrap_and_missing_marker_rejected(self):
+        u=self.update
+        self.manifest["channel"]="chappy-work/foundation-20261129"
+        with self.assertRaises(ValueError):u.check(self.root,self.reader)
+        self.manifest["channel"]=u.CHANNEL
+        self.manifest["files"]["app/integrated_update.py"]="a"*64
+        with self.assertRaises(ValueError):u.check(self.root,self.reader)
+        del self.manifest["files"]["app/integrated_update.py"]
+        (self.root/u.VERSION).unlink()
+        with self.assertRaises(ValueError):u.check(self.root,self.reader)
+    def test_hash_and_manifest_change_fail_closed(self):
+        u=self.update;_,m=u.check(self.root,self.reader)
+        self.manifest["notes"]="different"
+        with self.assertRaises(ValueError):u.apply(self.root,m["manifest_hash"],self.reader)
+        self.manifest["files"][u.UPDATE_FILES[0]]="0"*64
+        _,m=u.check(self.root,self.reader)
+        with self.assertRaises(ValueError):u.apply(self.root,m["manifest_hash"],self.reader)
+        self.assertEqual((self.root/u.UPDATE_FILES[0]).read_bytes(),self.old)
+    def test_rollback_and_interrupted_recovery(self):
+        from hub_update_transaction import atomic_write
+        u=self.update;_,m=u.check(self.root,self.reader)
+        def fail(p,data):
+            atomic_write(p,data)
+            raise OSError("fixture")
+        with self.assertRaises(OSError):u.apply(self.root,m["manifest_hash"],self.reader,fail)
+        self.assertEqual((self.root/u.UPDATE_FILES[0]).read_bytes(),self.old)
+        def crash(p,data):
+            atomic_write(p,data)
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):u.apply(self.root,m["manifest_hash"],self.reader,crash)
+        self.assertTrue(u.recover(self.root))
+        self.assertEqual((self.root/u.UPDATE_FILES[0]).read_bytes(),self.old)
+    def test_package_channel_isolation(self):
+        from pathlib import Path
+        from zipfile import ZipFile
+        from build_integrated_package import build
+        p=Path(self.tmp.name)/"package.zip";build(p)
+        with ZipFile(p) as z:
+            self.assertIn("integrated_update_helper.py",z.namelist())
+            self.assertIn("integrated_version.txt",z.namelist())
+            self.assertNotIn("foundation_update_helper.py",z.namelist())
+            self.assertNotIn("foundation-update-manifest.json",z.namelist())

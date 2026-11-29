@@ -14,6 +14,23 @@ from app.foundation_store import Store
 ROOT=Path(__file__).resolve().parent
 
 class DesktopIntegrationTests(unittest.TestCase):
+    def test_evidence_is_read_only_and_excludes_auth_and_other_runs(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace
+        from copy import deepcopy
+        data={'hlt_project_bindings':{'s':{'run_id':'r','key':'KEY_SECRET','provider_identity':'AUTH_SECRET','revoked':True,'deadline':10}},
+              'runs':{'r':{'requests':1,'input_tokens':281,'output_tokens':158},'private':{'prompt':'PRIVATE_CHAT'}},
+              'hlt_decisions':{'s':{'decisions':[{'stage':'PLAN','answer':{'payload':{'kind':'no_proposal'}}}]}},
+              'hlt_sessions':{'s':{'ticks':[{'seq':2,'result':None}]}}}
+        before=deepcopy(data)
+        owner=SimpleNamespace(store=SimpleNamespace(read=lambda:deepcopy(data)))
+        evidence=DesktopLink(owner,h).evidence()
+        encoded=json.dumps(evidence)
+        for secret in ('KEY_SECRET','AUTH_SECRET','PRIVATE_CHAT'):self.assertNotIn(secret,encoded)
+        self.assertEqual(evidence[0]['runtime']['requests'],1)
+        self.assertIsNone(evidence[0]['ticks'][0]['result'])
+        self.assertEqual(data,before)
+
     def test_bundle_imports_without_separate_hlt_files_and_matches_sources(self):
         source=(ROOT/'app/integrated_ui.py').read_text(encoding='utf-8')
         tree=ast.parse(source)

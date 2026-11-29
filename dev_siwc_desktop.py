@@ -258,6 +258,14 @@ class App:
         self.start(work)
 
 def main():
+    from hub_launch import exclusive
+    from app.foundation_update import recover
+    from app.foundation_ui import FoundationApp
+    with exclusive(Path(__file__).resolve().parent):
+        recover(Path(__file__).resolve().parent)
+        return _main_foundation(FoundationApp)
+
+def _main_foundation(app_type):
     vault=WindowsVault()
     # One desktop process owns the credential file. Close legacy probes first.
     vault.path.parent.mkdir(parents=True,exist_ok=True)
@@ -268,6 +276,7 @@ def main():
         try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
         except OSError:raise SystemExit("すでにDirect GPT Labが起動しています。")
         history=WindowsVault();history.path=vault.path.parent/"conversations.dpapi"
-        root=tk.Tk();App(root,vault,history);root.mainloop()
+        root=tk.Tk();app_type(root,vault,history);root.mainloop()
 
 if __name__=="__main__":main()
+

@@ -15,10 +15,11 @@ KNOWN_ERRORS = {
 }
 
 
-def completed_response(stream, deadline, first_line=None):
+def completed_response(stream, deadline, first_line=None, on_delta=lambda _:None, stopped=lambda:False):
     """Parse complete SSE frames, preserving the final output for future tool replay."""
     parts, size = [], 0
     while True:
+        if stopped(): raise ProtocolError("stopped during stream; result not committed")
         if time.monotonic() >= deadline:
             raise ProtocolError("stream deadline exceeded")
         if first_line is not None:
@@ -45,6 +46,8 @@ def completed_response(stream, deadline, first_line=None):
                 raise ProtocolError("invalid SSE event")
             kind = event.get("type")
             response = event.get("response")
+            if kind == "response.output_text.delta" and isinstance(event.get("delta"),str):
+                on_delta(event["delta"])
             if kind == "response.completed":
                 if (not isinstance(response, dict) or response.get("status") != "completed"
                         or not isinstance(response.get("output"), list)):
@@ -88,9 +91,9 @@ def unexpected_response(stream):
     return "expected SSE response; HTTP=" + status + "; content_type=" + category + "; body=" + detail
 
 
-def parse_http_response(stream, deadline):
+def parse_http_response(stream, deadline, on_delta=lambda _:None, stopped=lambda:False):
     if stream.headers.get_content_type() == "text/event-stream":
-        return completed_response(stream, deadline)
+        return completed_response(stream, deadline, on_delta=on_delta, stopped=stopped)
     if stream.headers.get("Content-Type") is not None:
         raise ProtocolError(unexpected_response(stream))
     # A missing header is not proof of a failed stream. Inspect only the
@@ -103,7 +106,7 @@ def parse_http_response(stream, deadline):
     line = raw.lstrip()
     if raw.startswith((b"data:", b"event:", b":", b"id:", b"retry:")):
         try:
-            return completed_response(stream, deadline, first_line=raw)
+            return completed_response(stream, deadline, first_line=raw, on_delta=on_delta, stopped=stopped)
         except ProtocolError as exc:
             raise ProtocolError("missing Content-Type; body=sse_candidate; " + str(exc)) from None
     if line.startswith((b"{", b"[")):
@@ -129,7 +132,7 @@ def parse_http_response(stream, deadline):
     raise ProtocolError("missing Content-Type; body=" + detail)
 
 
-def infer_once(session, request):
+def infer_once(session, request, on_delta=lambda _:None, stopped=lambda:False):
     if time.time() >= session.expires_at or not has_plan_grant(session.scope):
         raise ProtocolError("session expired or permission missing")
     if (request.get("store") is not False or request.get("stream") is not True
@@ -147,9 +150,18 @@ def infer_once(session, request):
     })
     try:
         with build_opener(NoRedirect()).open(req, timeout=90) as stream:
-            return parse_http_response(stream, time.monotonic() + 180)
+            return parse_http_response(stream, time.monotonic() + 180,on_delta,stopped)
     except HTTPError as exc:
-        raise ProtocolError("Responses HTTP status %d" % exc.code) from None
+        code='unknown';shape='other'
+        try:
+            raw=exc.read(65537)
+            obj=json.loads(raw) if len(raw)<=65536 else None
+            if isinstance(obj,dict):
+                shape='error' if isinstance(obj.get('error'),dict) else 'detail' if 'detail' in obj else 'object'
+                candidate=obj.get('error',{}).get('code') if shape=='error' else None
+                if isinstance(candidate,str) and candidate in KNOWN_ERRORS:code=candidate
+        except (ValueError,OSError):pass
+        raise ProtocolError("Responses HTTP status %d; shape=%s; code=%s" % (exc.code,shape,code)) from None
     except (URLError, OSError):
         raise ProtocolError("Responses transport interrupted") from None
 
@@ -167,3 +179,4 @@ def answer_text(response):
             if content.get("type") == "output_text" and isinstance(content.get("text"), str):
                 pieces.append(content["text"])
     return "".join(pieces)
+

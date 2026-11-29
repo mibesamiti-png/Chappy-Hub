@@ -1,0 +1,171 @@
+"""Finite budgets, durable checkpoints and a project-exclusive thread scheduler."""
+from dataclasses import dataclass, asdict
+from datetime import datetime, timezone
+import threading
+import time
+import uuid
+from app.siwc_protocol import ProtocolError
+from app.foundation_projects import project_lock
+
+@dataclass
+class Budget:
+    turns: int = 3
+    requests: int = 12
+    seconds: float = 600
+    tokens: int = 100000
+    tools: int = 30
+    interval: float = 1
+    continuation: str = '承認済みの作業を続けてください。完了した作業を繰り返さず、完了時は [DONE] で終了してください。'
+    early_done: bool = True
+    end_text: str = ''
+    objective_path: str = ''
+    objective_sha256: str = ''
+
+    def validate(self):
+        for name,limit in [('turns',10000),('requests',40000),('tokens',100000000),('tools',100000)]:
+            value=getattr(self,name)
+            if type(value)is not int or not 1<=value<=limit:raise ProtocolError('予算の値が不正です: '+name)
+        if not 1<=self.seconds<=604800 or not 0<=self.interval<=3600:raise ProtocolError('実行時間・間隔が不正です')
+        if not self.continuation.strip() or len(self.continuation)>30000:raise ProtocolError('継続メッセージが不正です')
+        if self.objective_path:
+            import re
+            if not re.fullmatch('[0-9a-f]{64}',self.objective_sha256):raise ProtocolError('完了条件のSHA256が不正です')
+
+class Control:
+    def __init__(self):
+        self.stop=threading.Event();self.pause=threading.Event()
+
+    def wait(self):
+        while self.pause.is_set() and not self.stop.wait(.1):pass
+        if self.stop.is_set():raise ProtocolError('ユーザーが停止しました')
+
+class Runtime:
+    def __init__(self, store, cid, project, budget, control, notify=lambda *_:None, run_id=None):
+        budget.validate()
+        self.store=store;self.cid=cid;self.project=project;self.budget=budget;self.control=control;self.notify=notify
+        self.id=run_id or uuid.uuid4().hex
+        self.started=None
+        self.data={'id':self.id,'conversation':cid,'project':project,'budget':asdict(budget),'turns':0,'requests':0,
+                   'input_tokens':0,'output_tokens':0,'usage_missing':0,'tools':0,'seconds':0,'state':'queued',
+                   'phase':'checkpoint','last_answer':'','error':'','log':[], 'day':datetime.now(timezone.utc).astimezone().date().isoformat()}
+        if run_id:
+            self.data=store.read()['runs'][run_id]
+            if self.data['state'] not in ('stopped','paused','interrupted'):raise ProtocolError('この実行は再開できません')
+            if self.data['phase']!='checkpoint':raise ProtocolError('処理結果が不確定です。ファイルと履歴を確認し、新規実行してください')
+            self.budget=Budget(**self.data['budget'])
+        self.base_seconds=self.data['seconds']
+        self.save()
+
+    def save(self):
+        if self.started is not None:self.data['seconds']=self.base_seconds+time.monotonic()-self.started
+        self.store.change(lambda s:s.setdefault('runs',{}).__setitem__(self.id,dict(self.data)))
+        self.notify('run',self.id)
+
+    def state(self, state):
+        self.data['state']=state
+        self.data['log']=(self.data['log']+[{'at':time.time(),'state':state,'turns':self.data['turns']}])[-1000:]
+        self.save()
+
+    def check(self):
+        self.control.wait()
+        elapsed=self.base_seconds+(time.monotonic()-self.started if self.started else 0)
+        b=self.budget;d=self.data
+        if elapsed>=b.seconds:raise ProtocolError('実行時間の上限です')
+        if d['requests']>=b.requests:raise ProtocolError('リクエスト数の上限です')
+        if d['input_tokens']+d['output_tokens']>=b.tokens:raise ProtocolError('APIが返したトークン数が上限に到達しました')
+        if d['usage_missing']:raise ProtocolError('API利用量が不明なため、次のリクエストを停止しました')
+
+    def before_request(self):
+        self.check()
+        self.data['requests']+=1
+        self.data['phase']='request_in_flight'
+        self.save()
+
+    def on_response(self,response):
+        usage=response.get('usage')
+        if not isinstance(usage,dict) or any(type(usage.get(k))is not int or usage[k]<0 for k in ('input_tokens','output_tokens')):
+            self.data['usage_missing']+=1
+        else:
+            self.data['input_tokens']+=usage['input_tokens'];self.data['output_tokens']+=usage['output_tokens']
+        self.data['phase']='response_received';self.save()
+
+    def on_tool(self):
+        if self.data['tools']>=self.budget.tools:raise ProtocolError('ツール回数の上限です')
+        self.check();self.data['tools']+=1;self.data['phase']='tool_in_flight';self.save()
+
+    def run(self,prompt,execute,commit,objective=None):
+        self.started=time.monotonic()
+        self.state('running')
+        current=self.budget.continuation if self.data['turns'] else prompt
+        try:
+            while self.data['turns']<self.budget.turns:
+                self.check()
+                answer=execute(current,self)
+                commit(current,answer)
+                self.data['turns']+=1;self.data['last_answer']=answer;self.data['phase']='checkpoint';self.save()
+                if objective and objective():self.state('completed');return
+                if not objective and ((self.budget.early_done and answer.rstrip().endswith('[DONE]')) or (self.budget.end_text and self.budget.end_text in answer)):
+                    self.state('completed');return
+                if self.data['turns']>=self.budget.turns:break
+                if self.control.stop.wait(self.budget.interval):break
+                current=self.budget.continuation
+            self.state('stopped' if self.control.stop.is_set() else 'budget_reached')
+        except Exception as exc:
+            # Only reviewed checkpoints may resume. No automatic replay of ambiguous tool effects.
+            self.data['error']=str(exc) if isinstance(exc,ProtocolError) else 'ローカル処理エラー'
+            self.state('stopped' if self.control.stop.is_set() and self.data['phase']=='checkpoint' else 'needs_review')
+            raise
+
+class Scheduler:
+    def __init__(self, concurrency=1, notify=lambda *_:None):
+        self.limit=concurrency;self.notify=notify;self.jobs={};self.pending=[];self.active={};self.lock=threading.RLock()
+        self.updating=False
+
+    def set_limit(self,value):
+        if type(value)is not int or not 1<=value<=8:raise ProtocolError('同時実行数は1～8です')
+        with self.lock:self.limit=value;self._pump()
+
+    def submit(self,runtime,fn,root=None):
+        with self.lock:
+            if self.updating:raise ProtocolError('更新中です')
+            if any(j[0].cid==runtime.cid for j in self.jobs.values()):raise ProtocolError('この会話は実行中です')
+            self.jobs[runtime.id]=(runtime,fn,root);self.pending.append(runtime.id);self._pump()
+
+    def _pump(self):
+        for rid in list(self.pending):
+            if len(self.active)>=self.limit:return
+            runtime,fn,root=self.jobs[rid]
+            lock=None
+            if root and any(r==root for r in self.active.values()):continue
+            self.pending.remove(rid);self.active[rid]=root
+            def work(rid=rid,runtime=runtime,fn=fn,lock=lock):
+                try:
+                    if lock:
+                        with lock:fn()
+                    else:fn()
+                except Exception as exc:
+                    self.notify('error',str(exc) if isinstance(exc,ProtocolError) else 'ローカル処理エラー')
+                finally:
+                    with self.lock:
+                        self.active.pop(rid,None);self.jobs.pop(rid,None);self._pump()
+            threading.Thread(target=work,daemon=True).start()
+
+    def stop(self,rid=None):
+        with self.lock:
+            for key,(r,_,_) in list(self.jobs.items()):
+                if rid is None or rid==key:
+                    r.control.stop.set()
+                    if key in self.pending:
+                        self.pending.remove(key);r.state('stopped');self.jobs.pop(key)
+
+    def pause(self,rid):
+        with self.lock:
+            r=self.jobs[rid][0]
+            if r.control.pause.is_set():r.control.pause.clear();r.state('running')
+            else:r.control.pause.set();r.state('paused')
+
+def recover_runs(store):
+    def action(s):
+        for run in s.get('runs',{}).values():
+            if run['state'] in ('queued','running','paused'):run['state']='interrupted'
+    store.change(action)

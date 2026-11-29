@@ -222,3 +222,65 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(j.reconcile(self.client(j)),"NOT_FOUND")
         with self.assertRaises(HLTError):j.next_seq()
         self.assertEqual(self.lab.ticks,0)
+
+
+class ControllerTests(unittest.TestCase):
+    setUp=JournalTests.setUp
+    client=JournalTests.client
+    def make_runtime(self,max_decisions=2,max_ticks=4):
+        from app.foundation_runtime import Runtime,Budget,Control
+        from app.hlt_local import DecisionJournal
+        rt=Runtime(self.j.store,"hlt-fixture","fixture",
+            Budget(turns=max_ticks,requests=max_decisions+1,tools=max_ticks,seconds=90,
+                   early_done=False,interval=0),Control())
+        dj=DecisionJournal(self.j,rt,create=True,max_decisions=max_decisions,deadline=NOW+90)
+        return rt,dj
+    def test_finite_runtime_decision_accounting(self):
+        from app.hlt_local import run_finite_controller
+        rt,dj=self.make_runtime();calls=[]
+        original=self.lab.exchange
+        def exchange(port,raw):
+            req=verify(raw,KEY,REQ_KEYS)
+            if req["op"]=="tick" and req["seq"]==3:
+                self.lab.ticks+=1
+                result=dict(state="COMPLETE",completed_cycles=2,reason="FINITE_CYCLE_BUDGET",scope=SCOPE,
+                    computation="SHARED_FIXED_FIXTURE_ONLY",scientific_evaluation="NOT_PERFORMED",
+                    independent_review="UNVERIFIED",research_access="LOCKED",holdout="LOCKED")
+                self.lab.receipts[3]=(digest(req),result)
+                return reply(req,result)
+            return original(port,raw)
+        c=Client(self.pair,allowed=lambda _:True,record_intent=self.j.record_intent,
+            record_receipt=self.j.record_receipt,transport=exchange,now=lambda:NOW)
+        def decide(q,r):
+            calls.append(q["request_sha256"]);r.before_request()
+            r.on_response({"usage":{"input_tokens":7,"output_tokens":3}})
+            return {"fixture":"ok"}
+        result=run_finite_controller(c,self.j,dj,rt,now=lambda:NOW,allowed=lambda:True,
+            egress=lambda q:q["context"]=={"fixture":"artificial"},decide=decide)
+        self.assertEqual(result["state"],"COMPLETE");self.assertEqual(len(calls),1)
+        self.assertEqual(rt.data["requests"],1);self.assertEqual(rt.data["tools"],3)
+        self.assertEqual(rt.data["input_tokens"],7);self.assertEqual(rt.data["state"],"completed")
+        self.assertEqual(len(dj.snapshot()["decisions"]),1)
+    def test_decision_reuse_and_changed_context_refusal(self):
+        from app.hlt_local import DecisionJournal
+        rt,dj=self.make_runtime();q=self.client(self.j).call("tick",{"response":None},seq=1)["request"];calls=[]
+        def decide(q,r):
+            calls.append(1);r.before_request();r.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+            return {"fixture":"ok"}
+        kw=dict(allowed=lambda _:True,now=lambda:NOW,decide=decide)
+        a=dj.resolve(q,**kw)
+        reopened=DecisionJournal(self.j,rt)
+        self.assertEqual(reopened.resolve(q,**kw),a);self.assertEqual(calls,[1])
+        changed=dict(q,context={"fixture":"changed"},request_sha256=digest({"fixture":"changed"}))
+        with self.assertRaises(HLTError):reopened.resolve(changed,**kw)
+        with self.assertRaises(HLTError):reopened.resolve(q,**dict(kw,allowed=lambda _:False))
+        with self.assertRaises(HLTError):reopened.clock(NOW-1)
+    def test_uncertain_model_never_replayed(self):
+        from app.hlt_local import DecisionJournal
+        rt,dj=self.make_runtime();q=self.client(self.j).call("tick",{"response":None},seq=1)["request"];calls=[]
+        def fail(q,r):
+            calls.append(1);r.before_request();raise HLTError("FIXTURE_UNKNOWN")
+        kw=dict(allowed=lambda _:True,now=lambda:NOW,decide=fail)
+        with self.assertRaises(HLTError):dj.resolve(q,**kw)
+        with self.assertRaises(HLTError):DecisionJournal(self.j,rt).resolve(q,**kw)
+        self.assertEqual(calls,[1]);self.assertEqual(rt.data["requests"],1)

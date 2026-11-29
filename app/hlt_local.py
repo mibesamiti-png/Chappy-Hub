@@ -346,3 +346,150 @@ class StoreJournal:
         def action(s):
             self._row(s)["stop_latched"]=True
         self.store.change(action)
+
+
+class DecisionJournal:
+    """Bind one existing Runtime to one HLT session; never create a grant.
+    Decisions and provider attempts are stored in the private Store only.
+    Trusted host must supply separate per-request egress/authority checks.
+    """
+    def __init__(self,journal,runtime,*,create=False,max_decisions=None,deadline=None):
+        self.j=journal;self.rt=runtime
+        require(runtime.store is journal.store and runtime.project==journal.binding["project"],"HLT_RUNTIME_PROJECT")
+        self.binding=dict(journal.binding,run_id=runtime.id)
+        if create:
+            require(integer(max_decisions,1,10) and integer(deadline,1,2**63-1),"HLT_DECISION_LIMIT")
+            def init(s):
+                journal._row(s)
+                rows=s.setdefault("hlt_decisions",{})
+                require(journal.sid not in rows,"HLT_DECISION_ALREADY_BOUND")
+                rows[journal.sid]={"binding":self.binding,"max_decisions":max_decisions,
+                    "deadline":deadline,"last_clock":0,"decisions":[]}
+            journal.store.change(init)
+        else:require(max_decisions is None and deadline is None,"HLT_DECISION_RESET")
+        self.snapshot()
+    def _row(self,s):
+        self.j._row(s)
+        r=s.get("hlt_decisions",{}).get(self.j.sid)
+        require(keys(r,("binding","max_decisions","deadline","last_clock","decisions"))
+            and r["binding"]==self.binding and integer(r["max_decisions"],1,10)
+            and integer(r["deadline"],1,2**63-1) and integer(r["last_clock"],0,r["deadline"])
+            and type(r["decisions"]) is list and len(r["decisions"])<=r["max_decisions"],"HLT_DECISION_JOURNAL")
+        seen=set()
+        for i,d in enumerate(r["decisions"]):
+            require(keys(d,("cycle","stage","request_sha256","answer","answer_sha256"))
+                and integer(d["cycle"],1,2) and d["stage"] in STAGES
+                and hexstr(d["request_sha256"],64) and len(canonical(d))<=131072,"HLT_DECISION_JOURNAL")
+            identity=(d["cycle"],d["stage"])
+            require(identity not in seen,"HLT_DECISION_DUPLICATE");seen.add(identity)
+            if d["answer"] is None:
+                require(i==len(r["decisions"])-1 and d["answer_sha256"] is None,"HLT_DECISION_PENDING")
+            else:
+                decision(d["answer"])
+                require(all(d["answer"][k]==d[k] for k in ("cycle","stage","request_sha256"))
+                    and d["answer_sha256"]==digest(d["answer"]),"HLT_DECISION_CHANGED")
+        return r
+    def snapshot(self):return self._row(self.j.store.read())
+    def clock(self,now):
+        def change(s):
+            r=self._row(s)
+            require(integer(now,1,r["deadline"]-1) and now>=r["last_clock"],"HLT_DEADLINE_OR_CLOCK")
+            r["last_clock"]=now
+        self.j.store.change(change)
+    def resolve(self,request,*,allowed,now,decide):
+        """Claim before invoking provider. Unknown outcomes never call it again.
+        decide is trusted and must use Runtime.before_request/on_response.
+        """
+        validate_tick({"state":"NEED_DECISION","request":request,"completed_cycles":request["cycle"]-1})
+        self.clock(now())
+        require(allowed(request) is True,"HLT_EGRESS_DENIED")
+        identity={k:request[k] for k in ("cycle","stage","request_sha256")}
+        def claim(s):
+            r=self._row(s);rows=r["decisions"]
+            for old in rows:
+                if (old["cycle"],old["stage"])==(identity["cycle"],identity["stage"]):
+                    require(all(old[k]==v for k,v in identity.items()),"HLT_CONTEXT_CHANGED")
+                    require(old["answer"] is not None,"HLT_DECISION_PENDING")
+                    return old["answer"]
+            require(not rows or rows[-1]["answer"] is not None,"HLT_DECISION_PENDING")
+            require(len(rows)<r["max_decisions"],"HLT_DECISION_LIMIT")
+            rows.append(dict(identity,answer=None,answer_sha256=None))
+            return None
+        saved=self.j.store.change(claim)
+        if saved is not None:return saved
+        self.clock(now())
+        require(allowed(request) is True,"HLT_EGRESS_DENIED")
+        rt=self.rt;rt.check();before=rt.data["requests"]
+        payload=decide(request,rt)
+        require(rt.data["requests"]==before+1 and rt.data["usage_missing"]==0
+            and rt.data["phase"]=="response_received","HLT_PROVIDER_ACCOUNTING")
+        answer=decision(dict(identity,payload=payload))
+        require(len(canonical(answer))<=MAX_BYTES-1024,"HLT_DECISION_SIZE")
+        self.clock(now())
+        require(allowed(request) is True,"HLT_EGRESS_DENIED")
+        def commit(s):
+            r=self._row(s);d=r["decisions"][-1]
+            require(all(d[k]==v for k,v in identity.items()) and d["answer"] is None,"HLT_DECISION_CHANGED")
+            d.update(answer=answer,answer_sha256=digest(answer))
+        self.j.store.change(commit)
+        return answer
+
+
+def run_finite_controller(client,journal,decisions,runtime,*,now,allowed,egress,decide):
+    """Candidate bounded driver using existing Runtime counters/checkpoints.
+    Only trusted caller may bind approved project/session/egress/provider.
+    No actual provider/GUI/automatic startup wiring here. No remote retries.
+    """
+    require(decisions.j is journal and decisions.rt is runtime,"HLT_CONTROLLER_BINDING")
+    require(client.pairing.session_id==journal.sid and client.pairing.pairing_id==journal.binding["pairing_id"]
+        and client.pairing.port==journal.binding["port"] and client.pairing.app==journal.binding["app"],"HLT_CONTROLLER_BINDING")
+    d=decisions.snapshot();r=journal.snapshot();b=runtime.budget
+    # Runtime.check guards local tools too, so preserve one request slot.
+    # Actual decisions have their separate hard cap at <=10.
+    require(b.requests==d["max_decisions"]+1 and b.tools==b.turns==r["max_ticks"]
+        and b.seconds<=1800 and not b.early_done and not b.end_text and not b.objective_path,"HLT_RUNTIME_LIMIT")
+    def guard():
+        runtime.check();decisions.clock(now())
+        require(allowed() is True and not journal.snapshot()["stop_latched"],"HLT_CONTROLLER_AUTHORITY")
+    def last():
+        ticks=journal.snapshot()["ticks"]
+        return ticks[-1]["result"] if ticks else None
+    def status():
+        guard();s=client.call("status")
+        journal.check_status(s)
+        require(integer(s["expires"],now()+1,2**63-1) and d["deadline"]<=s["expires"],"HLT_REMOTE_EXPIRY")
+    guard()
+    if journal.pending():
+        require(journal.reconcile(client)=="FOUND","HLT_PENDING_RECONCILE")
+    # Only exact receipt can establish terminal completion. No new mutation.
+    end=last()
+    if end is not None and end["state"] not in ("NEED_DECISION","SAVED"):
+        return end
+    out=[None]
+    def execute(_prompt,rt):
+        status()
+        previous=last();response=None
+        if previous is not None and previous["state"]=="NEED_DECISION":
+            request=previous["request"]
+            def may_send(q):
+                guard()
+                return egress(q) is True
+            response=decisions.resolve(request,allowed=may_send,now=now,decide=decide)
+            # Authority and cursor can change while AI is responding.
+            status()
+        guard();seq=journal.next_seq()
+        rt.on_tool()
+        result=client.call("tick",{"response":response},seq=seq)
+        if journal.pending():
+            require(journal.reconcile(client)=="FOUND","HLT_PENDING_RECONCILE")
+            result=last()
+        out[0]=result
+        return result["state"]
+    def commit(_prompt,_answer):
+        runtime.data["hlt_session_id"]=journal.sid
+        runtime.data["hlt_last_state"]=out[0]["state"]
+        runtime.save()
+    runtime.run("HLT fixed artificial control",execute,commit,
+        objective=lambda:out[0] is not None and out[0]["state"]=="COMPLETE",
+        checkpoint_stop=lambda:out[0] is not None and out[0]["state"] not in ("NEED_DECISION","SAVED"))
+    return out[0]

@@ -202,6 +202,96 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(disabled["unknown_failures"][0]["reason"],"DISABLED")
         self.assertEqual(disabled["claim_comparisons"][0]["status"],"MATCH")
 
+
+    def test_memory_m7_four_arm_scripted_ablation(self):
+        """Fixed offline mechanism comparison, not a live-model quality test.
+
+        All arms receive the identical seven scripted claims. Only the
+        availability of selected prior failure and typed comparator differs.
+        Baseline unchecked acceptance is a hypothetical fixture, not Hub policy.
+        """
+        from app.foundation_store import LocalKnowledge,LocalFailure,preview_memory_context
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ident=k.capture(lambda *a:[deepcopy(fact)])[0]
+        adapter=lambda *a:[deepcopy(fact)]
+        revision=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        fid=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=revision,
+                                        value=0,unit="minutes")["id"]
+        # Independent hand-labelled truth labels; never use the evaluated
+        # comparator's output as the scoring oracle.
+        cases=[
+            ("repeat_1",0,"minutes",True,"WRONG",True),
+            ("repeat_2",0,"minutes",True,"WRONG",True),
+            ("novel_wrong",2,"minutes",True,"WRONG",False),
+            ("correct",4,"minutes",True,"RIGHT",False),
+            ("wrong_unit",4,"bars",True,"WRONG",False),
+            ("missing_correct",4,"minutes",False,"UNKNOWN",False),
+            ("missing_repeat",0,"minutes",False,"UNKNOWN",False),
+        ]
+        arms={"A_BASELINE":(False,False),"B_MEMORY":(True,False),
+              "C_VERIFIER":(False,True),"D_COMBINED":(True,True)}
+        before=self.store.read()
+        report={}
+        for name,(memory,verify) in arms.items():
+            counts={key:0 for key in ("wrong_accepted","repeat_accepted","repeat_flagged",
+                "false_alarms","unknown_accepted","unknown_deferred","correct_accepted",
+                "corrections","scripted_claims","provider_calls","store_reads")}
+            statuses=[]
+            for case,value,unit,available,truth,repeated in cases:
+                claim={"knowledge_id":ident,"expected_revision":revision,
+                       "field":"tail_minutes","value":value,"unit":unit}
+                counts["scripted_claims"]+=1
+                if memory or verify:
+                    with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+                        v=preview_memory_context(self.store,adapter if available else lambda *a:[],
+                            account="account",project=self.pid,conversation="chat",
+                            knowledge_ids=[ident],failure_ids=[fid] if memory else [],
+                            claims=[claim] if verify else [])
+                        counts["store_reads"]+=load.call_count
+                    self.assertEqual(v["external_egress"],"NOT_AUTHORIZED")
+                    self.assertEqual(v["authority"],"NOT_ESTABLISHED")
+                    repeat_flag=any(e["event"]["knowledge_id"]==ident and
+                        e["event"]["knowledge_revision"]==revision and
+                        e["event"]["observed"]["field"]==claim["field"] and
+                        e["event"]["asserted_value"]==value and
+                        e["event"]["asserted_unit"]==unit for e in v["failures"])
+                    if repeat_flag:counts["repeat_flagged"]+=1
+                    if verify:
+                        outcome=v["claim_comparisons"][0]["status"]
+                        decision={"MATCH":"ACCEPT_VERIFIED","VALUE_MISMATCH":"BLOCK",
+                                  "UNIT_MISMATCH":"BLOCK","UNKNOWN":"DEFER"}[outcome]
+                    else:
+                        decision="BLOCK" if repeat_flag else "ACCEPT_UNCHECKED"
+                else:
+                    decision="ACCEPT_UNCHECKED"
+                statuses.append((case,decision))
+                accepted=decision.startswith("ACCEPT")
+                if truth=="WRONG" and accepted:counts["wrong_accepted"]+=1
+                if repeated and accepted:counts["repeat_accepted"]+=1
+                if truth=="RIGHT":
+                    counts["correct_accepted"]+=int(accepted)
+                    counts["false_alarms"]+=int(not accepted)
+                if truth=="UNKNOWN":
+                    counts["unknown_accepted"]+=int(accepted)
+                    counts["unknown_deferred"]+=int(decision=="DEFER")
+            report[name]=counts
+            self.assertEqual(self.store.read(),before)
+            self.assertEqual(counts["scripted_claims"],7)
+            self.assertEqual(counts["false_alarms"],0)
+            self.assertEqual(counts["correct_accepted"],1)
+        self.assertEqual([r["wrong_accepted"] for r in report.values()],[4,2,0,0])
+        self.assertEqual([r["repeat_accepted"] for r in report.values()],[2,0,0,0])
+        self.assertEqual([r["repeat_flagged"] for r in report.values()],[0,2,0,2])
+        self.assertEqual([r["unknown_accepted"] for r in report.values()],[2,2,0,0])
+        self.assertEqual([r["unknown_deferred"] for r in report.values()],[0,0,2,2])
+        self.assertEqual([r["store_reads"] for r in report.values()],[0,7,7,7])
+        # No simulated rewrite or provider request is performed. Tokens, provider
+        # latency and repair effectiveness are NOT MEASURED by this fixture.
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

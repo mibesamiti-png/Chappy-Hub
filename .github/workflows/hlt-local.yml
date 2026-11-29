@@ -1,0 +1,20 @@
+name: HLT local connection candidate
+on:
+  push:
+    branches: ['chappy-work/hlt-local-connection-20261129']
+permissions:
+  contents: read
+jobs:
+  hlt:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest -v dev_hlt_local_test

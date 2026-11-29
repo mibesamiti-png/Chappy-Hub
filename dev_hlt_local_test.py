@@ -1,0 +1,134 @@
+"""HLT synthetic transport tests. No actual Lab, accounts, grants or market data."""
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler,HTTPServer
+from pathlib import Path
+from app.hlt_local import (Client,Pairing,HLTError,OPS,SCOPE,REQ_KEYS,sign,verify,digest,canonical,
+                           validate_request,validate_response,strict_json,validate_tick)
+
+KEY=b"x"*32
+PAIR="a"*32
+SESSION="b"*32
+NOW=1700000000
+
+def reply(req,body):
+    return sign(dict(v=1,kind="response",pairing_id=PAIR,session_id=SESSION,
+        request_id=req["request_id"],request_sha256=digest(req),op=req["op"],seq=req["seq"],body=body),KEY)
+
+class MockLab:
+    """Testing stub, not production host. No real calculations or API."""
+    def __init__(self):
+        self.receipts={};self.ticks=0;self.calls=0;self.active=True;self.drop=False
+    def exchange(self,port,raw):
+        self.calls+=1
+        req=validate_request(verify(raw,KEY,REQ_KEYS),PAIR,SESSION,NOW)
+        op=req["op"];seq=req["seq"]
+        if op=="status":
+            last=None if not self.receipts else {"seq":self.ticks,"request_sha256":self.receipts[self.ticks][0]}
+            body=dict(state="WAITING" if self.active else "STOPPED",app="Chappy-Trading-Lab",app_version="mock",
+                      capabilities=list(OPS),scope=SCOPE,authorized=self.active,expires=NOW+100,
+                      max_ticks=40,next_seq=self.ticks+1,completed_cycles=0,last_receipt=last,reason=None,
+                      research_access="LOCKED",holdout="LOCKED")
+        elif op=="tick":
+            if not self.active or seq!=self.ticks+1:raise HLTError("MOCK_REFUSED")
+            self.ticks+=1
+            if req["body"]["response"] is None:
+                context={"fixture":"artificial"}
+                body=dict(state="NEED_DECISION",request=dict(cycle=1,stage="PLAN",context=context,
+                    request_sha256=digest(context)),completed_cycles=0)
+            else:
+                body=dict(state="SAVED",cycle=1,stage="PLAN",completed_cycles=0)
+            self.receipts[seq]=(digest(req),body)
+            if self.drop:raise HLTError("HLT_TRANSPORT_UNCERTAIN")
+        elif op=="receipt":
+            b=req["body"];saved=self.receipts.get(b["seq"])
+            body=dict(state="NOT_FOUND",**b)
+            if saved and saved[0]==b["request_sha256"]:
+                body=dict(state="FOUND",**b,result=saved[1])
+        else:
+            self.active=False;body=dict(state="STOPPED",reason="USER_STOP")
+        return reply(req,body)
+
+class HLTTests(unittest.TestCase):
+    def setUp(self):
+        self.lab=MockLab();self.intents={};self.receipts={};self.allowed=True
+        self.client=self.make_client()
+    def intent(self,seq,d):
+        if seq in self.intents:return False
+        self.intents[seq]=d;return True
+    def receipt(self,seq,d,value):
+        if self.intents.get(seq)!=d:return False
+        self.receipts[seq]=value;return True
+    def make_client(self,**kw):
+        args=dict(allowed=lambda _:self.allowed,record_intent=self.intent,record_receipt=self.receipt,
+                  transport=self.lab.exchange,now=lambda:NOW)
+        args.update(kw)
+        return Client(Pairing(12345,PAIR,SESSION,KEY),**args)
+    def test_shared_fixture_and_authentication(self):
+        fixture=json.loads((Path(__file__).parent/"fixtures/hlt_local_v1.json").read_text())
+        self.assertEqual(digest(fixture["canonical_vector"]["value"]),fixture["canonical_vector"]["sha256"])
+        req=fixture["request"]
+        self.assertEqual(validate_request(verify(sign(req,KEY),KEY,REQ_KEYS),PAIR,SESSION,NOW),req)
+        with self.assertRaises(HLTError):verify(sign(req,KEY),b"z"*32,REQ_KEYS)
+        with self.assertRaises(HLTError):validate_request(req,PAIR,SESSION,NOW+61)
+        with self.assertRaises(HLTError):validate_request(dict(req,seq=True),PAIR,SESSION,NOW)
+        for raw in (b'{"x":1,"x":2}',b'{"x":NaN}',b'{"x":1e999}',b"[]",b" "*65537):
+            with self.assertRaises(HLTError):strict_json(raw)
+        self.assertNotIn(repr(KEY),repr(Pairing(12345,PAIR,SESSION,KEY)))
+    def test_finite_roundtrip_status_decision_receipt_stop(self):
+        self.assertTrue(self.client.call("status")["authorized"])
+        self.assertEqual(self.lab.ticks,0)
+        need=self.client.call("tick",{"response":None},seq=1)["request"]
+        value=dict(cycle=need["cycle"],stage=need["stage"],request_sha256=need["request_sha256"],payload={"fixture":"ok"})
+        self.assertEqual(self.client.call("tick",{"response":value},seq=2)["state"],"SAVED")
+        self.assertEqual(self.client.call("receipt",{"seq":2,"request_sha256":self.intents[2]})["result"],self.receipts[2])
+        self.assertEqual(self.lab.ticks,2)
+        self.assertEqual(self.client.call("stop")["state"],"STOPPED")
+        self.assertFalse(self.client.call("status")["authorized"])
+    def test_uncertain_reply_no_retry_read_only_reconciliation(self):
+        self.lab.drop=True
+        with self.assertRaises(HLTError):self.client.call("tick",{"response":None},seq=1)
+        self.assertEqual((self.lab.calls,self.lab.ticks),(1,1));self.assertNotIn(1,self.receipts)
+        with self.assertRaises(HLTError):self.client.call("tick",{"response":None},seq=1)
+        self.assertEqual(self.lab.calls,1)
+        result=self.client.call("receipt",{"seq":1,"request_sha256":self.intents[1]})
+        self.assertEqual(result["state"],"FOUND");self.assertEqual(self.lab.ticks,1)
+    def test_denied_or_stale_authority_and_bad_context(self):
+        self.allowed=False
+        with self.assertRaises(HLTError):self.client.call("tick",{"response":None},seq=1)
+        self.assertEqual(self.lab.calls,0)
+        self.allowed=True
+        def transport(port,raw):
+            req=verify(raw,KEY,REQ_KEYS)
+            return reply(req,dict(state="NEED_DECISION",completed_cycles=0,
+                request=dict(cycle=1,stage="PLAN",context={},request_sha256="0"*64)))
+        with self.assertRaises(HLTError):self.make_client(transport=transport).call("tick",{"response":None},seq=1)
+        self.assertFalse(self.receipts)
+        with self.assertRaises(HLTError):validate_tick({"state":"COMPLETE","completed_cycles":2,"reason":"OK"})
+    def test_response_binding_and_direction(self):
+        def transport(port,raw):
+            req=verify(raw,KEY,REQ_KEYS)
+            return reply(dict(req,request_id="f"*32),{"state":"STOPPED","reason":"USER_STOP"})
+        with self.assertRaises(HLTError):self.make_client(transport=transport).call("stop")
+        with self.assertRaises(HLTError):self.make_client(transport=lambda p,r:r).call("status")
+    def test_real_loopback_http_to_mock(self):
+        lab=self.lab
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_POST(self):
+                self.server.path_seen=self.path
+                raw=self.rfile.read(int(self.headers["Content-Length"]))
+                data=lab.exchange(self.server.server_port,raw)
+                self.send_response(200);self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+        from app.hlt_local import loopback_post
+        with HTTPServer(("127.0.0.1",0),Handler) as server:
+            worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+            try:
+                c=Client(Pairing(server.server_port,PAIR,SESSION,KEY),allowed=lambda _:True,
+                    record_intent=self.intent,record_receipt=self.receipt,now=lambda:NOW)
+                self.assertEqual(c.call("status")["app"],"Chappy-Trading-Lab")
+                self.assertEqual(c.call("tick",{"response":None},seq=1)["state"],"NEED_DECISION")
+                self.assertEqual(server.path_seen,"/hlt/v1/rpc")
+            finally:server.shutdown();worker.join(timeout=5)

@@ -220,7 +220,7 @@ class CrossRepositoryTests(unittest.TestCase):
                 value=trading_lab_template(q);value["stop_condition"]="invalid explanation in abstention"
                 rejected=c.call("tick",{"response":dict(cycle=1,stage="PLAN",request_sha256=q["request_sha256"],payload=value)},seq=2)
                 self.assertEqual(rejected["state"],"NEEDS_REVIEW")
-                self.assertIsNotNone(j.pending());self.assertEqual(j.pending()[0],2)
+                self.assertIsNotNone(j.pending());self.assertEqual(j.pending()["seq"],2)
                 old.revoke();self.assertEqual(send_signed_stop(old,now=now),"STOPPED")
             finally:server.shutdown();th.join(timeout=5)
         old_state=store.read()

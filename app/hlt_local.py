@@ -545,7 +545,8 @@ class ProviderDecision:
                  "provider":name,"model":model,"ledger_id":rid,
                  "prompt_sha256":hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
                  "prompt_utf8_bytes":len(prompt.encode("utf-8")),
-                 "usage_scope":"PROVIDER_REPORTED_SINGLE_REQUEST_NOT_WORK_TOTAL"})
+                 "usage_scope":"PROVIDER_REPORTED_SINGLE_REQUEST_NOT_WORK_TOTAL",
+                 "response_validation":"PENDING"})
             runtime.save()
         def report(response):
             require(rid is not None,"HLT_PROVIDER_ACCOUNTING")
@@ -562,10 +563,25 @@ class ProviderDecision:
             with self.lock:
                 _,rows=self.ledger._rows();row=rows.get(rid,{})
             require(row.get("state")=="reported" and row.get("provider")==name and row.get("model")==model,"HLT_LEDGER")
-            require(type(raw) is str and len(raw)<=8192,"HLT_PROVIDER_OUTPUT")
-            value=strict_json(raw.encode("utf-8"))
-            validate_provider_payload(value,template)
-            validate_acceptance_payload(value,template,request)
+            # Keep the rejected response as bounded local diagnostic evidence,
+            # never a reusable decision or an outgoing request. No automatic repair.
+            attempt=runtime.data["hlt_provider_attempts"][-1]
+            require(attempt["ledger_id"]==rid,"HLT_PROVIDER_ACCOUNTING")
+            try:
+                require(type(raw) is str and len(raw)<=8192,"HLT_PROVIDER_OUTPUT")
+                value=strict_json(raw.encode("utf-8"))
+                validate_provider_payload(value,template)
+                validate_acceptance_payload(value,template,request)
+            except Exception as exc:
+                attempt["response_validation"]="REJECTED"
+                attempt["validation_error"]=str(exc) if isinstance(exc,HLTError) else "HLT_PROVIDER_RESPONSE_INVALID"
+                if type(raw) is str and len(raw)<=8192:
+                    attempt["rejected_response"]=raw
+                    attempt["rejected_sha256"]=hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                runtime.save()
+                raise
+            attempt["response_validation"]="VALIDATED"
+            runtime.save()
             return value
         finally:
             if rid is not None:
@@ -951,6 +967,17 @@ class BoundRun:
                         rt.save()
                 except Exception:
                     if rt.data["state"]=="queued":rt.state("needs_review")
+                    # A normal application close may preserve an exact checkpoint.
+                    # A spontaneous failure must not leave a live Lab grant waiting
+                    # for another manual action. Revoke locally before one signed stop.
+                    if not self.control.stop.is_set():
+                        try:
+                            self.binding.revoke()
+                            send_signed_stop(self.binding,now=self.now)
+                        except Exception:
+                            # Stop intent/unknown is distinct from peer confirmation.
+                            # Preserve the original error and never retry automatically.
+                            pass
                     raise
             self.scheduler.submit(rt,work,root)
         return rt.id

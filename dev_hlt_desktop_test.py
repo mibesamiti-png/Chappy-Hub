@@ -132,3 +132,32 @@ class DesktopIntegrationTests(unittest.TestCase):
         link.poll()
         self.assertEqual(submitted,[])
         self.assertEqual(link.probes,{})
+
+
+    def test_usage_per_session_reconciles_only_linked_ledger_and_labels_unknown(self):
+        from app.hlt_desktop import session_usage
+        attempts=[dict(ledger_id='g',provider='GPT',model='gpt-fixture',stage='PLAN',cycle=1,prompt_utf8_bytes=700),
+                  dict(ledger_id='d',provider='DeepSeek',model='deepseek-flash',stage='CRITIQUE',cycle=1)]
+        run=dict(hlt_provider_attempts=attempts,requests=2,input_tokens=301,output_tokens=168,usage_missing=0)
+        rows=dict(g=dict(provider='GPT',model='gpt-fixture',state='reported',
+                         usage=dict(input_tokens=281,output_tokens=158,cached_tokens=None,reasoning_tokens=0)),
+                  d=dict(provider='DeepSeek',model='deepseek-flash',state='reported',
+                         usage=dict(input_tokens=20,output_tokens=10,cached_tokens=5,reasoning_tokens=None),
+                         cost_usd=['0.00001','0.00002']),
+                  unrelated=dict(provider='GPT',model='gpt-fixture',state='reported',
+                                 usage=dict(input_tokens=999999,output_tokens=1),private='OTHER_SECRET'))
+        out=session_usage(run,rows)
+        self.assertTrue(out['runtime_ledger_reconciled'])
+        self.assertEqual(out['per_model'][0]['reported_input_tokens'],281)
+        self.assertEqual(out['per_model'][1]['estimated_cost_usd'],['0.00001','0.00002'])
+        self.assertIsNone(out['actual_total_billed_usd']);self.assertIsNone(out['work_total_tokens'])
+        self.assertIsNone(out['attempts'][0]['cached_tokens'])
+        self.assertNotIn('OTHER_SECRET',json.dumps(out))
+        rows.pop('d')
+        out=session_usage(run,rows)
+        self.assertFalse(out['runtime_ledger_reconciled'])
+        self.assertEqual(out['per_model'][1]['usage_unknown'],1)
+        self.assertIsNone(out['per_model'][1]['estimated_cost_usd'])
+        self.assertIsNone(out['attempts'][1]['input_tokens'])
+        run['hlt_provider_attempts']=[]
+        self.assertFalse(session_usage(run,rows)['runtime_ledger_reconciled'])

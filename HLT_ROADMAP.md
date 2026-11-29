@@ -93,3 +93,6 @@ Hub d05512e9 CI46250795723 + foundation46250800614 PASS. Earlier 5b390859 CI4625
 
 
 Actual installed update and real two-cycle/UX01 are not verified. See HLT_ASSIGNED_ACCEPTANCE_20261129.md.
+
+## Rev.26 evidence and abnormal stop follow-up
+Publication CI46251657839 PASS. Added read-only per-session provider-ledger reconciliation (only linked IDs), per-model reported usage, unknown details, estimate vs billed distinction, no Work total claim; mutation/receipt/fixed-computation counts distinguished from peer HTTP totals. Bounded invalid response retained in encrypted local attempt record, not decision/outgoing mutation. On spontaneous controller failure, local revoke then one signed stop, no retry, original error preserved; ordinary close not treated as a failure-triggered revoke. New cross-test reproduces malformed abstention with actual Hub adapter and Lab host using fixture-only response, expects no second tick or calculation, durable invalid evidence and peer STOPPED. CI pending. No new real permission/API, no research, no installed acceptance.

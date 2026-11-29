@@ -839,6 +839,24 @@ class BoundRun:
     def stop_local(self):
         # Local cancellation and persistent revocation are independent of remote
         # confirmation. Remote stop is a separate signed request, not assumed.
+        if self.control is not None:self.control.stop.set()
         self.binding.revoke()
         if self.runtime is not None:
             self.scheduler.stop(self.runtime.id)
+
+def send_signed_stop(binding, *, transport=loopback_post, now=lambda:int(time.time())):
+    """Signed stop observation is separate from durable local revocation."""
+    sid=binding.sid
+    def record(state,reason):
+        binding.store.change(lambda s:s.setdefault("hlt_stop_observations",{}).__setitem__(
+            sid,{"state":state,"reason":reason,"at":now()}))
+    record("UNKNOWN","STOP_INTENT")
+    c=Client(binding.pairing(),allowed=lambda op:op=="stop",
+        record_intent=lambda *_:False,record_receipt=lambda *_:False,transport=transport,now=now)
+    try:
+        result=c.call("stop")
+        record(result["state"],result["reason"])
+        return result["state"]
+    except Exception:
+        record("UNKNOWN","STOP_UNCONFIRMED")
+        raise HLTError("HLT_STOP_UNCONFIRMED") from None

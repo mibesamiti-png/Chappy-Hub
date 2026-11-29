@@ -1,0 +1,100 @@
+"""Acceptance of packaged GUI binding, DPAPI handoff and durable signed stop."""
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from app import hlt_local as h
+from app.hlt_desktop import import_protected_pairing
+from app.foundation_store import Store
+
+ROOT=Path(__file__).resolve().parent
+
+class DesktopIntegrationTests(unittest.TestCase):
+    def test_bundle_imports_without_separate_hlt_files_and_matches_sources(self):
+        source=(ROOT/'app/integrated_ui.py').read_text(encoding='utf-8')
+        tree=ast.parse(source)
+        selected=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='hlt_modules' or
+                  isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='HLT_SOURCES' for t in n.targets)]
+        ns={}
+        exec(compile(ast.Module(body=selected,type_ignores=[]),'<delivered GUI>','exec'),ns)
+        self.assertEqual(ns['HLT_SOURCES']['local'],(ROOT/'app/hlt_local.py').read_text(encoding='utf-8'))
+        self.assertEqual(ns['HLT_SOURCES']['desktop'],(ROOT/'app/hlt_desktop.py').read_text(encoding='utf-8'))
+        modules=ns['hlt_modules']()
+        record=dict(schema=1,app='Chappy-Trading-Lab',scope=h.SCOPE,port=12345,
+                    pairing_id='a'*32,session_id='b'*32,key_hex='c'*64)
+        self.assertEqual(modules['local'].import_pairing_record(json.dumps(record)).session_id,'b'*32)
+
+    @unittest.skipUnless(os.name=='nt' and os.environ.get('CHAPPY_HLT_INSTALLED_VAULT'),'installed Vault required')
+    def test_real_existing_dpapi_primitive_to_hub_no_plaintext(self):
+        import importlib.util
+        path=Path(os.environ['CHAPPY_HLT_INSTALLED_VAULT'])
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
+                         '3a653fbc656016e1a2236107f62d08fbda57631c21dd5185ca86e338e56e2ad2')
+        spec=importlib.util.spec_from_file_location('fixture_vault',path)
+        vault=importlib.util.module_from_spec(spec);spec.loader.exec_module(vault)
+        record=dict(schema=1,app='Chappy-Trading-Lab',scope=h.SCOPE,port=12345,
+                    pairing_id='a'*32,session_id='b'*32,key_hex='c'*64)
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'hlt_pairing.dpapi';plain=h.canonical(record)
+            try:vault.atomic(p,vault.dpapi(plain,True))
+            except vault.VaultError:self.skipTest('DPAPI unavailable for this execution token; real acceptance remains OPEN')
+            self.assertNotIn(record['key_hex'].encode(),p.read_bytes())
+            pair=import_protected_pairing(h,p)
+            self.assertEqual(pair.session_id,record['session_id'])
+            self.assertEqual(pair.key,bytes.fromhex(record['key_hex']))
+            p.write_bytes(b'corrupt')
+            with self.assertRaises(h.HLTError):import_protected_pairing(h,p)
+
+    def test_signed_stop_is_saved_only_when_confirmed_and_unknown_is_preserved(self):
+        from copy import deepcopy
+        class Vault:
+            def __init__(self):self.state={'projects':{'p':{'root':'fixture'}}}
+            def load(self):return deepcopy(self.state)
+            def save(self,s):self.state=deepcopy(s)
+        store=Store(Vault());pair=h.Pairing(12345,'a'*32,'b'*32,b'x'*32)
+        roles={stage:dict(provider='GPT',model='fixture') for stage in h.STAGES}
+        b=h.SavedProjectBinding.provision(store,'p',pair,issued=100,deadline=200,max_ticks=40,
+            max_decisions=10,tokens=1000,roles=roles,approved=True)
+        b.revoke()
+        def reply(port,raw):
+            req=h.verify(raw,pair.key,h.REQ_KEYS)
+            unsigned=dict(v=1,kind='response',pairing_id=req['pairing_id'],session_id=req['session_id'],
+                request_id=req['request_id'],request_sha256=h.digest(req),op=req['op'],seq=req['seq'],
+                body={'state':'STOP_PENDING','reason':'REVOCATION_PENDING'})
+            return h.sign(unsigned,pair.key)
+        self.assertEqual(h.send_signed_stop(b,transport=reply,now=lambda:101),'STOP_PENDING')
+        self.assertEqual(store.read()['hlt_stop_observations'][pair.session_id]['state'],'STOP_PENDING')
+        def lost(*_):raise OSError()
+        with self.assertRaises(h.HLTError):h.send_signed_stop(b,transport=lost,now=lambda:102)
+        self.assertEqual(store.read()['hlt_stop_observations'][pair.session_id]['state'],'UNKNOWN')
+        self.assertTrue(b.snapshot()['revoked'])
+
+    def test_rev22_updater_accepts_embedded_hlt_and_recovers_interruption(self):
+        from app import integrated_update as u
+        # Keep the old deployed updater contract, including its exact 21-file list.
+        self.assertEqual(len(u.UPDATE_FILES),21)
+        self.assertNotIn('app/hlt_local.py',u.UPDATE_FILES)
+        files={n:(ROOT/n).read_bytes() for n in u.UPDATE_FILES}
+        manifest=dict(channel=u.CHANNEL,commit='a'*40,revision=23,notes='HLT',
+            files={n:hashlib.sha256(data).hexdigest() for n,data in files.items()})
+        raw=json.dumps(manifest).encode();sha=hashlib.sha256(raw).hexdigest()
+        def reader(url,limit):
+            return raw if url==u.MANIFEST_URL else files[url.split('/'+'a'*40+'/')[1]]
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/'app').mkdir();(root/u.VERSION).write_text('22')
+            sentinel=root/'existing-user-settings.local';sentinel.write_text('retain')
+            self.assertTrue(u.apply(root,sha,reader=reader))
+            self.assertEqual((root/u.VERSION).read_text().strip(),'23')
+            self.assertIn(b'HLT_SOURCES',(root/'app/integrated_ui.py').read_bytes())
+            self.assertEqual(sentinel.read_text(),'retain')
+            self.assertFalse(u.apply(root,sha,reader=reader))
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/'app').mkdir();(root/u.VERSION).write_text('22')
+            def fail(path,data):raise OSError('interrupted')
+            with self.assertRaises(OSError):u.apply(root,sha,reader=reader,writer=fail)
+            self.assertEqual((root/u.VERSION).read_text(),'22')
+            self.assertFalse((root/u.PENDING).exists())

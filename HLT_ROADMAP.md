@@ -1,4 +1,15 @@
 # HLT independent integration roadmap
+
+## Current desktop integration gate (2026-11-29 JST)
+The current candidate embeds the existing HLT components into both applications; see HLT_DESKTOP_ACCEPTANCE.md. This section supersedes historical estimates and next-step prose below.
+- Hub H01-H12 remains 9/12 implementation/CI (75%), limited installed evidence 2/12. No gate is closed solely by the new code.
+- HLT design accepted 2/8; installed acceptance remains 0/8. Provisional implementation estimate 62.5% (100,100,95,65,35,45,60,0 equally weighted); this is not a formal acceptance rate.
+- HLT02: existing BoundRun/Store/Scheduler/provider identities connected to GUI and automatic read-only preflight. HLT03: Lab DataDesktop finite consent/host/lifecycle and protected pairing adapter bundled; actual DPAPI/initial setup remains open. HLT04: existing synthetic two-cycle fixture retained, real AI not invoked. HLT05: exact restoration, close/drain/update exclusion and signed stop observations added. HLT06: existing controls/status/progress extended; full startup/layout CI pending. HLT07: still open, no GL/CBDK connection.
+- Lab v0.8.50 candidate: 301 local Runner ZIP tests, 0 failures/errors, 1 pre-existing skip. Hub HLT unit/desktop 24, 0 failures/errors, DPAPI OPEN/skip in restricted execution token; actual cross-repository 2 synthetic cycles/18 ticks/8 fixture decisions/1 compute retained.
+- Delivery: Hub's deployed Rev.22 21-file contract is preserved through embedded source in integrated_ui.py; Lab signed six-file update is preserved. Both candidate payloads compile and match reviewed source bundles. Formal delivery and exact-head CI still pending.
+- No new grants or real APIs exercised. PR47 consumed 12/12 remains unchanged. D3/CTL-001 BLOCKED; D6/2026 locked; routine user requests 0.
+Next: exact-head CI, verified current-channel publication, then installed setup/egress approval only when available. No manual user relays or repeated successful research.
+
 Revision 1 | 2026-11-29 JST | candidate branch only
 Hub's existing H01-H12 stays 9/12 implemented/CI, 2/12 limited PC evidence; HLT metrics separate. Trading Lab formal v0.8.49 (586 CI; 58.6% estimate excludes D6). Hub integrated Rev.22 pinned f72d0f03, publication 81254236; old recovered channel unchanged. HLT start after successful H06/H10 CI (real acceptance remains open).
 Canonical coordination: Hub Issue10 and Trading Lab PR68. Contract: HLT_LOCAL_CONTRACT.md. Joint fixture: fixtures/hlt_local_v1.json. HLT01 design awaits Lab acknowledgement/independent test; no new runtime permission.

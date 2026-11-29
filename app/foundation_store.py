@@ -38,6 +38,12 @@ class Store:
             return True
 
 
+HLT_MEMORY_SOURCE="HLT_FIXED_SYNTHETIC_RECEIPT"
+GRID_MEMORY_SOURCE="HUB_FIXED_GRID_RECEIPT"
+MEMORY_UNITS=("bars","minutes","synthetic_volume_units","cells")
+GRID_FIELDS=("occupied_cells","overlap_cells","grid_cells")
+
+
 class LocalKnowledge:
     """Versioned, local-only knowledge in the existing Store.
 
@@ -77,12 +83,14 @@ class LocalKnowledge:
         from app.siwc_protocol import ProtocolError
         import re
         if (type(fact) is not dict or set(fact)!={"source","run_id","result_sha256","field","value","unit"}
-                or fact["source"]!="HLT_FIXED_SYNTHETIC_RECEIPT"
+                or fact["source"] not in (HLT_MEMORY_SOURCE,GRID_MEMORY_SOURCE)
                 or type(fact["run_id"]) is not str or re.fullmatch("[0-9a-f]{32}",fact["run_id"]) is None
                 or not self._hex(fact["result_sha256"])
                 or type(fact["field"]) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",fact["field"]) is None
                 or type(fact["value"]) is not int or not 0<=fact["value"]<=2**63-1
-                or fact["unit"] not in ("bars","minutes","synthetic_volume_units")):
+                or (fact["source"]==HLT_MEMORY_SOURCE and fact["unit"] not in MEMORY_UNITS[:3])
+                or (fact["source"]==GRID_MEMORY_SOURCE and
+                    (fact["field"] not in GRID_FIELDS or fact["unit"]!="cells"))):
             raise ProtocolError("KNOWLEDGE_FACT")
 
     def _id(self,fact):
@@ -214,7 +222,7 @@ class LocalKnowledge:
         if (not self._hex(knowledge_id) or not self._hex(expected_revision)
                 or type(field) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",field) is None
                 or type(value) is not int or not 0<=value<=2**63-1
-                or type(unit) is not str or unit not in ("bars","minutes","synthetic_volume_units")):
+                or type(unit) is not str or unit not in MEMORY_UNITS):
             raise ProtocolError("CLAIM_FORMAT")
         result={"status":"UNKNOWN","reason":"EVIDENCE_NOT_FOUND",
                 "claim":{"field":field,"value":value,"unit":unit},
@@ -556,7 +564,7 @@ def owner_policy_packet(store, *, account, project, conversation, revisions, pro
 
 
 def select_memory_for_source(store, source_adapter, *, account, project, conversation,
-                             run_id, result_sha256, fields, claims=None):
+                             run_id, result_sha256, fields, claims=None, source=HLT_MEMORY_SOURCE):
     """Local automatic selection for a trusted task's exact source and fields.
 
     This is not a natural-language search or provider authorization. No
@@ -568,6 +576,7 @@ def select_memory_for_source(store, source_adapter, *, account, project, convers
     if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
             or type(run_id) is not str or re.fullmatch("[0-9a-f]{32}",run_id) is None
             or not LocalKnowledge._hex(result_sha256)
+            or source not in (HLT_MEMORY_SOURCE,GRID_MEMORY_SOURCE)
             or type(fields) is not list or not 1<=len(fields)<=8
             or any(type(f) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",f) is None for f in fields)
             or len(set(fields))!=len(fields)):
@@ -580,7 +589,7 @@ def select_memory_for_source(store, source_adapter, *, account, project, convers
                     or type(c["field"]) is not str or c["field"] not in fields
                     or type(c["value"]) is not int or not 0<=c["value"]<=2**63-1
                     or type(c["unit"]) is not str
-                    or c["unit"] not in ("bars","minutes","synthetic_volume_units") for c in claims)
+                    or c["unit"] not in MEMORY_UNITS for c in claims)
                 or len({c["field"] for c in claims})!=len(fields)):
             raise ProtocolError("MEMORY_SELECTION_CLAIMS")
     state=store.read()
@@ -592,7 +601,7 @@ def select_memory_for_source(store, source_adapter, *, account, project, convers
             or project not in state.get("projects",{})):
         raise ProtocolError("MEMORY_CONTEXT_SCOPE")
     k=LocalKnowledge(store,project)
-    ids=[k._id({"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":run_id,
+    ids=[k._id({"source":source,"run_id":run_id,
                 "result_sha256":result_sha256,"field":field}) for field in fields]
     rows={row["id"]:row for row in k._inspect(state,source_adapter,selected=ids)}
     evidence=[];unknown=[]
@@ -655,7 +664,7 @@ def review_typed_candidate(store, source_adapter, *, scope, claims, reconsider=N
     interpretation approval, or automatic production caller.
     """
     from app.siwc_protocol import ProtocolError
-    if (type(scope) is not dict or set(scope)!={"account","project","conversation",
+    if (type(scope) is not dict or set(scope)-{"source"}!={"account","project","conversation",
             "run_id","result_sha256","fields"} or claims is None
             or (reconsider is not None and not callable(reconsider)) or not callable(stopped)):
         raise ProtocolError("MEMORY_REVIEW_FORMAT")
@@ -758,9 +767,57 @@ def review_model_text(store, source_adapter, *, scope, answer, stopped=lambda:Fa
                 or any(type(c) is not dict or set(c)!={"field","value","unit"}
                     or type(c["field"]) is not str or c["field"] not in fields
                     or type(c["value"]) is not int or not 0<=c["value"]<=2**63-1
-                    or c["unit"] not in ("bars","minutes","synthetic_volume_units") for c in claims)
+                    or c["unit"] not in MEMORY_UNITS for c in claims)
                 or len({c["field"] for c in claims})!=len(fields)):
             return held("HOLD_MODEL_FORMAT")
     except (ValueError,TypeError,RecursionError):
         return held("HOLD_MODEL_FORMAT")
     return review_typed_candidate(store,source_adapter,scope=scope,claims=claims,stopped=stopped)
+
+
+def _fixed_grid_measurement():
+    """Independent non-trading fixture: two fixed rectangles in a 4x4 grid."""
+    a={(x,y) for x in range(3) for y in range(2)}
+    b={(x,y) for x in range(1,4) for y in range(1,3)}
+    return {"occupied_cells":len(a|b),"overlap_cells":len(a&b),"grid_cells":16}
+
+
+def create_fixed_grid_receipt(store, project):
+    """Explicit trusted local fixture, no arbitrary input/code or external endpoint."""
+    import uuid
+    from app.siwc_protocol import ProtocolError
+    def action(state):
+        if project not in state.get("projects",{}):raise ProtocolError("KNOWLEDGE_SCOPE")
+        rows=state.setdefault("fixed_grid_receipts_v1",{}).setdefault(project,{})
+        if len(rows)>=32:raise ProtocolError("GRID_RECEIPT_CAPACITY")
+        rid=uuid.uuid4().hex
+        payload={"source":GRID_MEMORY_SOURCE,"project":project,"run_id":rid,
+                 "fixture":"two_rectangles_4x4_v1","measurements":_fixed_grid_measurement()}
+        digest=LocalKnowledge._digest(payload)
+        rows[rid]={"payload":payload,"sha256":digest}
+        return {"run_id":rid,"result_sha256":digest}
+    return store.change(action)
+
+
+def fixed_grid_facts(state, project, run_id=None):
+    """Recompute the fixed fixture and validate its saved receipt, never trust AI values."""
+    from app.siwc_protocol import ProtocolError
+    if project not in state.get("projects",{}):raise ProtocolError("KNOWLEDGE_SCOPE")
+    rows=state.get("fixed_grid_receipts_v1",{}).get(project,{})
+    if type(rows) is not dict or len(rows)>32:raise ProtocolError("GRID_RECEIPT_FORMAT")
+    keys=sorted(rows) if run_id is None else [run_id]
+    facts=[]
+    for rid in keys:
+        row=rows.get(rid)
+        if row is None:continue
+        import re
+        if type(rid) is not str or re.fullmatch("[0-9a-f]{32}",rid) is None:
+            raise ProtocolError("GRID_RECEIPT_FORMAT")
+        expected={"source":GRID_MEMORY_SOURCE,"project":project,"run_id":rid,
+                  "fixture":"two_rectangles_4x4_v1","measurements":_fixed_grid_measurement()}
+        if row!={"payload":expected,"sha256":LocalKnowledge._digest(expected)}:
+            raise ProtocolError("GRID_RECEIPT_CHANGED")
+        for field,value in expected["measurements"].items():
+            facts.append({"source":GRID_MEMORY_SOURCE,"run_id":rid,
+                          "result_sha256":row["sha256"],"field":field,"value":value,"unit":"cells"})
+    return facts

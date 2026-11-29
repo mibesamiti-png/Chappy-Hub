@@ -1,13 +1,13 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "revision": 2,
-  "commit": "786a6724a2519334c53593faa20d29764a106bf1",
-  "notes": "統合版専用更新チャンネルの実機試験用リビジョン2。CI合格済みリビジョン1と同じ21ファイルを再取得・検証し、バックアップと再起動を確認するための候補です。新機能追加なし。自動更新は初期OFFのまま。",
+  "revision": 3,
+  "commit": "6b7578d701c0c46890567a787f012a5d1325e324",
+  "notes": "Rev.3：有限自動デバッグ（GPT/DeepSeek、隔離検証・個別承認・期待出力の一致判定）と人工ファイルによる共同開発実機検証を追加。Windows 94件成功・1件スキップ、Linux CIおよび実Docker試験成功。実アカウント・Windows Docker・実更新再起動は未検証。追加テストを含む検証ランナーは新ZIPで利用可能。",
   "files": {
-    "app/integrated_ui.py": "45803c85fa6f63a87fa5c440fee14a1aeb68bba0c7d534f16b60501f2428f942",
+    "app/integrated_ui.py": "277400d63caf9bea366b83208b23521589b08c2c476bccebd80ff0ea419d8cfd",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
-    "app/ai_collaboration.py": "2ef29360cd84b34a42124d6ceb71ef97e5a33735d9b66a5bad518bdf7f62472b",
+    "app/ai_collaboration.py": "e3b253ce653d60f3580a706c49bd32c35930378aa6c16ac839f16ac6ae0b26d2",
     "app/collaboration_ledger.py": "567649cfc8c91abb000bf448219e0988a08ea8e15325e0f07eb5aad817d576aa",
     "app/collaboration_chats.py": "116b2f44412df23b894ba080a0d9c1502869cd55fd97bb33ca3c9e87bd8cecca",
     "app/siwc_desktop_core.py": "7fe330b6304b588b05ac0c6965e7198635044bf13000ac43c565d0c37ab12f25",
@@ -19,10 +19,10 @@
     "app/foundation_store.py": "9df9171a271960b81ead24f43e6b1120636646e45cab7dfa0b013455f4bb2222",
     "app/foundation_conversations.py": "75690efe445ac7b4285089db220e35f8712abaace051ada8ed41ce561d2f7bb8",
     "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
-    "app/foundation_python.py": "79bc04c47484e2e83198bfb225603295a14a0a9f11ba6dbc0fa80cb257c5675a",
+    "app/foundation_python.py": "8ba1f1de6ec69060b6f88492286271d7ef8ce569e3477d1129454f36e9c04757",
     "app/foundation_runtime.py": "525560403bf55108e13617b1a76e84b45bc8138965f22df27ee83a317d98d8e8",
     "app/foundation_interfaces.py": "becc5226c095139e62d7bf53298b821166d9c6921da32ab7f8390d336b2d6593",
-    "app/foundation_ui.py": "89dd1e575a1474931ea6b043aa5ac0c6192f40be31b8e15f28e4c8082d8a0bc2",
+    "app/foundation_ui.py": "2573c250890f7f91cb4a6f3c626836c45426292fe2ebb80d399a4f862fd491b2",
     "dev_siwc_desktop.py": "dbadc9b866e2003d1e4007737d3214a535bcc128f73f09c2b6f94eb268e53e80",
     "dev_ai_collaboration_lab.py": "ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d"
   }

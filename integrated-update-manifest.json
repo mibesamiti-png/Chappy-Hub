@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "bb766c6ce4a52caf72a4b7141e180920edc95f93",
-  "revision": 28,
-  "notes": "AI判断とHLT内部通信形式を分離し、提案ラベルの明示変換と固定項目の自動組立を追加。具体的な停止理由を表示。旧試験の再実行・許可復活なし。",
+  "commit": "67e7948574fbc81467339018c53ffbf1a4d80c0c",
+  "revision": 29,
+  "notes": "第2サイクルの確定済み計画4項目と予算・試験回数をHubで直接継承。AIは継続可否と新規性を判断。厳密照合・拒否・停止・既存記録保持を維持。",
   "files": {
-    "app/integrated_ui.py": "681395d9c003e3e30049440f9b062f8eec1392bcfa440b10c04dac8dd8e5fe80",
+    "app/integrated_ui.py": "a62b9b6280db136b96ddbc46568049dd055ee82b40f402c34bfb7c8681c07abf",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",

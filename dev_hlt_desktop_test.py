@@ -14,6 +14,48 @@ from app.foundation_store import Store
 ROOT=Path(__file__).resolve().parent
 
 class DesktopIntegrationTests(unittest.TestCase):
+    def test_idle_poll_reads_once_per_second_even_with_four_historical_trials(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace
+        from copy import deepcopy
+        from unittest.mock import patch
+        data={'hlt_project_bindings':{},'runs':{}}
+        for i in range(4):
+            sid='s'+str(i);rid='r'+str(i)
+            data['hlt_project_bindings'][sid]=dict(run_id=rid,project='p',issued=100,deadline=300,
+                max_ticks=40,max_decisions=10,tokens=30000,revoked=i<3)
+            data['runs'][rid]={'state':'stopped','hlt_terminal':{'state':'STOPPED'}}
+        calls=[];renders=[]
+        class Text:
+            value=''
+            def get(self):return self.value
+            def set(self,value):self.value=value;renders.append(value)
+        owner=SimpleNamespace(store=SimpleNamespace(read=lambda:(calls.append(1),deepcopy(data))[1]),
+            scheduler=SimpleNamespace(updating=False,jobs={}),busy=False,lab_open=False)
+        link=DesktopLink(owner,h)
+        link.window=SimpleNamespace(winfo_exists=lambda:True);link.info=Text()
+        before=deepcopy(data)
+        with patch('app.hlt_desktop.time.monotonic') as clock,patch('app.hlt_desktop.time.time',return_value=101):
+            for i in range(100):
+                clock.return_value=i/10
+                link.poll()
+            self.assertEqual(len(calls),10)
+            self.assertEqual(len(renders),1)
+            self.assertEqual(data,before)
+            # Explicit setup refresh still immediate.
+            link.poll(force=True);self.assertEqual(len(calls),11)
+            # Results are drained even before the next timed scan.
+            link.results.put(('stop','s0','STOPPED'))
+            link.poll();self.assertTrue(link.results.empty());self.assertEqual(len(calls),12)
+            # Active job status refresh at quarter-second cadence.
+            owner.scheduler.jobs['r3']=object()
+            clock.return_value=11;link.poll()
+            clock.return_value=11.1;link.poll()
+            self.assertEqual(len(calls),13)
+            clock.return_value=11.3;link.poll()
+            self.assertEqual(len(calls),14)
+            self.assertEqual(len(renders),1)
+
     def test_evidence_is_read_only_and_excludes_auth_and_other_runs(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace

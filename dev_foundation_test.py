@@ -840,6 +840,49 @@ class FoundationTests(unittest.TestCase):
             answer=json.dumps(good))["status"],"HOLD_UNKNOWN")
         self.assertEqual(self.store.read(),before)
 
+
+    def test_memory_second_independent_fixed_grid_receipt(self):
+        from app.foundation_store import (LocalKnowledge,LocalFailure,GRID_MEMORY_SOURCE,
+            create_fixed_grid_receipt,fixed_grid_facts,select_memory_for_source,review_typed_candidate)
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid)
+        receipt=create_fixed_grid_receipt(self.store,self.pid)
+        ids=k.capture(fixed_grid_facts)
+        self.assertEqual(len(ids),3)
+        self.assertEqual(k.capture(fixed_grid_facts),ids)
+        rows=k.inspect(fixed_grid_facts)
+        # Independent hand-computed set cardinalities, not the producer result.
+        self.assertEqual({r["history"][-1]["fact"]["field"]:r["history"][-1]["fact"]["value"]
+                         for r in rows},{"occupied_cells":10,"overlap_cells":2,"grid_cells":16})
+        row=next(r for r in rows if r["history"][-1]["fact"]["field"]=="occupied_cells")
+        lesson=LocalFailure(self.store,self.pid).record_synthetic_mismatch(fixed_grid_facts,
+            knowledge_id=row["id"],expected_revision=row["history"][-1]["sha256"],value=12,unit="cells")
+        scope={"account":"account","project":self.pid,"conversation":"chat",
+            **receipt,"source":GRID_MEMORY_SOURCE,"fields":["occupied_cells","overlap_cells"]}
+        good=[{"field":"occupied_cells","value":10,"unit":"cells"},
+              {"field":"overlap_cells","value":2,"unit":"cells"}]
+        wrong=[{**good[0],"value":12},good[1]]
+        before=self.store.read()
+        out=select_memory_for_source(self.store,fixed_grid_facts,**scope,claims=wrong)
+        self.assertEqual(out["typed_value_gate"],"HOLD_MISMATCH")
+        self.assertEqual([f["id"] for f in out["failures"]],[lesson["id"]])
+        out=review_typed_candidate(self.store,fixed_grid_facts,scope=scope,claims=wrong,
+                                   reconsider=lambda request:good)
+        self.assertEqual(out["status"],"REVISED_TYPED_VALUES_MATCH")
+        self.assertEqual(out["repair_attempts"],1)
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(self.store.read(),before)
+        old_scope={k:v for k,v in scope.items() if k!="source"}
+        out=select_memory_for_source(self.store,fixed_grid_facts,**old_scope,claims=good)
+        self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
+        self.assertEqual(out["failures"],[])
+        self.store.change(lambda s:s["fixed_grid_receipts_v1"][self.pid][receipt["run_id"]]
+                          ["payload"]["measurements"].update(occupied_cells=12))
+        out=select_memory_for_source(self.store,fixed_grid_facts,**scope,claims=good)
+        self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
+        self.assertEqual(out["failures"],[])
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

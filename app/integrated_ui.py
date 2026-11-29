@@ -7,8 +7,9 @@ from tkinter import ttk,messagebox,simpledialog
 from dataclasses import asdict
 from app.foundation_ui import FoundationApp
 from app.foundation_runtime import Budget,Control,Runtime
+from app.foundation_projects import Workspace,LocalTools
 from app.siwc_protocol import ProtocolError
-from app.deepseek_provider import DeepSeekClient,DeepSeekError,DeepSeekProvider,MODELS,EFFORTS,normalize_key
+from app.deepseek_provider import DeepSeekClient,DeepSeekError,DeepSeekProvider,MODELS,EFFORTS,normalize_key,request_body,answer_text,local_turn
 from app.collaboration_ledger import Ledger,ReviewArchive
 from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
@@ -146,7 +147,7 @@ class IntegratedApp(FoundationApp):
         self.provider_label.set("会話："+(p or "未選択"))
         self.capability_label.set({
             "GPT":"GPT：プロジェクト・GitHub操作対応（個別承認）",
-            "DeepSeek":"DeepSeek：テキスト会話のみ。プロジェクト・GitHub操作は未対応。",
+            "DeepSeek":"DeepSeek：ローカルプロジェクト対応（推論none・個別承認）。GitHubは未対応。",
             "未対応":"未対応のプロバイダです。送信できません。",
             None:"会話を選択するか、新規会話を作成してください。"
         }[p])
@@ -207,48 +208,77 @@ class IntegratedApp(FoundationApp):
         if not self.deepseek_key:raise ProtocolError("DeepSeek接続設定でAPIキーを設定してください")
         if self.enabled.get() or self.write_enabled.get():raise ProtocolError("DeepSeekのGitHub操作は未対応です。GitHub連携を無効にしてください")
         cid=self.cid;book=self.book;settings=book.chats[cid].get("settings",{})
-        if settings.get("project"):raise ProtocolError("DeepSeekのプロジェクトツール連携は未対応です")
+        pid=settings.get("project","")
+        project=self.store.read().get("projects",{}).get(pid)
+        if pid and not project:raise ProtocolError("プロジェクトが見つかりません")
+        local=None;root=None
+        if project:
+            if not project["permissions"].get("send_files"):raise ProtocolError("プロジェクトの外部送信権限を確認してください")
+            root=project["root"];local=LocalTools(Workspace(root,self.store,pid),project["permissions"])
+        if any(getattr(r,"github_write",False) for r,_,_ in self.scheduler.jobs.values()):
+            raise ProtocolError("GitHub書き込みタスクの終了を待ってください")
         prompt=self.prompt.get("1.0","end").strip()
         if not prompt:return
         self.save_model();settings=book.chats[cid].get("settings",{})
         model=settings["model"];effort=settings.get("effort","none")
         b=Budget(**settings.get("budget",{}));b.turns=int(self.count.get());b.early_done=bool(self.early_done.get());b.validate()
-        if b.objective_path:raise ProtocolError("DeepSeekのファイル完了条件は未対応です")
-        if not messagebox.askyesno("DeepSeek実行",f"有料API。最大{b.turns}ターン／{b.requests}リクエスト／{b.seconds}秒。\n出力上限1024/回。各送信内容を確認します。トークン上限は進行中の要求分だけ超過する場合があります。"):return
+        if local and effort!="none":raise ProtocolError("プロジェクト操作は現在、推論強度 none のみ対応です")
+        if b.objective_path and not local:raise ProtocolError("ファイル完了条件にはプロジェクトが必要です")
+        objective=None
+        if b.objective_path:
+            import hashlib
+            local.workspace.path(b.objective_path)
+            def objective():
+                try:return hashlib.sha256(local.workspace.read(b.objective_path).encode()).hexdigest()==b.objective_sha256
+                except (OSError,ProtocolError,UnicodeError):return False
+        if not messagebox.askyesno("DeepSeek実行",f"有料API。最大{b.turns}ターン／{b.requests}リクエスト／{b.seconds}秒。\n出力上限：テキスト1024／プロジェクト4096トークン/回。プロジェクトでは1ターン最大3ツール操作。各送信とファイル操作を確認します。トークン上限は進行中の要求分だけ超過する場合があります。"):return
         client=DeepSeekClient(self.deepseek_key);control=Control()
-        runtime=Runtime(self.store,cid,"",b,control,lambda k,v:self.events.put(("run" if k=="run" else k,v)))
+        runtime=Runtime(self.store,cid,pid,b,control,lambda k,v:self.events.put(("run" if k=="run" else k,v)))
         runtime.data.update(provider="DeepSeek",model=model,prompt=prompt);runtime.save()
         settings["budget"]=asdict(b);book.update(cid,settings=settings)
+        def approve(name,args):
+            event=threading.Event();answer=[]
+            self.events.put(("approval",("DeepSeek / "+name,args,event,answer,control)))
+            while not event.wait(.1):
+                if control.stop.is_set():return False
+            return bool(answer and answer[0]) and not control.stop.is_set()
         def execute(current,r):
             context=book.context(cid)
+            if project and project.get("instructions"):
+                context=[{"role":"system","content":project["instructions"]}]+context
             context=[{"role":"system" if m["role"]=="developer" else m["role"],"content":m["content"]} for m in context]
             if b.early_done:context.insert(0,{"role":"system","content":"作業が完了した場合は回答の末尾を [DONE] としてください。"})
-            args={"model":model,"input":context+[{"role":"user","content":current}],"reasoning":effort}
-            event=threading.Event();answer=[]
-            self.events.put(("approval",("DeepSeekへの会話送信",args,event,answer,control)))
-            while not event.wait(.1):
-                if control.stop.is_set():raise ProtocolError("停止しました")
-            if not answer or not answer[0] or control.stop.is_set():raise ProtocolError("送信を停止しました")
-            rid=None
-            def before():
-                nonlocal rid
+            def send(body):
+                r.check()
+                if not approve("API送信（有料）",body):raise ProtocolError("送信を停止しました")
                 r.before_request()
-                with self.ledger_lock:rid=self.ledger.begin("DeepSeek",model)
-            def reported(response):
-                r.on_response(response)
-                with self.ledger_lock:self.ledger.record(rid,response)
-            provider=DeepSeekProvider(client,effort=effort,max_output=1024,before_request=before,on_response=reported)
+                rid=None
+                try:
+                    with self.ledger_lock:rid=self.ledger.begin("DeepSeek",model)
+                    response=client._call("/responses",body,stopped=control.stop.is_set,
+                        on_delta=lambda delta:self.events.put(("delta",(cid,delta))))
+                    r.on_response(response)
+                    with self.ledger_lock:self.ledger.record(rid,response)
+                    return response
+                finally:
+                    if rid is not None:
+                        with self.ledger_lock:self.ledger.finish_unknown(rid)
+            def approve_local(name,args):
+                r.check()
+                allowed=approve(name,{"project":project["name"],"root":root,"operation":args})
+                if allowed:r.check()
+                return allowed
             try:
-                return asyncio.run(provider.complete(context,current,model,stopped=control.stop.is_set,
-                    on_delta=lambda delta:self.events.put(("delta",(cid,delta)))))
-            except DeepSeekError as e:raise ProtocolError(str(e)) from None
-            finally:
-                if rid is not None:
-                    with self.ledger_lock:self.ledger.finish_unknown(rid)
+                if local:
+                    return local_turn(context,current,model,local,send,approve_local,
+                        on_tool=r.on_tool,stopped=control.stop.is_set)
+                return answer_text(send(request_body(context,current,model,effort,1024)))
+            except (DeepSeekError,UnicodeError) as e:
+                raise ProtocolError(str(e) if isinstance(e,DeepSeekError) else "UTF-8ファイルのみ対応しています") from None
         def commit(current,answer):
             book.commit(cid,current,answer);self.events.put(("history",cid))
         self.streams.pop(cid,None)
-        self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit))
+        self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit,objective),root)
 
     def open_lab(self):
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に共同対話を開いてください")

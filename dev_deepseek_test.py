@@ -262,3 +262,78 @@ class IntegratedGuiTests(unittest.TestCase):
             finally:
                 try:root.destroy()
                 except tk.TclError:pass
+
+
+class LocalProjectTests(unittest.TestCase):
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools,register_project
+        self.tmp=TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name).resolve()
+        self.store=Store(Vault());self.pid=register_project(self.store,self.root,"fixture")
+        self.ws=Workspace(self.root,self.store,self.pid)
+        self.local=LocalTools(self.ws,{"send_files":True,"write":True})
+        (self.root/"note.txt").write_text("old",encoding="utf-8")
+        self.bodies=[];self.approvals=[];self.tools=[]
+    def call(self,name,args,cid="call1",status="completed"):
+        return {"status":status,"output":[{"type":"function_call","status":"completed","call_id":cid,"name":name,"arguments":json.dumps(args)}],"usage":{"input_tokens":10,"output_tokens":20}}
+    def run_turn(self,responses,local=None,approve=None,**kw):
+        def send(body):
+            self.bodies.append(body)
+            return responses.pop(0)
+        def allow(name,args):
+            self.approvals.append((name,args));return True
+        return local_turn([],"edit","deepseek-flash",local or self.local,send,approve or allow,
+                          on_tool=lambda:self.tools.append(1),**kw)
+    def test_read_write_and_result_pairing(self):
+        replies=[self.call("local_read",{"path":"note.txt"}),
+                 self.call("local_write",{"path":"note.txt","content":"new"},"call2"),
+                 response("done")]
+        self.assertEqual(self.run_turn(replies),"done")
+        self.assertEqual(len(self.bodies),3);self.assertEqual(len(self.tools),2)
+        self.assertEqual(self.ws.read("note.txt"),"new")
+        self.assertTrue(all(t["type"]=="function" for t in self.bodies[0]["tools"]))
+        self.assertEqual(self.bodies[1]["input"][-1]["call_id"],"call1")
+        self.assertIn("old",self.bodies[1]["input"][-1]["output"])
+        self.assertEqual(self.bodies[2]["input"][-1]["call_id"],"call2")
+        self.assertIn("-old",self.approvals[1][1]["diff"])
+        bid=next(iter(self.store.read()["file_backups"]))
+        self.ws.undo(bid,lambda *_:True);self.assertEqual(self.ws.read("note.txt"),"old")
+    def test_readonly_and_scope_and_refusal(self):
+        from app.foundation_projects import LocalTools
+        from app.siwc_protocol import ProtocolError
+        readonly=LocalTools(self.ws,{"send_files":True,"write":False})
+        write=self.call("local_write",{"path":"note.txt","content":"bad"})
+        with self.assertRaises(DeepSeekError):self.run_turn([write],local=readonly)
+        self.assertNotIn("local_write",[x["name"] for x in self.bodies[-1]["tools"]])
+        with self.assertRaises(ProtocolError):self.run_turn([write],approve=lambda *_:False)
+        with self.assertRaises(ProtocolError):self.run_turn([self.call("local_read",{"path":"../escape"})])
+        self.assertEqual(self.ws.read("note.txt"),"old")
+    def test_incomplete_multiple_duplicate_and_limit(self):
+        read=self.call("local_read",{"path":"note.txt"})
+        multi={"status":"completed","output":read["output"]+read["output"]}
+        for bad in [multi,self.call("local_write",{"path":"note.txt","content":"bad"},status="incomplete")]:
+            with self.assertRaises(DeepSeekError):self.run_turn([bad])
+        self.assertEqual(self.tools,[])
+        with self.assertRaises(DeepSeekError):self.run_turn([read,read])
+        self.assertEqual(len(self.tools),1)
+        with self.assertRaises(DeepSeekError):self.run_turn([read,read],max_calls=1)
+        self.assertEqual(self.bodies[-1]["tool_choice"],"none")
+        self.assertEqual(len(self.tools),2)
+        self.assertEqual(self.ws.read("note.txt"),"old")
+    def test_stop_and_disabled_permission(self):
+        from app.foundation_projects import LocalTools
+        blocked=LocalTools(self.ws,{"send_files":False,"write":True})
+        with self.assertRaises(DeepSeekError):self.run_turn([],local=blocked)
+        with self.assertRaises(DeepSeekError):self.run_turn([],stopped=lambda:True)
+        self.assertEqual(self.bodies,[])
+    def test_mkdir_list_and_invalid_arguments(self):
+        self.assertEqual(self.run_turn([self.call("local_mkdir",{"path":"sub"}),self.call("local_list",{"query":"sub"},"call2"),response("done")]),"done")
+        self.assertTrue((self.root/"sub").is_dir())
+        self.assertIn("sub/",self.bodies[-1]["input"][-1]["output"])
+        before=len(self.tools)
+        with self.assertRaises(DeepSeekError):self.run_turn([self.call("local_read",{"path":123})])
+        self.assertEqual(len(self.tools),before)

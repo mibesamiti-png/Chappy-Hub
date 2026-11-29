@@ -857,7 +857,10 @@ class TradingLabControllerSession:
     def __init__(self,runner_root,read_context,read_comments,post,now,stopped=lambda:False):
         self.root=local_folder(str(runner_root));self.context=read_context;self.read=read_comments;self.post=post;self.now=now;self.stopped=stopped
         self.grant=ctl_runner_grant(self.root,now())
-        self.record,mail,items=ctl_context_record(read_context())
+        context=read_context()
+        self.record,mail,items=ctl_context_record(context)
+        self.prior_evidence=ctl_prior_evidence(context["comments"],self.record)
+        self.proposal=None
         if mail["mailbox_state"]!="FRESH_READY_REPORTED":raise ValueError("CTL_NEW_READY_REQUIRED")
         self.batch=mail["sessions"]
         self.ready_path=seq_batch_path(self.root,self.batch)/SEQ_FILE
@@ -870,7 +873,20 @@ class TradingLabControllerSession:
         return {"scope":"SYNTHETIC_ONLY","session":self.batch,"plan":self.plan,
                 "runner_grant_expires":self.grant["expires_utc"],
                 "limits":"固定PR47のみ、4件、600秒、他の制御主体との同時実行禁止",
-                "market_access":"LOCKED","holdout":"LOCKED"}
+                "market_access":"LOCKED","holdout":"LOCKED","ai_proposal":self.proposal}
+    def proposal_prompt(self):
+        if self.approved or self.finished or self.proposal is not None:raise ValueError("CTL_PROPOSAL_STATE")
+        self._local_gate()
+        return ctl_proposal_prompt(self.record,self.prior_evidence)
+    def apply_proposal(self,raw):
+        if self.approved or self.finished or self.proposal is not None:raise ValueError("CTL_PROPOSAL_STATE")
+        self._local_gate()
+        # The plan may not be adopted after the runner/session has changed.
+        current,mail,_=ctl_context_record(self.context())
+        if current!=self.record or mail["mailbox_state"]!="FRESH_READY_REPORTED":raise ValueError("CTL_SESSION_CHANGED")
+        proposal,plan=ctl_validate_proposal(raw,self.record,self.prior_evidence,self.now())
+        self.proposal=proposal;self.plan=plan
+        return self.preview()
     def start(self,approved_plan_sha256,*,exclusive_confirmed=False):
         if self.approved or self.finished or exclusive_confirmed is not True or approved_plan_sha256!=self.plan["plan_sha256"]:
             raise ValueError("CTL_EXPLICIT_PLAN_APPROVAL_REQUIRED")
@@ -945,3 +961,58 @@ def ctl_run_session(session,*,notify=lambda _:None,wait,stopped):
         if state not in ("POSTED","WAIT_RESULT","WAIT_READY"):raise ValueError("CTL_DRIVER_STATE")
         if wait(10):return {"state":"STOPPED","sent":sent}
     return {"state":"CHECK_LIMIT","sent":sent}
+
+
+def ctl_prior_evidence(comments,record):
+    """Only exact verified synthetic replies from completed earlier sessions.
+    Never expose comment prose, account identifiers, private paths or tokens."""
+    trading_lab_mailbox_progress(comments,include_state=True)
+    batches=[];current=None
+    for item in comments:
+        body=item["body"]
+        if body.startswith(SEQ_READY):
+            current=(json.loads(body.split("\n",2)[1]),[])
+            batches.append(current)
+        if current is not None and body.startswith((SEQ_READY,SEQ_COMMAND,SEQ_RESULT)):
+            current[1].append(item)
+    evidence=[]
+    for rec,items in batches:
+        _,commands,replies=seq_scan(items,rec)
+        if rec==record:return evidence
+        if len(commands)!=4 or len(replies)!=4:raise ValueError("CTL_PRIOR_INCOMPLETE")
+        for (_,cmd),(_,reply) in zip(commands,replies):
+            evidence.append({"operation":cmd["operation"],"parameters":cmd["parameters"],"observations":reply["observations"]})
+    raise ValueError("CTL_READY_MISSING")
+
+def ctl_proposal_prompt(record,evidence):
+    if not evidence or len(evidence)>8:raise ValueError("CTL_PRIOR_RESULTS_REQUIRED")
+    scope={"operations":record["operations"],"prior_verified_synthetic_results":evidence}
+    return ("人工データ試験の次の計画を提案してください。以前の試験と同じ操作・引数の組合せは禁止。"
+        "科学研究、実市場、2026年、任意コード、パス、URL、ツール利用は禁止。"
+        "既存の検証結果は人工計算だけの証拠であり、市場の結論ではありません。"
+        "JSONのみを返す。形式は {\"summary\":\"目的と限界（日本語、400文字以内）\",\"steps\":[{\"operation\":\"...\",\"parameters\":{}}]}。"
+        "stepsは異なる4件。使用可能な操作と引数："
+        "adjacent-pair-missingness-v1: missing_a/missing_bは1..6の昇順整数2個ずつ、A隣接、B非隣接。"
+        "session-boundary-v1: 空のparameters。"
+        "horizon-completeness-v1: horizon=1/5/15/30、missing=0..29の整数。"
+        "descriptive-pattern-v1: length=2..60、horizon=1/5/15/30、pattern=flat/alternating/step、"
+        "missing=0..length-1の昇順の異なる整数最大8件。"
+        "現セッションに許可されている操作のみ。\n"+json.dumps(scope,ensure_ascii=False,sort_keys=True))
+
+def ctl_validate_proposal(raw,record,evidence,now):
+    """Validate AI data, never execute text or derive authorization from it."""
+    if not evidence or len(evidence)>8:raise ValueError("CTL_PRIOR_RESULTS_REQUIRED")
+    def unique(pairs):
+        value=dict(pairs)
+        if len(value)!=len(pairs):raise ValueError("CTL_PROPOSAL_DUPLICATE_KEY")
+        return value
+    def reject(_):raise ValueError("CTL_PROPOSAL_CONSTANT")
+    if not isinstance(raw,str) or len(raw.encode("utf-8"))>8192:raise ValueError("CTL_PROPOSAL_SIZE")
+    proposal=json.loads(raw,object_pairs_hook=unique,parse_constant=reject)
+    if type(proposal)is not dict or set(proposal)!={"summary","steps"} or not isinstance(proposal["summary"],str) or not 1<=len(proposal["summary"].strip())<=400 or len(proposal["summary"])>400 or type(proposal["steps"])is not list or len(proposal["steps"])!=4:
+        raise ValueError("CTL_PROPOSAL_FORMAT")
+    plan=build_plan(record,proposal["steps"],now,600,parse=seq_parse,digest=pilot_digest)
+    prior={pilot_digest({"operation":x["operation"],"parameters":x["parameters"]}) for x in evidence}
+    if any(pilot_digest(x) in prior for x in plan["steps"]):raise ValueError("CTL_PROPOSAL_REPEATS_PRIOR_STEP")
+    return {"summary":proposal["summary"],"steps":plan["steps"],"evidence_sha256":pilot_digest(evidence),
+            "status":"VALIDATED_PROPOSAL_NOT_AUTHORIZED"},plan

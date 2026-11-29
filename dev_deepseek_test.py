@@ -1329,3 +1329,32 @@ class TradingLabLiveTransportTests(unittest.TestCase):
         ctl=Session();waits=[]
         result=ctl_run_session(ctl,wait=lambda n:waits.append(n) or False,stopped=lambda:False)
         self.assertEqual(result,{"state":"POST_UNCERTAIN","sent":1});self.assertEqual(ctl.count,2);self.assertEqual(waits,[10])
+
+
+class TradingLabAIProposalTests(unittest.TestCase):
+    def test_verified_prior_evidence_and_novel_four_step_proposal(self):
+        from app.foundation_interfaces import (ctl_prior_evidence,ctl_proposal_prompt,ctl_validate_proposal,
+            seq_ready_body,seq_body,seq_receipt,pilot_digest,SEQ_OPS,SEQ_COMMAND,ctl_fixed_steps)
+        base={"schema":2,"scope":"SYNTHETIC_ONLY","queue_sha256":"b"*64,"operation":"SEQUENTIAL_SYNTHETIC",
+              "operations":list(SEQ_OPS),"max_commands":4,"market_access":"LOCKED","holdout":"LOCKED"}
+        old=dict(base,session_id="a"*32);new=dict(base,session_id="c"*32);comments=[]
+        def add(body):
+            comments.append({"id":len(comments)+1,"body":body,"author_association":"OWNER","user":{"id":290672948}})
+        add(seq_ready_body(old));prev=None
+        for n,step in enumerate(ctl_fixed_steps(old),1):
+            cmd={"schema":2,"session_id":old["session_id"],"queue_sha256":old["queue_sha256"],"sequence":n,"previous_result_sha256":prev,**step}
+            add(SEQ_COMMAND+json.dumps(cmd));result=seq_receipt(cmd,True);add(seq_body(result));prev=pilot_digest(result)
+        add(seq_ready_body(new))
+        evidence=ctl_prior_evidence(comments,new)
+        self.assertEqual(len(evidence),4)
+        self.assertNotIn(old["session_id"],ctl_proposal_prompt(new,evidence))
+        self.assertNotIn(new["queue_sha256"],ctl_proposal_prompt(new,evidence))
+        steps=[{"operation":SEQ_OPS[2],"parameters":{"horizon":5,"missing":i}} for i in (1,2,3,4)]
+        raw=json.dumps({"summary":"人工条件の変化を比較","steps":steps})
+        proposal,plan=ctl_validate_proposal(raw,new,evidence,101)
+        self.assertEqual(plan["steps"],steps);self.assertEqual(proposal["status"],"VALIDATED_PROPOSAL_NOT_AUTHORIZED")
+        for bad in ({"summary":"repeat","steps":ctl_fixed_steps(old)},{"summary":"duplicate","steps":[steps[0]]*4},
+                    {"summary":"path","steps":[dict(steps[0],parameters={"path":"x"})]+steps[1:]},
+                    {"summary":"code","steps":steps,"code":"print(1)"}):
+            with self.assertRaises(ValueError):ctl_validate_proposal(json.dumps(bad),new,evidence,101)
+        with self.assertRaises(ValueError):ctl_validate_proposal(raw,new,[],101)

@@ -544,6 +544,7 @@ class IntegratedApp(FoundationApp):
         from tkinter import filedialog
         from app.github_project_write_tools import prepare_trading_lab_controller
         from app.foundation_interfaces import ctl_run_session,local_folder
+        from uuid import uuid4
         if self.ctl_window and self.ctl_window.winfo_exists():self.ctl_window.lift();return
         if self.busy or self.scheduler.jobs or self.lab_open or self.ctl_active.is_set():raise ProtocolError("全タスク終了後に開いてください")
         if self.repo.get().strip()!="mibesamiti-png/Chappy-Trading-Lab" or not self.enabled.get() or not self.token:
@@ -553,6 +554,7 @@ class IntegratedApp(FoundationApp):
         folder=tk.StringVar(value=self.store.read().get("ctl_runner_folder",""))
         status=tk.StringVar(value="未準備")
         exclusive=tk.BooleanVar(value=False);session=[None];events=[]
+        proposed_sessions=set()
         ttk.Label(d,text="人工試験専用 / 固定PR #47 / 最大4件・10分 / 市場・封印データ禁止").pack(anchor="w",padx=10,pady=8)
         ttk.Label(d,text="Trading LabのSTART_GUI.pywがあるフォルダ（自動待受ON、READY発行済み）").pack(anchor="w",padx=10)
         row=ttk.Frame(d);row.pack(fill="x",padx=10)
@@ -583,6 +585,53 @@ class IntegratedApp(FoundationApp):
                 try:events.append(("prepared",prepare_trading_lab_controller(token,root,live=True,stopped=self.ctl_stop.is_set)))
                 except Exception as e:events.append(("error",str(e) if isinstance(e,(ValueError,ProtocolError)) else type(e).__name__))
             threading.Thread(target=worker,daemon=True).start()
+        def propose():
+            ctl=session[0]
+            if not ctl or self.ctl_active.is_set() or not current():raise ProtocolError("先に接続・計画準備を実行してください")
+            if ctl.record["session_id"] in proposed_sessions:raise ProtocolError("このセッションのAI提案は実行済みです。自動再試行しません")
+            if not self.catalog or self.model.current()<0:raise ProtocolError("GPT認証・モデル取得が必要です")
+            prompt=ctl.proposal_prompt();catalog=list(self.catalog);model=catalog[self.model.current()]["slug"]
+            if any(r.get("ctl_proposal_session")==ctl.record["session_id"] for r in self.store.read().get("runs",{}).values()):
+                raise ProtocolError("このセッションのAI提案記録があります。重複送信しません")
+            if not self.approve_dialog("GPTに人工試験の次計画を提案させる",{"model":model,"input":prompt,
+                "note":"GPTへ検証済み人工結果と固定操作仕様だけを1回送信。命令投稿なし、実行は別承認。共有API予算を使用。"}):return
+            proposed_sessions.add(ctl.record["session_id"]);self.ctl_active.set();status.set("GPT計画生成中")
+            control=Control()
+            control.stop=self.ctl_stop
+            budget=Budget(turns=1,requests=1,tools=0,seconds=180,tokens=16000,interval=0,early_done=False)
+            try:
+                runtime=Runtime(self.store,"ctl-proposal:"+uuid4().hex,"",budget,control)
+                runtime.data.update(provider="GPT",ctl_proposal_session=ctl.record["session_id"],prompt=prompt);runtime.save()
+            except Exception:self.ctl_active.clear();raise
+            def worker():
+                rid=None
+                try:
+                    def before():
+                        nonlocal rid
+                        runtime.before_request()
+                        with self.ledger_lock:rid=self.ledger.begin("GPT",model)
+                    def report(response):
+                        nonlocal rid
+                        runtime.on_response(response)
+                        with self.ledger_lock:self.ledger.record(rid,response)
+                        rid=None
+                    provider=GPTProvider(self.vault,catalog,before_request=before,on_response=report)
+                    output=[]
+                    def execute(_,rt):
+                        answer=asyncio.run(provider.complete([],prompt,model,stopped=self.ctl_stop.is_set,on_delta=lambda _:None))
+                        if self.ctl_stop.is_set() or rt.data["usage_missing"]:raise ProtocolError("停止または利用量不明")
+                        return answer
+                    def commit(_,answer):
+                        preview=ctl.apply_proposal(answer)
+                        runtime.data["ctl_proposal"]=preview;output.append(preview)
+                    runtime.run(prompt,execute,commit,objective=lambda:bool(output))
+                    events.append(("proposed",output[0]))
+                except Exception as e:
+                    events.append(("error",str(e) if isinstance(e,(ProtocolError,ValueError)) else type(e).__name__))
+                finally:
+                    if rid is not None:
+                        with self.ledger_lock:self.ledger.finish_unknown(rid)
+            threading.Thread(target=worker,daemon=True).start()
         def start():
             ctl=session[0]
             if not ctl or self.ctl_active.is_set() or not exclusive.get() or not current():raise ProtocolError("計画準備・単一制御主体の確認が必要です")
@@ -610,6 +659,10 @@ class IntegratedApp(FoundationApp):
                     self.ctl_active.clear()
                     if self.ctl_stop.is_set() or not current():status.set("準備結果を破棄");continue
                     session[0]=data;append(readable_details(data.preview()));status.set("計画準備済み・一括承認待ち")
+                elif kind=="proposed":
+                    self.ctl_active.clear()
+                    if self.ctl_stop.is_set() or not current():session[0]=None;status.set("提案結果を破棄");continue
+                    append("AIの次計画（未承認）：\n"+readable_details(data));status.set("AI計画検証済み・一括承認待ち")
                 elif kind=="done":
                     self.ctl_active.clear();status.set(names.get(data["state"],data["state"]))
                     if data["state"]=="COMPLETE":progress.configure(value=4)
@@ -619,6 +672,7 @@ class IntegratedApp(FoundationApp):
             active=self.ctl_active.is_set()
             for w in (entry,browsebutton,check,preparebutton):w.configure(state="disabled" if active else "normal")
             startbutton.configure(state="normal" if session[0] and not active and exclusive.get() else "disabled")
+            proposebutton.configure(state="normal" if session[0] and session[0].prior_evidence and session[0].record["session_id"] not in proposed_sessions and not active else "disabled")
             d.after(150,poll)
         def close():
             self.ctl_stop.set()
@@ -626,6 +680,7 @@ class IntegratedApp(FoundationApp):
             d.destroy()
         bar=ttk.Frame(d);bar.pack(fill="x",padx=10,pady=8)
         preparebutton=ttk.Button(bar,text="接続・計画準備",command=lambda:self.safe(prepare));preparebutton.pack(side="left")
+        proposebutton=ttk.Button(bar,text="AIで次の計画を提案",command=lambda:self.safe(propose),state="disabled");proposebutton.pack(side="left")
         startbutton=ttk.Button(bar,text="一括承認して実行",command=lambda:self.safe(start),state="disabled");startbutton.pack(side="left")
         ttk.Button(bar,text="停止",command=self.ctl_stop.set).pack(side="left")
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")

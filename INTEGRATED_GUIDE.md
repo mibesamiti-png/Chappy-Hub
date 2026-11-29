@@ -146,3 +146,5 @@ D4後続候補 Trading Lab PR74 5610b92e083079645af7bc930ce42f494cbcb64b は既�
 
 ## 知能基盤候補
 [MEMORY_ROADMAP.md](MEMORY_ROADMAP.md) / [MEMORY_SPEC.md](MEMORY_SPEC.md) を参照。M1初期候補の「実行状況・利用量」→「短期メモリ」は任意閲覧のみ。保存済みRuntimeの目的・進捗・直前回答・不確定状態・終了条件を表示する。回答は未検証、測定証拠は未投影、権限は別。自動送信・再開・追加許可なし。候補CI待ち、配信前。
+
+Rev30: M1 local memory view includes HLT receipt-bound measured results separately from saved unverified AI judgments. Available via existing run details; optional local inspection only. Publication CI pending; installed UI not independently tested.

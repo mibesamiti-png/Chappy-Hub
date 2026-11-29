@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "67e7948574fbc81467339018c53ffbf1a4d80c0c",
-  "revision": 29,
-  "notes": "第2サイクルの確定済み計画4項目と予算・試験回数をHubで直接継承。AIは継続可否と新規性を判断。厳密照合・拒否・停止・既存記録保持を維持。",
+  "commit": "50cd50da5b628f0b3e5438876d35fc14886eee03",
+  "revision": 30,
+  "notes": "知能基盤M0/M1：保存済み実行の短期メモリ閲覧、人工実測値とAI判断の分離、証拠ハッシュ照合。外部送信・権限・通信仕様は変更なし。",
   "files": {
-    "app/integrated_ui.py": "a62b9b6280db136b96ddbc46568049dd055ee82b40f402c34bfb7c8681c07abf",
+    "app/integrated_ui.py": "2defe3bb279b6d87acefa9ef9621f734fb5a68ef6589538c05818f652424cc4c",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",
@@ -20,9 +20,9 @@
     "app/foundation_conversations.py": "42af9815bc7cd815608b915a79aaa0a23145e5a0e0241b72b2443611b6ebdf7b",
     "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
     "app/foundation_python.py": "dcee9516c745788855c484b869c39d12357c5d08015965a402aa1356607e94b8",
-    "app/foundation_runtime.py": "222278572e996e31471f1ca897e3037aa96fdadadc260b3cb4cbd53f4b5c3229",
+    "app/foundation_runtime.py": "48e035cbfaf1014005dea53ee8de65dab87ccdaaed30ecdbd097142d3533ed85",
     "app/foundation_interfaces.py": "bdbea6c9e65f496796bfe8b38ba42286fbfc03d09044635a495ba704e60f32c0",
-    "app/foundation_ui.py": "0edc79492933e1e00b402e8dbd64e701becb7293c9eebe55b15f9ddef00c2be8",
+    "app/foundation_ui.py": "525739c820885c6d641eed9e31871863532a762de5324efd337c90bc33ac1edd",
     "dev_siwc_desktop.py": "dbadc9b866e2003d1e4007737d3214a535bcc128f73f09c2b6f94eb268e53e80",
     "dev_ai_collaboration_lab.py": "ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d"
   }

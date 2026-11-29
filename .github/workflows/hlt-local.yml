@@ -70,8 +70,16 @@ jobs:
           path: .hub-rev33-source
           persist-credentials: false
 
+      - uses: actions/checkout@v4
+        if: runner.os == 'Windows'
+        with:
+          ref: '8ddf6b7eb2984acbe80f6ac1a67f4f6df3f435d9'
+          path: .hub-rev34-source
+          persist-credentials: false
+
       - name: Real DPAPI Rev33 to Rev34 upgrade and fresh process reopen
         if: runner.os == 'Windows'
         run: |
           $env:CHAPPY_HUB_REV33_SOURCE = (Resolve-Path .hub-rev33-source).Path
+          $env:CHAPPY_HUB_REV34_SOURCE = (Resolve-Path .hub-rev34-source).Path
           python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_rev33_rev34_real_dpapi_memory_update_and_process_reopen

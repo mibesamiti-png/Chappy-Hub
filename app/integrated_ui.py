@@ -43,6 +43,7 @@ class IntegratedApp(FoundationApp):
         self.integrated_result=None
         self.deepseek_key=None
         self.batch_window=None
+        self.research_window=None
         super().__init__(root,vault,history_vault)
         root.title("Chappy Hub — 統合開発候補")
         self.keyvault=self._vault("deepseek-lab-key.dpapi")
@@ -84,6 +85,8 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="隔離Python・デバッグ",command=lambda:self.safe(self.sandbox_dialog)).pack(side="left",padx=3)
         ttk.Button(bar,text="共同開発の実機検証",command=lambda:self.safe(self.prepare_live_fixture)).pack(side="left",padx=3)
         ttk.Button(bar,text="GitHubジョブ列",command=lambda:self.safe(self.batch_dialog)).pack(side="left",padx=3)
+        researchbar=ttk.Frame(root,padding=(8,2));researchbar.pack(fill="x",before=left.master)
+        ttk.Button(researchbar,text="研究・開発の進捗",command=lambda:self.safe(self.research_dashboard_dialog)).pack(side="left")
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
@@ -403,6 +406,107 @@ class IntegratedApp(FoundationApp):
         self.streams.pop(cid,None)
         self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit,objective),root)
 
+
+    def research_dashboard_dialog(self):
+        from app.foundation_interfaces import research_dashboard,parse_external_progress
+        from tkinter import filedialog
+        from pathlib import Path
+        if self.research_window and self.research_window.winfo_exists():self.research_window.lift();return
+        d=tk.Toplevel(self.root);self.research_window=d;d.title("研究・開発の進捗");d.geometry("1100x730")
+        selection=tk.StringVar();project_ids=[];snapshot=[None];external=[None]
+        bar=ttk.Frame(d,padding=8);bar.pack(fill="x")
+        ttk.Label(bar,text="対象プロジェクト：").pack(side="left")
+        chooser=ttk.Combobox(bar,textvariable=selection,state="readonly",width=42);chooser.pack(side="left",fill="x",expand=True)
+        tabs=ttk.Notebook(d);tabs.pack(fill="both",expand=True,padx=8,pady=6)
+        overview=ttk.Frame(tabs);tabs.add(overview,text="Hubの実行・成果")
+        ext=ttk.Frame(tabs);tabs.add(ext,text="外部ソフト（未独立検証）")
+        summary=ttk.Label(overview,text="",justify="left");summary.pack(anchor="w",padx=8,pady=6)
+        def table(parent,columns,headers,widths):
+            frame=ttk.Frame(parent);frame.pack(fill="both",expand=True)
+            tree=ttk.Treeview(frame,columns=columns,show="headings",height=9,selectmode="browse")
+            for col,header,width in zip(columns,headers,widths):
+                tree.heading(col,text=header);tree.column(col,width=width,minwidth=50,stretch=True)
+            y=ttk.Scrollbar(frame,orient="vertical",command=tree.yview);x=ttk.Scrollbar(frame,orient="horizontal",command=tree.xview)
+            tree.configure(yscrollcommand=y.set,xscrollcommand=x.set)
+            y.pack(side="right",fill="y");x.pack(side="bottom",fill="x");tree.pack(fill="both",expand=True)
+            return tree
+        runs=table(overview,("day","provider","plan","state","stage","jobs","requests"),
+                   ("開始日","担当","指示ID","状態","工程数","測定PASS","API数"),(95,70,200,120,75,95,65))
+        ttk.Label(overview,text="選択した実行の成果・測定記録（保存時点）").pack(anchor="w",pady=(6,0))
+        detail=table(overview,("id","path","kind","status","hash"),("ジョブ","成果ファイル","判定方式","記録上の判定","記録SHA256"),(90,200,120,115,240))
+        detail_info=ttk.Label(overview,text="",wraplength=1000,justify="left");detail_info.pack(anchor="w",pady=4)
+        ttk.Label(ext,text="外部JSONは表示のみ。内容の正しさはHubで検証していません。自動実行・状態DBへの反映なし。").pack(anchor="w",padx=8,pady=8)
+        ext_summary=ttk.Label(ext,text="未読み込み");ext_summary.pack(anchor="w",padx=8)
+        ext_tree=table(ext,("id","label","state"),("項目ID","研究項目","外部報告状態"),(150,500,140))
+        evidence=tk.Text(ext,height=6,wrap="word",state="disabled");evidence.pack(fill="x",padx=8,pady=6)
+        labels={"queued":"待機","running":"実行中","paused":"一時停止","completed":"実行終了","stopped":"停止",
+                "interrupted":"中断","needs_review":"要確認","budget_reached":"予算到達","unknown":"不明",
+                "pending":"未着手","failed":"失敗報告","blocked":"保留"}
+        def clear_tree(tree):
+            for item in tree.get_children():tree.delete(item)
+        def show_detail(_=None):
+            clear_tree(detail);detail_info.configure(text="")
+            if not snapshot[0] or not runs.selection():return
+            row=next((x for x in snapshot[0]["runs"] if x["id"]==runs.selection()[0]),None)
+            if row is None:return
+            for job in row["jobs"]:
+                detail.insert("","end",values=(job["id"],job["path"],job["kind"],job["status"],job["recorded_sha256"] or "—"))
+            detail_info.configure(text="実行ID："+row["id"]+" / 保存状態："+row["phase"]+" / GitHub報告："+row["report_status"]+
+                (" / エラー："+row["error"] if row["error"] else ""))
+        def refresh():
+            state=self.store.read()
+            old=project_ids[chooser.current()] if 0<=chooser.current()<len(project_ids) else None
+            project_ids[:]=list(state.get("projects",{}))
+            if any(not r.get("project") for r in state.get("runs",{}).values()):project_ids.append("")
+            for r in state.get("runs",{}).values():
+                pid=r.get("project") or ""
+                if pid not in project_ids:project_ids.append(pid)
+            chooser.configure(values=[state.get("projects",{}).get(pid,{}).get("name","未割当" if not pid else "登録なし")+" / "+pid for pid in project_ids])
+            if not project_ids:
+                snapshot[0]=None;summary.configure(text="登録済みプロジェクト・実行履歴がありません");clear_tree(runs);clear_tree(detail);return
+            chooser.current(project_ids.index(old) if old in project_ids else 0)
+            selected=chooser.current();pid=project_ids[selected]
+            data=research_dashboard(state,pid);snapshot[0]=data;tot=data["totals"]
+            summary.configure(text="実行 "+str(tot["runs"])+" 件 / 稼働中 "+str(tot["active"])+" / 要確認 "+str(tot["review"])+
+                " / 実行終了 "+str(tot["completed_runs"])+"\n成果判定（履歴） PASS "+str(tot["passed"])+" / 未検証 "+str(tot["failed"])+
+                " / 未測定 "+str(tot["unmeasured"])+" / 全 "+str(tot["jobs"])+
+                "\nAPI "+str(tot["requests"])+" 回 / 入力 "+str(tot["input_tokens"])+" / 出力 "+str(tot["output_tokens"])+
+                " トークン / 利用量不明 "+str(tot["usage_missing"])+" 件\n保存時点の結果。研究全体の完了率・現在のファイル状態ではありません。")
+            previous=runs.selection();clear_tree(runs)
+            for row in data["runs"]:
+                jobs=row["jobs"];passed=sum(j["status"]=="PASS" for j in jobs)
+                runs.insert("","end",iid=row["id"],values=(row["day"],row["provider"],row["plan_id"],labels.get(row["state"],row["state"]),
+                    str(row["turns"])+"/"+str(row["turn_limit"]),str(passed)+"/"+str(len(jobs)) if jobs else "対象外",row["requests"]))
+            if previous and runs.exists(previous[0]):runs.selection_set(previous[0])
+            elif runs.get_children():runs.selection_set(runs.get_children()[0])
+            show_detail()
+        def show_external(_=None):
+            evidence.configure(state="normal");evidence.delete("1.0","end")
+            if external[0] and ext_tree.selection():
+                row=next((x for x in external[0]["items"] if x["id"]==ext_tree.selection()[0]),None)
+                if row:evidence.insert("1.0",row["evidence"] or "証拠説明なし")
+            evidence.configure(state="disabled")
+        def load_external():
+            filename=filedialog.askopenfilename(parent=d,filetypes=[("進捗JSON","*.json")])
+            if not filename:return
+            p=Path(filename)
+            with p.open("rb") as stream:raw=stream.read(65537)
+            if len(raw)>65536:raise ProtocolError("外部進捗は64KiB以下です")
+            data=parse_external_progress(raw.decode("utf-8"));external[0]=data
+            clear_tree(ext_tree)
+            for row in data["items"]:ext_tree.insert("","end",iid=row["id"],values=(row["id"],row["label"],labels.get(row["state"],row["state"])))
+            ext_summary.configure(text=data["source"]+" / "+data["project"]+" / revision "+data["revision"]+
+                " / "+str(len(data["items"]))+"件（外部報告・未独立検証）")
+            show_external();tabs.select(ext)
+        def copy_snapshot():
+            if snapshot[0]:
+                self.root.clipboard_clear();self.root.clipboard_append(json.dumps(snapshot[0],ensure_ascii=False,indent=2))
+        ttk.Button(bar,text="更新",command=lambda:self.safe(refresh)).pack(side="left",padx=4)
+        ttk.Button(bar,text="Hub進捗JSONコピー",command=copy_snapshot).pack(side="left")
+        ttk.Button(ext,text="外部進捗JSONを開く",command=lambda:self.safe(load_external)).pack(anchor="w",padx=8,pady=4)
+        chooser.bind("<<ComboboxSelected>>",lambda _:self.safe(refresh))
+        runs.bind("<<TreeviewSelect>>",show_detail);ext_tree.bind("<<TreeviewSelect>>",show_external)
+        refresh()
 
     def batch_dialog(self):
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools

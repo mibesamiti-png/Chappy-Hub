@@ -1083,3 +1083,34 @@ class DiscoveryTargetTests(unittest.TestCase):
             self.assertFalse(discovery_result_current(state,*args))
         state["enabled"]=False
         self.assertFalse(discovery_result_current(state,"jobs.json","p","a/b","work",True))
+
+
+class ResearchDashboardTests(unittest.TestCase):
+    def test_runtime_completion_is_not_research_success(self):
+        from app.foundation_interfaces import research_dashboard
+        plan={"id":"p1","jobs":[{"id":"a","objective_path":"a.json","objective":{"kind":"json_equals"}},
+                                 {"id":"b","objective_path":"b.py","objective":{"kind":"python_syntax"}},
+                                 {"id":"c","objective_path":"c.txt"}]}
+        state={"projects":{"p":{"name":"research"}},"runs":{
+            "batch":{"project":"p","provider":"Batch","state":"stopped","phase":"checkpoint","turns":6,"budget":{"turns":9},
+                     "batch_plan":plan,"batch_results":[{"id":"a","status":"PASS","measured_sha256":"a"*64},{"id":"b","status":"NOT_VERIFIED"}],
+                     "requests":12,"input_tokens":100,"output_tokens":50},
+            "chat":{"project":"p","state":"completed","phase":"checkpoint","requests":1},
+            "other":{"project":"q","state":"completed","requests":999}}}
+        data=research_dashboard(state,"p");tot=data["totals"]
+        self.assertEqual((tot["runs"],tot["completed_runs"],tot["passed"],tot["failed"],tot["unmeasured"],tot["requests"]),(2,1,1,1,1,13))
+        self.assertEqual(tot["review"],1);self.assertEqual(tot["jobs"],3)
+        self.assertEqual(data["runs"][0]["jobs"],[])
+        self.assertNotIn("other",[r["id"] for r in data["runs"]])
+        self.assertEqual(research_dashboard(state,"q")["totals"]["jobs"],0)
+    def test_external_progress_is_strict_data_only(self):
+        import json
+        from app.foundation_interfaces import parse_external_progress
+        from app.siwc_protocol import ProtocolError
+        doc={"schema":"chappy-external-progress-v1","source":"fixture","project":"lab","revision":"r1",
+             "items":[{"id":"test","label":"検証","state":"completed","evidence":"外部報告のみ"}]}
+        self.assertEqual(parse_external_progress(json.dumps(doc)),doc)
+        for bad in (dict(doc,command="run"),dict(doc,items=doc["items"]*2),
+                    dict(doc,items=[dict(doc["items"][0],state="PASS")]),dict(doc,source="../other")):
+            with self.assertRaises(ProtocolError):parse_external_progress(json.dumps(bad))
+        with self.assertRaises(ProtocolError):parse_external_progress('{"schema":1,"schema":2}')

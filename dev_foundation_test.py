@@ -485,6 +485,142 @@ class FoundationTests(unittest.TestCase):
         # All provider usage, token counts, actual repair ability and wall time
         # in a real AI run remain unknown.
 
+
+    def test_gpt_owner_policy_request_uses_existing_approval_and_budget(self):
+        from types import SimpleNamespace
+        from app.foundation_store import LocalPolicy,owner_policy_packet
+        from app.siwc_desktop_core import live_turn,account_key
+        session=SimpleNamespace(client_id="fixture",subject="synthetic")
+        account=account_key(session)
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            account:{"chat":{"settings":{"project":self.pid,"provider":"GPT"}}}}))
+        p=LocalPolicy(self.store,account,self.pid)
+        revision=p.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+        p.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+        scope={"account":account,"project":self.pid,"conversation":"chat",
+               "revisions":{"development_priority":revision}}
+        packet=owner_policy_packet(self.store,**scope)
+        self.assertEqual(json.loads(packet)["preferences"],{"development_priority":"COMPLETE_FIRST"})
+        for excluded in (account,self.pid,revision,"EXPLORE_FIRST"):
+            self.assertNotIn(excluded,packet)
+        response={"status":"completed","output":[{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"done"}]}],
+            "usage":{"input_tokens":12,"output_tokens":3}}
+        def run(rt,approval,**kwargs):
+            return asyncio.run(live_turn(self.vault,[],"fixture","fixture",[{"slug":"fixture"}],None,
+                lambda *_:False,rt.control.stop.is_set,before_request=rt.before_request,
+                on_response=rt.on_response,approve_request=approval,memory_scope=scope,
+                memory_runtime=rt,**kwargs))
+        with patch("app.siwc_desktop_core.ensure_session",return_value=session), \
+                patch("app.siwc_desktop_core.infer_once",return_value=response) as infer:
+            approved=[]
+            rt=self.runtime();rt.started=time.monotonic()
+            self.assertEqual(run(rt,lambda req:approved.append(deepcopy(req)) or True),"done")
+            self.assertEqual(infer.call_count,1)
+            req=infer.call_args.args[1]
+            self.assertEqual(req,approved[0])
+            self.assertNotIn("tools",req)
+            self.assertIn({"role":"user","content":packet},req["input"])
+            self.assertEqual(rt.data["requests"],1)
+            self.assertEqual(rt.data["input_tokens"],12)
+            self.assertEqual(rt.data["output_tokens"],3)
+            denied=self.runtime();denied.started=time.monotonic()
+            with self.assertRaises(ProtocolError):
+                run(denied,lambda _:False)
+            self.assertEqual(denied.data["requests"],0)
+            self.assertEqual(infer.call_count,1)
+            absent=self.runtime();absent.started=time.monotonic()
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_REQUEST_SCOPE"):
+                run(absent,None)
+            self.assertEqual(infer.call_count,1)
+            with patch("app.siwc_desktop_core.ensure_session",
+                       return_value=SimpleNamespace(client_id="fixture",subject="other")):
+                wrong=self.runtime();wrong.started=time.monotonic()
+                with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_ACCOUNT"):
+                    run(wrong,lambda _:True)
+                self.assertEqual(wrong.data["requests"],0)
+            stale=self.runtime();stale.started=time.monotonic()
+            def revoke(_):
+                p.disable("development_priority","OWNER_SELECTION",expected_revision=revision)
+                return True
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_STALE"):
+                run(stale,revoke)
+            self.assertEqual(stale.data["requests"],0)
+            self.assertEqual(infer.call_count,1)
+
+
+    def test_deepseek_owner_policy_paid_request_and_identity(self):
+        from app.foundation_store import LocalPolicy,owner_policy_packet
+        from app.siwc_desktop_core import account_key
+        from app.siwc_login import Session
+        from app.deepseek_provider import DeepSeekClient,owner_policy_turn
+        from app.collaboration_ledger import Ledger
+        from types import SimpleNamespace
+        account=account_key(SimpleNamespace(client_id="fixture",subject="synthetic"))
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            account:{"chat":{"settings":{"project":self.pid,"provider":"DeepSeek"}}}}))
+        policy=LocalPolicy(self.store,account,self.pid)
+        rev=policy.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+        policy.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+        scope={"account":account,"project":self.pid,"conversation":"chat",
+               "revisions":{"development_priority":rev}}
+        packet=owner_policy_packet(self.store,provider="DeepSeek",**scope)
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_SCOPE"):
+            owner_policy_packet(self.store,**scope)
+        auth=Vault();auth.state["session"]={"fixture":True}
+        ledger=Ledger(Vault());lock=threading.RLock()
+        client=DeepSeekClient("sk-syntheticfixture")
+        response={"status":"completed","output":[{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"done"}]}],
+            "usage":{"input_tokens":9,"output_tokens":2}}
+        def runtime():
+            rt=self.runtime();rt.started=time.monotonic()
+            rt.data.update(provider="DeepSeek",model="deepseek-flash");rt.save()
+            return rt
+        def run(rt,approval,key=lambda:"sk-syntheticfixture"):
+            return asyncio.run(owner_policy_turn(client,auth,rt,ledger,lock,scope=scope,
+                current_key=key,history=[],prompt="fixture",model="deepseek-flash",
+                approve_request=approval))
+        with patch("app.siwc_login.Session",return_value=SimpleNamespace(client_id="fixture",subject="synthetic")), \
+                patch.object(client,"_call",return_value=response) as call:
+            approvals=[];rt=runtime()
+            self.assertEqual(run(rt,lambda req:approvals.append(deepcopy(req)) or True),"done")
+            self.assertEqual(call.call_count,1)
+            body=call.call_args.args[1]
+            self.assertEqual(approvals,[{"provider":"DeepSeek","model":"deepseek-flash","paid":True,"body":body}])
+            self.assertIn({"role":"user","content":packet},body["input"])
+            self.assertNotIn("tools",body)
+            for secret in (account,self.pid,rev,"sk-syntheticfixture","EXPLORE_FIRST"):
+                self.assertNotIn(secret,json.dumps(body))
+            self.assertEqual(rt.data["requests"],1)
+            self.assertEqual(rt.data["input_tokens"],9)
+            self.assertEqual(rt.data["output_tokens"],2)
+            totals=list(ledger.totals().values())
+            self.assertEqual(totals[0]["requests"],1)
+            self.assertEqual(totals[0]["input_tokens"],9)
+            denied=runtime()
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_DENIED"):
+                run(denied,lambda _:False)
+            self.assertEqual(denied.data["requests"],0)
+            switched=runtime();keys=iter(["sk-syntheticfixture","sk-otherfixture"])
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_CREDENTIAL"):
+                run(switched,lambda _:True,key=lambda:next(keys))
+            self.assertEqual(switched.data["requests"],0)
+            wrong=runtime()
+            with patch("app.siwc_login.Session",return_value=SimpleNamespace(client_id="fixture",subject="other")):
+                with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_ACCOUNT"):
+                    run(wrong,lambda _:True)
+            self.assertEqual(wrong.data["requests"],0)
+            stale=runtime()
+            def revoke(_):
+                policy.disable("development_priority","OWNER_SELECTION",expected_revision=rev)
+                return True
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_STALE"):
+                run(stale,revoke)
+            self.assertEqual(stale.data["requests"],0)
+            self.assertEqual(call.call_count,1)
+            self.assertEqual(list(ledger.totals().values())[0]["requests"],1)
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

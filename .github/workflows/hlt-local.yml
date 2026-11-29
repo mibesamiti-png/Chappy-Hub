@@ -1,7 +1,7 @@
 name: HLT local connection candidate
 on:
   push:
-    branches: ['chappy-work/hlt-local-connection-20261129']
+    branches: ['chappy-work/hlt-*']
 permissions:
   contents: read
 jobs:

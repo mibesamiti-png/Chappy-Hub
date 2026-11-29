@@ -700,14 +700,16 @@ print('isolated fixture OK')
             self.assertTrue(actual["passed"],actual);self.assertTrue(actual["code_executed"])
             (root/"sample-run.py").write_text("print(9)",encoding="utf-8")
             self.assertFalse(measure_development_objective(ws,job,execute_python=execute)["passed"])
-        from app.foundation_python import run_debug_loop,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK
+        from app.foundation_python import run_debug_loop,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,FixedDebugApproval
         from app.foundation_runtime import Runtime,Budget,Control
         rt=Runtime(Store(Vault()),"debug-docker","",Budget(turns=2,requests=2,tools=2,early_done=False,interval=0),Control())
         def repair(prompt):
             self.assertIn("NameError",prompt);rt.before_request();rt.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
             return json.dumps({"source":"print(sum([2,3,5]))"})
-        result=run_debug_loop(rt,session,r,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,repair,lambda *_:True)
+        gate=FixedDebugApproval(rt,session,r)
+        result=run_debug_loop(rt,session,r,DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,repair,gate)
         self.assertTrue(result["success"],result);self.assertEqual(len(result["records"]),2)
+        self.assertEqual(rt.data["requests"],1);self.assertEqual(len(gate.actions),3)
         self.assertNotEqual(result["records"][0]["exit_code"],0);self.assertEqual(result["records"][1]["stdout"],"10\n")
 
 

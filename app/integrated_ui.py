@@ -1691,7 +1691,7 @@ class IntegratedApp(FoundationApp):
             d.grab_set()
             import uuid
             control=Control();stop.clear();control.stop=stop
-            budget=Budget(turns=count,requests=1 if fixed else count,tokens=30000,seconds=300,tools=count,interval=0,early_done=False)
+            budget=Budget(turns=count,requests=count,tokens=30000,seconds=300,tools=count,interval=0,early_done=False)
             runtime=Runtime(self.store,"debug:"+uuid.uuid4().hex,"",budget,control,lambda k,v:self.events.put((k,v)))
             runtime.data.update(provider="Debug",debug_provider=name,model=model)
             if fixed:
@@ -1708,6 +1708,8 @@ class IntegratedApp(FoundationApp):
             rid=None
             def before():
                 nonlocal rid
+                # Runtime.check also guards local tools, so keep one slot for the final local execution.
+                if fixed and runtime.data["requests"]!=0:raise ProtocolError("固定修正APIは1回までです")
                 runtime.before_request()
                 with self.ledger_lock:rid=self.ledger.begin(name,model)
                 if fixed:runtime.data["debug_request_ids"].append(rid);runtime.save()

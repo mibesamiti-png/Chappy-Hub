@@ -936,6 +936,52 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(next(r for r in rows if r["id"]==hlt_id)["verification"],"RECEIPT_BOUND")
         self.assertTrue(all(r["verification"]=="EVIDENCE_UNAVAILABLE_OR_CHANGED" for r in rows if r["id"] in grid_ids))
 
+
+    def test_failure_recurrence_exact_result_current_observation_and_stale_memory(self):
+        from app.foundation_store import (LocalKnowledge,LocalFailure,applicable_failure_memory,
+            HLT_MEMORY_SOURCE)
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":HLT_MEMORY_SOURCE,"run_id":"a"*32,"result_sha256":"b"*64,
+              "field":"joined_tail_minutes","value":0,"unit":"minutes"}
+        older={**fact,"run_id":"c"*32,"result_sha256":"d"*64}
+        other={**fact,"run_id":"e"*32,"field":"separate_tail_minutes","value":5}
+        ids=k.capture(lambda *a:[fact,older,other])
+        available=[fact,older,other]
+        calls=[]
+        def adapter(state,project,rid):
+            calls.append(rid);return [deepcopy(x) for x in available if x["run_id"]==rid]
+        rows={r["id"]:r for r in k.inspect(adapter)}
+        for ident,value in zip(ids,[4,4,4]):
+            f.record_synthetic_mismatch(adapter,knowledge_id=ident,
+                expected_revision=rows[ident]["history"][-1]["sha256"],value=value,unit="minutes")
+        args={"source":HLT_MEMORY_SOURCE,"result_sha256":"b"*64,
+              "observed":{"joined_tail_minutes":{"value":0,"unit":"minutes"}},
+              "claims":[{"field":"joined_tail_minutes","value":4,"unit":"minutes"}],
+              "exclude_run_id":"f"*32}
+        before=self.store.read();calls.clear()
+        out=applicable_failure_memory(before,self.pid,adapter,**args)
+        self.assertEqual(out["applicable_fields"],["joined_tail_minutes"])
+        self.assertEqual(out["repeated_fields"],["joined_tail_minutes"])
+        self.assertEqual(out["applicable_lessons"],1)
+        self.assertEqual(calls,["a"*32])
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        correct=applicable_failure_memory(before,self.pid,adapter,**{**args,
+            "claims":[{"field":"joined_tail_minutes","value":0,"unit":"minutes"}]})
+        self.assertEqual(correct["repeated_fields"],[])
+        self.assertEqual(correct["applicable_lessons"],1)
+        excluded=applicable_failure_memory(before,self.pid,adapter,**{**args,"exclude_run_id":"a"*32})
+        self.assertEqual(excluded["applicable_lessons"],0)
+        changed=applicable_failure_memory(before,self.pid,adapter,**{**args,
+            "observed":{"joined_tail_minutes":{"value":1,"unit":"minutes"}}})
+        self.assertEqual(changed["applicable_lessons"],0)
+        available.remove(fact)
+        self.assertEqual(applicable_failure_memory(before,self.pid,adapter,**args)["applicable_lessons"],0)
+        self.assertEqual(self.store.read(),before)
+        available.append(fact)
+        lesson=next(x for x in f.inspect(adapter) if x["record"]["event"]["knowledge_id"]==ids[0])
+        f.disable(lesson["id"],lesson["record"]["event_sha256"])
+        self.assertEqual(applicable_failure_memory(self.store.read(),self.pid,adapter,**args)["applicable_lessons"],0)
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

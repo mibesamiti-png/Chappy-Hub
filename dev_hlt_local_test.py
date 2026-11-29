@@ -333,3 +333,32 @@ class SavedProjectTests(unittest.TestCase):
         self.store.change(lambda s:s["projects"]["p"].update(root="changed-root"))
         from app.hlt_local import SavedProjectBinding
         with self.assertRaises(HLTError):SavedProjectBinding(self.store,"p",SESSION)
+
+
+    def test_lab_pairing_record_exact_and_masked(self):
+        from app.hlt_local import import_pairing_record
+        rec=dict(schema=1,app="Chappy-Trading-Lab",scope=SCOPE,port=12345,
+                 pairing_id=PAIR,session_id=SESSION,key_hex=KEY.hex())
+        p=import_pairing_record(json.dumps(rec))
+        self.assertEqual(p,self.p);self.assertNotIn(KEY.hex(),repr(p))
+        for bad in (dict(rec,port=True),dict(rec,scope="MARKET"),dict(rec,extra=1),dict(rec,key_hex="x")):
+            with self.assertRaises(HLTError):import_pairing_record(json.dumps(bad))
+    def test_bound_run_refuses_unbound_or_changed_identity(self):
+        from app.hlt_local import BoundRun,SavedProjectBinding
+        from app.foundation_runtime import Scheduler
+        # Existing older fixture binding has no provider-identity consent.
+        svc=BoundRun(self.binding,Scheduler(),None,threading.RLock(),vault=None,
+            catalog=[],deepseek_key=None,current_identity=lambda _:{"GPT":"a"*64},now=lambda:NOW)
+        self.assertFalse(svc.authorized())
+        with self.assertRaises(HLTError):svc.submit()
+        self.store.change(lambda s:s["hlt_project_bindings"][SESSION].update(provider_identity={"GPT":"a"*64}))
+        b=SavedProjectBinding(self.store,"p",SESSION)
+        current=[{"GPT":"a"*64}]
+        svc=BoundRun(b,Scheduler(),None,threading.RLock(),vault=None,catalog=[],
+            deepseek_key=None,current_identity=lambda _:current[0],now=lambda:NOW)
+        self.assertTrue(svc.authorized())
+        current[0]={"GPT":"b"*64}
+        self.assertFalse(svc.authorized())
+        with self.assertRaises(HLTError):svc.submit()
+        current[0]={"GPT":"a"*64};svc.stop_local()
+        self.assertFalse(svc.authorized())

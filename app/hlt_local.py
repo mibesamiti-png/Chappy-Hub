@@ -640,7 +640,7 @@ class SavedProjectBinding:
         return digest({k:v for k,v in r.items() if k not in ("revoked","run_id")})
 
     @classmethod
-    def provision(cls,store,project,pairing,*,issued,deadline,max_ticks,max_decisions,tokens,roles,approved):
+    def provision(cls,store,project,pairing,*,issued,deadline,max_ticks,max_decisions,tokens,roles,approved,provider_identity=None):
         require(approved is True and integer(issued,1,2**63-1) and integer(deadline,issued+1,issued+1800)
             and integer(max_ticks,1,40) and integer(max_decisions,1,10) and integer(tokens,1,100000)
             and keys(roles,STAGES),"HLT_SETUP")
@@ -649,9 +649,13 @@ class SavedProjectBinding:
             require(keys(role,("provider","model")) and role["provider"] in ("GPT","DeepSeek")
                 and type(role["model"]) is str and 0<len(role["model"])<=128
                 and (role["provider"]!="DeepSeek" or role["model"] in MODELS),"HLT_SETUP_MODEL")
+        require(provider_identity is None or (type(provider_identity) is dict and
+            set(provider_identity)=={role["provider"] for role in roles.values()} and
+            all(hexstr(v,64) for v in provider_identity.values())),"HLT_PROVIDER_IDENTITY")
         cfg=dict(schema=1,project=project,session_id=pairing.session_id,pairing_id=pairing.pairing_id,
             port=pairing.port,app=pairing.app,key=pairing.key.hex(),issued=issued,deadline=deadline,
-            max_ticks=max_ticks,max_decisions=max_decisions,tokens=tokens,roles=roles,revoked=False,run_id=None)
+            max_ticks=max_ticks,max_decisions=max_decisions,tokens=tokens,roles=roles,revoked=False,run_id=None,
+            provider_identity=provider_identity)
         def action(s):
             project_row=s.get("projects",{}).get(project)
             require(type(project_row) is dict and type(project_row.get("root")) is str and bool(project_row["root"]),"HLT_PROJECT_MISSING")
@@ -679,6 +683,9 @@ class SavedProjectBinding:
             require(keys(role,("provider","model")) and role["provider"] in ("GPT","DeepSeek")
                 and type(role["model"]) is str and 0<len(role["model"])<=128
                 and (role["provider"]!="DeepSeek" or role["model"] in MODELS),"HLT_BINDING_CHANGED")
+        identity=r.get("provider_identity")
+        require(identity is None or (type(identity) is dict and set(identity)=={role["provider"] for role in r["roles"].values()}
+            and all(hexstr(v,64) for v in identity.values())),"HLT_PROVIDER_IDENTITY")
         require(self._identity is None or self._static(r)==self._identity,"HLT_BINDING_CHANGED")
         return r
 
@@ -734,3 +741,104 @@ class SavedProjectBinding:
             rt=Runtime(self.store,"hlt:"+self.sid,self.project,Budget(**saved["budget"]),control,notify,run_id=r["run_id"])
             dj=DecisionJournal(j,rt)
         return j,rt,dj
+
+
+def import_pairing_record(raw):
+    """Exact Lab pairing record; trusted local owner setup only.
+    Never log, export, pass to model, or read from GitHub/command line.
+    """
+    require(type(raw) is str and 0<len(raw)<=2048,"HLT_PAIRING_RECORD")
+    obj=strict_json(raw.encode("utf-8"))
+    require(keys(obj,("schema","app","scope","port","pairing_id","session_id","key_hex"))
+        and type(obj["schema"]) is int and obj["schema"]==1 and obj["scope"]==SCOPE
+        and hexstr(obj["key_hex"],64),"HLT_PAIRING_RECORD")
+    return Pairing(obj["port"],obj["pairing_id"],obj["session_id"],bytes.fromhex(obj["key_hex"]),obj["app"])
+
+
+def provider_identity(vault,deepseek_key,roles):
+    """Fingerprint actual saved account/credential, not current UI labels.
+    Never save access/refresh tokens or DeepSeek key into HLT binding.
+    A refresh of the same GPT account is allowed; switching account/key is not.
+    """
+    from app.siwc_login import Session
+    from app.siwc_desktop_core import account_key
+    from app.deepseek_provider import normalize_key
+    used={role["provider"] for role in roles.values()}
+    out={}
+    if "GPT" in used:
+        session=vault.load().get("session")
+        require(type(session) is dict,"HLT_GPT_AUTH")
+        obj=Session(**session)
+        require(bool(obj.client_id) and bool(obj.subject),"HLT_GPT_AUTH")
+        out["GPT"]=account_key(obj)
+    if "DeepSeek" in used:
+        require(type(deepseek_key) is str,"HLT_DEEPSEEK_AUTH")
+        out["DeepSeek"]=hashlib.sha256(("hlt-deepseek-identity-v1\0"+normalize_key(deepseek_key)).encode()).hexdigest()
+    require(set(out)==used,"HLT_PROVIDER_IDENTITY")
+    return out
+
+
+class BoundRun:
+    """Host integration adapter using existing Scheduler, Runtime and provider Ledger.
+    Construct only from explicit setup and trusted host identity callbacks.
+    Candidate: no automatic startup until pairing/UI consent is integrated.
+    """
+    def __init__(self,binding,scheduler,ledger,ledger_lock,*,vault,catalog,deepseek_key,
+                 current_identity,now=lambda:int(time.time()),notify=lambda *_:None):
+        self.binding=binding;self.scheduler=scheduler;self.now=now;self.notify=notify
+        self.vault=vault;self.catalog=list(catalog);self.deepseek_key=deepseek_key
+        self.current_identity=current_identity;self.ledger=ledger;self.ledger_lock=ledger_lock
+        self.control=None;self.runtime=None
+    def authorized(self):
+        try:
+            row=self.binding.snapshot()
+            return self.binding.active(self.now()) and row.get("provider_identity") is not None and (
+                self.current_identity(row["roles"])==row["provider_identity"])
+        except Exception:return False
+    def submit(self):
+        from app.foundation_runtime import Control
+        from app.foundation_projects import validate_root,project_lock
+        from app.deepseek_provider import DeepSeekClient
+        require(self.authorized(),"HLT_PROVIDER_AUTHORITY")
+        row=self.binding.snapshot()
+        for role in row["roles"].values():
+            if role["provider"]=="GPT":
+                require(any(x.get("slug")==role["model"] for x in self.catalog),"HLT_GPT_MODEL")
+        require(self.runtime is None,"HLT_ALREADY_SUBMITTED")
+        project=self.binding.store.read()["projects"][self.binding.project]
+        root=str(validate_root(project["root"]))
+        with self.scheduler.lock:
+            require(not self.scheduler.updating and not any(
+                item[0].project==self.binding.project for item in self.scheduler.jobs.values()),"HLT_PROJECT_BUSY")
+            self.control=Control()
+            j,rt,dj=self.binding.prepare(self.control,now=self.now(),notify=self.notify)
+            self.runtime=rt
+            def allowed(op):
+                if op=="stop":return True
+                return not self.control.stop.is_set() and self.authorized()
+            client=Client(self.binding.pairing(),allowed=allowed,record_intent=j.record_intent,
+                record_receipt=j.record_receipt,now=self.now)
+            provider=ProviderDecision(self.ledger,self.ledger_lock,select=self.binding.select,
+                template=trading_lab_template,egress=lambda n,m,q:self.authorized() and
+                    self.binding.egress(n,m,q,self.now()),vault=self.vault,catalog=self.catalog,
+                deepseek_client=DeepSeekClient(self.deepseek_key) if self.deepseek_key else None)
+            def work():
+                try:
+                    with project_lock(root):
+                        result=run_finite_controller(client,j,dj,rt,now=self.now,
+                            allowed=self.authorized,egress=lambda q:self.authorized(),decide=provider)
+                    if result is not None:
+                        rt.data["hlt_terminal"]={k:result.get(k) for k in ("state","reason","completed_cycles")}
+                        rt.save()
+                except Exception:
+                    if rt.data["state"]=="queued":rt.state("needs_review")
+                    raise
+            self.scheduler.submit(rt,work,root)
+        return rt.id
+
+    def stop_local(self):
+        # Local cancellation and persistent revocation are independent of remote
+        # confirmation. Remote stop is a separate signed request, not assumed.
+        self.binding.revoke()
+        if self.runtime is not None:
+            self.scheduler.stop(self.runtime.id)

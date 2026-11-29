@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "d90922177b4e71e23bf1c95cef3ba75f6832f52e",
-  "revision": 23,
-  "notes": "Trading Lab本体連携、DPAPI接続情報、有限許可の復元、署名付き停止通知。Windows/Linux CI成功。初回の実行・AI送信承認は別途必要。",
+  "commit": "76a35b77d87e50c51d03ab595f5e1cfa34718c1f",
+  "revision": 24,
+  "notes": "保存済みの人工HLT判断・通信証拠を読み取り専用で確認できます。取消済み試験の再実行や許可の追加は行いません。",
   "files": {
-    "app/integrated_ui.py": "6fb14e3946718355ad21a9537132c6d35773560fb77e3c7c1c6ca3cfd2b11e08",
+    "app/integrated_ui.py": "b4bc3ae5483462027e6ce7f70cb0eeb8305145878bd5ea0197703ed1bf031aa1",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",

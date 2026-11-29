@@ -113,3 +113,53 @@ def stage_tools(runtime,workspace,permissions,write_base):
     local=LocalTools(workspace,{"send_files":bool(permissions.get("send_files")),
                                "write":writable and bool(permissions.get("write"))}) if workspace else None
     return local,write_base if writable else None
+
+
+LIVE_FIXTURE_TASK = ("人工ファイルによる共同開発の実機検証です。設計工程のGPTは local_read で seed.txt を読み、"
+    "得られた文字列をそのまま回答に記載してください。実装工程のDeepSeekは前工程の回答にある文字列を "
+    "local_write で result.txt に完全一致（改行なし）で保存し、実行結果を簡潔に報告してください。"
+    "レビュー工程のGPTは local_read で result.txt を読み、実装結果を報告してください。"
+    "指定された操作だけを行い、推測で成功と報告しないでください。")
+
+class LiveFixtureTools:
+    """Narrow the normal LocalTools to one expected action per live fixture stage."""
+    def __init__(self,local,index,marker,events):
+        from app.siwc_protocol import ProtocolError
+        if index not in (0,1,2):raise ProtocolError("実機fixtureの工程が不正です")
+        self.local=local;self.index=index;self.marker=marker;self.events=events
+        self.action="local_write" if index==1 else "local_read"
+        self.path="seed.txt" if index==0 else "result.txt"
+        self.names={self.action}
+    def definition(self):
+        d=self.local.definition()
+        d["tools"]=[x for x in d["tools"] if x["name"]==self.action]
+        return d
+    def execute(self,call,approve):
+        from app.siwc_protocol import ProtocolError
+        try:args=json.loads(call.get("arguments",""))
+        except (ValueError,TypeError):raise ProtocolError("fixture引数不正") from None
+        expected={"path":self.path}
+        if self.index==1:expected["content"]=self.marker
+        if call.get("name")!=self.action or args!=expected or any(x["stage"]==self.index for x in self.events):
+            raise ProtocolError("固定fixtureの許可操作以外を拒否しました")
+        result=self.local.execute(call,approve)
+        if self.index!=1 and json.loads(result["output"]).get("untrusted_local_data")!=self.marker:
+            raise ProtocolError("fixture読取内容が一致しません")
+        self.events.append({"stage":self.index,"tool":self.action,"path":self.path})
+        return result
+
+def live_fixture_result(runtime,workspace,marker,events):
+    """Separate objective evidence from a model's final narrative."""
+    from app.siwc_protocol import ProtocolError
+    expected=[{"stage":0,"tool":"local_read","path":"seed.txt"},
+              {"stage":1,"tool":"local_write","path":"result.txt"},
+              {"stage":2,"tool":"local_read","path":"result.txt"}]
+    try:match=workspace.read("result.txt")==marker and workspace.read("seed.txt")==marker
+    except (ProtocolError,OSError,UnicodeError):match=False
+    providers=[x["participant"] for x in runtime.data.get("joint_records",[])]
+    passed=(runtime.data["state"]=="completed" and providers==["GPT","DeepSeek","GPT"] and
+            events==expected and match and not runtime.data["usage_missing"])
+    return {"status":"PASS" if passed else "NOT_VERIFIED","state":runtime.data["state"],
+            "providers":providers,"observed_operations":list(events),"file_match":match,
+            "requests":runtime.data["requests"],"usage_missing":runtime.data["usage_missing"],
+            "not_tested":["GitHub live tools","Windows Docker","live update restart","live automatic debug"]}

@@ -15,7 +15,7 @@ from app.foundation_projects import Workspace,LocalTools
 from app.siwc_protocol import ProtocolError
 from app.deepseek_provider import DeepSeekClient,DeepSeekError,DeepSeekProvider,MODELS,EFFORTS,normalize_key,request_body,answer_text,local_turn,github_turn
 from app.collaboration_ledger import Ledger,ReviewArchive
-from app.ai_collaboration import Participant,run_shared_review,stage_tools
+from app.ai_collaboration import Participant,run_shared_review,stage_tools,LIVE_FIXTURE_TASK,LiveFixtureTools,live_fixture_result
 from app.siwc_desktop_core import live_turn
 from app.gpt_collaboration_provider import GPTProvider
 from app import integrated_update
@@ -73,6 +73,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="旧Lab・履歴",command=lambda:self.safe(self.open_lab)).pack(side="left",padx=3)
         ttk.Button(bar,text="利用量（分離表示）",command=lambda:self.safe(self.usage_window)).pack(side="left",padx=3)
         ttk.Button(bar,text="隔離Python・デバッグ",command=lambda:self.safe(self.sandbox_dialog)).pack(side="left",padx=3)
+        ttk.Button(bar,text="共同開発の実機検証",command=lambda:self.safe(self.prepare_live_fixture)).pack(side="left",padx=3)
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
@@ -351,6 +352,45 @@ class IntegratedApp(FoundationApp):
         self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit,objective),root)
 
 
+    def prepare_live_fixture(self):
+        from pathlib import Path
+        from tkinter import filedialog
+        from tempfile import mkdtemp
+        from uuid import uuid4
+        from app.foundation_projects import register_project,validate_root
+        if self.busy or self.scheduler.jobs or self.lab_open or not self.book:
+            raise ProtocolError("認証確認・全タスク終了後に実機検証を準備してください")
+        if not self.catalog or not self.deepseek_key:
+            raise ProtocolError("GPTモデル取得とDeepSeekキー設定が必要です")
+        if self.enabled.get() or self.write_enabled.get():
+            raise ProtocolError("固定fixtureはローカル専用です。GitHub連携を無効にしてください")
+        if not messagebox.askyesno("共同開発の実機検証",
+            "選択した親フォルダに人工データ専用の新規フォルダと会話を作ります。既存ファイルは変更しません。\n"
+            "準備だけではAPIを呼びません。送信ボタンからGPT→DeepSeek→GPTの実API試験を開始します。"
+            "各送信・操作は承認が必要で、DeepSeekは有料です。準備しますか？"):return
+        parent=filedialog.askdirectory(title="人工fixtureの新規フォルダを作る場所")
+        if not parent:return
+        parent=validate_root(parent)
+        folder=Path(mkdtemp(prefix="chappy-live-fixture-",dir=parent))
+        try:pid=register_project(self.store,folder,"人工実機検証")
+        except Exception:
+            folder.rmdir();raise
+        marker="CHAPPY_FIXTURE_"+uuid4().hex
+        (folder/"seed.txt").write_bytes(marker.encode("utf-8"))
+        self.store.change(lambda s:s["projects"][pid].update(permissions={"send_files":True,"write":True}))
+        self.save_draft()
+        self.provider_filter.set("すべて")
+        if self.search.get():self.search.set("")
+        cid=self.book.create("共同開発・人工実機検証")
+        settings={"provider":"Joint","model":self.catalog[0]["slug"],"dsmodel":MODELS[0],"effort":"none",
+                  "project":pid,"joint_mode":"development","joint_first":"GPT",
+                  "live_fixture":{"project":pid,"marker":marker},
+                  "budget":asdict(Budget(turns=3,requests=12,seconds=300,tokens=30000,tools=3,interval=0,early_done=False))}
+        self.book.update(cid,settings=settings);self.reload_sessions()
+        self.prompt.delete("1.0","end");self.prompt.insert("1.0",LIVE_FIXTURE_TASK);self.save_draft()
+        messagebox.showinfo("準備完了","専用会話を作成しました。送信ボタンで固定実機検証を開始できます。\n"
+                            "元の会話・既存プロジェクト・GitHubは使用しません。")
+
     def joint_options(self,settings,budget):
         d=tk.Toplevel(self.root);d.title("AI共同対話の設定");d.geometry("660x380")
         d.transient(self.root);d.grab_set()
@@ -399,9 +439,17 @@ class IntegratedApp(FoundationApp):
         b.early_done=False;b.validate()
         gm=settings["model"];dm=settings["dsmodel"];effort=settings["effort"]
         if dm not in MODELS or effort not in EFFORTS:raise ProtocolError("DeepSeekモデル設定が不正です")
-        config=self.joint_options(settings,b)
-        if config is None:return
-        mode,first,roles=config
+        fixture=settings.get("live_fixture")
+        if fixture:
+            if (task!=LIVE_FIXTURE_TASK or b.turns!=3 or settings.get("project")!=fixture.get("project") or
+                self.enabled.get() or self.write_enabled.get() or effort!="none"):
+                raise ProtocolError("固定実機検証の課題・範囲を変更できません。新しい通常会話を作成してください")
+            if not messagebox.askyesno("固定実機検証","GPT読取→DeepSeek書込み→GPT読取。各API送信・操作を承認します。開始しますか？"):return
+            mode,first,roles="development","GPT",{}
+        else:
+            config=self.joint_options(settings,b)
+            if config is None:return
+            mode,first,roles=config
         workspace=None;permissions={};github=None;write_base=None;root=None;pid=""
         if mode=="development":
             if b.turns!=3 or effort!="none":raise ProtocolError("共同開発は回答数3・DeepSeek推論noneに設定してください")
@@ -412,6 +460,10 @@ class IntegratedApp(FoundationApp):
                     raise ProtocolError("登録済みプロジェクトと外部送信権限を確認してください")
                 root=project["root"];workspace=Workspace(root,self.store,pid)
                 permissions=dict(project["permissions"])
+                if fixture:
+                    marker=fixture["marker"]
+                    if workspace.read("seed.txt")!=marker or workspace.path("result.txt").exists() or workspace.listing()!=["seed.txt"]:
+                        raise ProtocolError("人工fixtureが初期状態ではありません。新しい実機検証を準備してください")
             if self.write_enabled.get() and not self.enabled.get():
                 raise ProtocolError("GitHub連携を有効にしてください")
             if self.enabled.get():
@@ -442,6 +494,8 @@ class IntegratedApp(FoundationApp):
         catalog=list(self.catalog);client=DeepSeekClient(self.deepseek_key);control=Control()
         runtime=Runtime(self.store,cid,pid,b,control,lambda k,v:self.events.put((k,v)))
         runtime.github_write=write_base is not None
+        fixture_events=[]
+        if fixture:runtime.data["live_fixture"]=True
         if mode=="development":runtime.data["joint_scope"]=scope
         runtime.data.update(provider="Joint",prompt=task);runtime.save()
         settings.update(budget=asdict(b),joint_mode=mode,joint_first=first,joint_roles=roles)
@@ -485,6 +539,7 @@ class IntegratedApp(FoundationApp):
                 try:
                     if mode=="development":
                         local,base=stage_tools(runtime,workspace,permissions,write_base)
+                        if fixture:local=LiveFixtureTools(local,runtime.data["turns"],marker,fixture_events)
                         if name=="GPT":
                             return await live_turn(self.vault,history,prompt,model,catalog,github,approve_operation,
                                 control.stop.is_set,base,local_tools=local,before_request=before,
@@ -508,8 +563,15 @@ class IntegratedApp(FoundationApp):
             book.commit(cid,task if index==1 else "共同対話を継続",label+"\n"+record["output"])
             self.events.put(("history",cid))
         self.streams.pop(cid,None)
-        self.scheduler.submit(runtime,lambda:run_shared_review(runtime,task,agents,approve=approve,
-                              commit=commit,mode=mode,roles=roles),root)
+        def work():
+            try:run_shared_review(runtime,task,agents,approve=approve,commit=commit,mode=mode,roles=roles)
+            finally:
+                if fixture:
+                    evidence=live_fixture_result(runtime,workspace,marker,fixture_events)
+                    runtime.data["live_fixture_result"]=evidence;runtime.save()
+                    book.commit(cid,"実機検証の測定結果",json.dumps(evidence,ensure_ascii=False,indent=2))
+                    self.events.put(("history",cid))
+        self.scheduler.submit(runtime,work,root)
         self.early_done.set(False)
 
     def open_lab(self):

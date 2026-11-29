@@ -809,3 +809,40 @@ class DebugLoopTests(unittest.TestCase):
         self.fixture([self.result(code=1)])
         with self.assertRaises(ProtocolError):self.run_loop(repair="print(3)")
         self.assertEqual(len(self.runs),1)
+
+
+class LiveFixtureEvidenceTests(unittest.TestCase):
+    def test_exact_operations_and_actual_file_proof(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from types import SimpleNamespace
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.ai_collaboration import LiveFixtureTools,live_fixture_result
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();store=Store(Vault());ws=Workspace(root,store,"fixture")
+            marker="CHAPPY_FIXTURE_TEST";(root/"seed.txt").write_text(marker,encoding="utf-8")
+            events=[]
+            def tool(index):return LiveFixtureTools(LocalTools(ws,{"send_files":True,"write":index==1}),index,marker,events)
+            def call(name,args):return {"name":name,"call_id":"fixture","arguments":json.dumps(args)}
+            approve=lambda *_:True
+            with self.assertRaises(ProtocolError):tool(0).execute(call("local_read",{"path":"other.txt"}),approve)
+            tool(0).execute(call("local_read",{"path":"seed.txt"}),approve)
+            with self.assertRaises(ProtocolError):tool(1).execute(call("local_write",{"path":"result.txt","content":"wrong"}),approve)
+            tool(1).execute(call("local_write",{"path":"result.txt","content":marker}),approve)
+            runtime=SimpleNamespace(data={"state":"completed","joint_records":[{"participant":x} for x in ("GPT","DeepSeek","GPT")],
+                                          "requests":6,"usage_missing":0})
+            self.assertEqual(live_fixture_result(runtime,ws,marker,events)["status"],"NOT_VERIFIED")
+            tool(2).execute(call("local_read",{"path":"result.txt"}),approve)
+            self.assertEqual(live_fixture_result(runtime,ws,marker,events)["status"],"PASS")
+            (root/"result.txt").write_text("wrong",encoding="utf-8")
+            self.assertEqual(live_fixture_result(runtime,ws,marker,events)["status"],"NOT_VERIFIED")
+    def test_provider_claims_are_not_evidence(self):
+        from types import SimpleNamespace
+        from app.ai_collaboration import live_fixture_result
+        runtime=SimpleNamespace(data={"state":"completed","joint_records":[{"participant":x} for x in ("GPT","DeepSeek","GPT")],
+                                      "requests":3,"usage_missing":0})
+        ws=SimpleNamespace(read=lambda _: "marker")
+        self.assertEqual(live_fixture_result(runtime,ws,"marker",[])["status"],"NOT_VERIFIED")

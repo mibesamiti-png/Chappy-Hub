@@ -35,6 +35,20 @@ class FoundationTests(unittest.TestCase):
         self.pid=register_project(self.store,self.root,'fixture')
         self.w=Workspace(self.root,self.store,self.pid)
 
+    def test_unchanged_draft_skips_encryption_write_and_preserves_other_state(self):
+        with patch.object(self.vault,'save',wraps=self.vault.save) as save:
+            self.assertTrue(self.store.save_draft('account','chat','first'))
+            for _ in range(5):self.assertFalse(self.store.save_draft('account','chat','first'))
+            self.assertEqual(save.call_count,1)
+            self.store.change(lambda s:s.update(sentinel={'retained':True}))
+            self.assertTrue(self.store.save_draft('account','chat',''))
+            self.assertFalse(self.store.save_draft('account','chat',''))
+            self.assertTrue(self.store.save_draft('other','chat','first'))
+            self.assertEqual(save.call_count,4)
+        state=self.store.read()
+        self.assertEqual(state['drafts'],{'account':{'chat':''},'other':{'chat':'first'}})
+        self.assertEqual(state['sentinel'],{'retained':True})
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

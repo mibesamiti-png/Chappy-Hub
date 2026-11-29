@@ -27,6 +27,17 @@ class Store:
             return deepcopy(result)
 
 
+    def save_draft(self,account,cid,content):
+        """Compare against durable state under the existing vault lock."""
+        with self.lock:
+            state=self.vault.load()
+            drafts=state.get('drafts',{}).get(account,{})
+            if cid in drafts and drafts[cid]==content:return False
+            state.setdefault('drafts',{}).setdefault(account,{})[cid]=content
+            self.vault.save(state)
+            return True
+
+
 class LocalKnowledge:
     """Versioned, local-only knowledge in the existing Store.
 

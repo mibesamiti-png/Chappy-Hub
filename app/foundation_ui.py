@@ -55,7 +55,7 @@ class FoundationApp(BaseApp):
     def save_draft(self):
         if self.book and self.cid and self.cid in self.book.chats:
             cid=self.cid;content=self.prompt.get('1.0','end-1c')
-            self.store.change(lambda s:s.setdefault('drafts',{}).setdefault(self.book.key,{}).__setitem__(cid,content))
+            self.store.save_draft(self.book.key,cid,content)
 
     def save_draft_tick(self):
         self.safe(self.save_draft)

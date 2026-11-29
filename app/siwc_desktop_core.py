@@ -165,11 +165,15 @@ async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:F
             request.pop("tools",None)
     raise ProtocolError("tool budget exhausted")
 
-async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,write_base=None,*,local_tools=None,before_request=lambda:None,on_response=lambda _:None,on_delta=lambda _:None,on_tool=lambda:None):
+async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,write_base=None,*,local_tools=None,before_request=lambda:None,on_response=lambda _:None,on_delta=lambda _:None,on_tool=lambda:None,approve_request=None):
     async def infer(req):
         def request():
+            if stopped() or (approve_request is not None and not approve_request(deepcopy(req))) or stopped():
+                raise ProtocolError("API送信を停止しました")
+            session=ensure_session(vault)
+            if stopped():raise ProtocolError("API送信を停止しました")
             before_request()
-            response=infer_once(ensure_session(vault),req,on_delta=on_delta,stopped=stopped)
+            response=infer_once(session,req,on_delta=on_delta,stopped=stopped)
             on_response(response)
             return response
         return await asyncio.to_thread(request)

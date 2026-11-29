@@ -479,3 +479,71 @@ class SharedReviewTests(unittest.TestCase):
                           on_response=lambda r:order.append("report"))
             asyncio.run(p.complete([],"task","gpt-test",stopped=lambda:False,on_delta=lambda _:None))
         self.assertEqual(order,["reserve","infer","report"])
+
+
+class JointDevelopmentTests(unittest.TestCase):
+    def test_three_stages_real_local_file_and_readonly_guards(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,register_project
+        from app.foundation_runtime import Runtime,Budget,Control
+        from app.ai_collaboration import Participant,run_shared_review,stage_tools
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();store=Store(Vault());pid=register_project(store,root,"fixture")
+            ws=Workspace(root,store,pid)
+            runtime=Runtime(store,"joint",pid,Budget(turns=3,requests=6,interval=0,early_done=False),Control())
+            observed=[];commits=[]
+            async def complete(history,prompt,model,**kw):
+                index=runtime.data["turns"]
+                local,base=stage_tools(runtime,ws,{"send_files":True,"write":True},"main")
+                observed.append((model,index,base,prompt))
+                runtime.before_request()
+                runtime.on_response({"usage":{"input_tokens":1,"output_tokens":2}})
+                write={"name":"local_write","call_id":"fixture","arguments":json.dumps({"path":"result.txt","content":"done"})}
+                if index==1:
+                    runtime.on_tool();local.execute(write,lambda *_:True)
+                    return "result.txt created"
+                with self.assertRaises(ProtocolError):local.execute(write,lambda *_:True)
+                self.assertNotIn("local_write",[x["name"] for x in local.definition()["tools"]])
+                if index==2:
+                    read={"name":"local_read","call_id":"read","arguments":json.dumps({"path":"result.txt"})}
+                    runtime.on_tool();self.assertIn("done",local.execute(read,lambda *_:True)["output"])
+                return "reviewed" if index==2 else "plan"
+            agents=[Participant("GPT","gpt",complete),Participant("DeepSeek","ds",complete)]
+            run_shared_review(runtime,"fixture",agents,approve=lambda *_:True,
+                commit=lambda rec,i:commits.append(rec),mode="development")
+            self.assertEqual([(x[0],x[1],x[2]) for x in observed],[("gpt",0,None),("ds",1,"main"),("gpt",2,None)])
+            self.assertIn("plan",observed[1][3]);self.assertIn("result.txt created",observed[2][3])
+            self.assertEqual(ws.read("result.txt"),"done")
+            self.assertEqual(runtime.data["state"],"completed")
+            self.assertEqual(runtime.data["tools"],2)
+            self.assertEqual(len(commits),3)
+    def test_development_requires_three_stages(self):
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_runtime import Runtime,Budget,Control
+        from app.ai_collaboration import Participant,run_shared_review
+        from app.siwc_protocol import ProtocolError
+        r=Runtime(Store(Vault()),"joint","",Budget(turns=4,early_done=False),Control())
+        with self.assertRaises(ProtocolError):
+            run_shared_review(r,"fixture",[Participant("GPT","g",None),Participant("DeepSeek","d",None)],
+                              approve=lambda *_:True,commit=lambda *_:None,mode="development")
+    def test_gpt_exact_request_approval_precedes_inference(self):
+        import asyncio
+        from app.siwc_desktop_core import live_turn
+        from app.siwc_protocol import ProtocolError
+        with patch("app.siwc_desktop_core.infer_once") as infer,patch("app.siwc_desktop_core.ensure_session") as session:
+            with self.assertRaises(ProtocolError):
+                asyncio.run(live_turn(None,[],"fixture","g",[{"slug":"g"}],None,lambda *_:True,lambda:False,
+                    approve_request=lambda body:False))
+            infer.assert_not_called();session.assert_not_called()
+            seen=[]
+            def approved(body):seen.append(body);return True
+            infer.return_value=response("ok")
+            self.assertEqual(asyncio.run(live_turn(None,[],"fixture","g",[{"slug":"g"}],None,lambda *_:True,lambda:False,
+                    approve_request=approved)),"ok")
+            self.assertEqual(seen[0]["input"][-1]["content"],"fixture")
+            infer.assert_called_once()

@@ -11,7 +11,8 @@ from app.foundation_projects import Workspace,LocalTools
 from app.siwc_protocol import ProtocolError
 from app.deepseek_provider import DeepSeekClient,DeepSeekError,DeepSeekProvider,MODELS,EFFORTS,normalize_key,request_body,answer_text,local_turn,github_turn
 from app.collaboration_ledger import Ledger,ReviewArchive
-from app.ai_collaboration import Participant,run_shared_review
+from app.ai_collaboration import Participant,run_shared_review,stage_tools
+from app.siwc_desktop_core import live_turn
 from app.gpt_collaboration_provider import GPTProvider
 from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
@@ -157,7 +158,7 @@ class IntegratedApp(FoundationApp):
         self.capability_label.set({
             "GPT":"GPT：プロジェクト・GitHub操作対応（個別承認）",
             "DeepSeek":"DeepSeek：ローカル・GitHub操作対応（推論none・個別承認）。",
-            "共同":"GPT＋DeepSeek：交互に回答・レビュー。送信毎に承認。ツール操作なし。",
+            "共同":"GPT＋DeepSeek：共同対話・3工程の共同開発。各送信・操作を承認。",
             "未対応":"未対応のプロバイダです。送信できません。",
             None:"会話を選択するか、新規会話を作成してください。"
         }[p])
@@ -328,11 +329,11 @@ class IntegratedApp(FoundationApp):
 
 
     def joint_options(self,settings,budget):
-        d=tk.Toplevel(self.root);d.title("AI共同対話の設定");d.geometry("600x320")
+        d=tk.Toplevel(self.root);d.title("AI共同対話の設定");d.geometry("660x380")
         d.transient(self.root);d.grab_set()
         values={}
         for key,label,options,default in [
-            ("mode","対話形式",("review","discussion"),settings.get("joint_mode","review")),
+            ("mode","対話形式（development＝共同開発）",("review","discussion","development"),settings.get("joint_mode","review")),
             ("first","最初のAI",("GPT","DeepSeek"),settings.get("joint_first","GPT"))]:
             ttk.Label(d,text=label).pack(anchor="w",padx=12)
             w=ttk.Combobox(d,values=options,state="readonly");w.set(default);w.pack(fill="x",padx=12,pady=3)
@@ -343,7 +344,8 @@ class IntegratedApp(FoundationApp):
             values[name]=w
         ttk.Label(d,text=f"最大 {budget.turns} 回の回答／{budget.requests} リクエスト／{budget.seconds} 秒。\n"
                   "DeepSeekは有料API。各送信先と本文を個別確認します。\n"
-                  "この対話はテキスト限定。過去の会話は自動共有しません。").pack(anchor="w",padx=12,pady=8)
+                  "review/discussion：テキスト限定。development：3回答固定。\n"
+                  "設計→実装→レビュー、実装のみ変更可能。過去の会話は自動共有しません。").pack(anchor="w",padx=12,pady=8)
         result=[]
         def ok():
             roles={n:values[n].get().strip() for n in ("GPT","DeepSeek")}
@@ -360,16 +362,14 @@ class IntegratedApp(FoundationApp):
         if self.busy or self.current_run() or self.lab_open:raise ProtocolError("実行中です")
         if not self.deepseek_key or not self.catalog or self.model.current()<0:
             raise ProtocolError("GPTの認証・モデルとDeepSeekキーを確認してください")
-        if self.enabled.get() or self.write_enabled.get():
-            raise ProtocolError("共同対話はテキスト限定です。GitHub連携を無効にしてください")
         if any(getattr(r,"github_write",False) for r,_,_ in self.scheduler.jobs.values()):
             raise ProtocolError("GitHub書き込みタスクの終了を待ってください")
         cid=self.cid;book=self.book;task=self.prompt.get("1.0","end").strip()
         if not task:return
         if len(task)>12000:raise ProtocolError("共同対話の課題は12000文字以内です")
         self.save_model();settings=book.chats[cid].get("settings",{})
-        if settings.get("project") or settings.get("instructions"):
-            raise ProtocolError("共同対話ではプロジェクト・会話指示を自動共有しません。課題本文に明示してください")
+        if settings.get("instructions"):
+            raise ProtocolError("共同対話では会話指示を自動共有しません。課題本文に明示してください")
         b=Budget(**settings.get("budget",{}));b.turns=int(self.count.get())
         if not 2<=b.turns<=10:raise ProtocolError("共同対話の合計回答数は2～10です")
         if b.end_text or b.objective_path:raise ProtocolError("共同対話は固定回答回数で終了します")
@@ -379,8 +379,47 @@ class IntegratedApp(FoundationApp):
         config=self.joint_options(settings,b)
         if config is None:return
         mode,first,roles=config
+        workspace=None;permissions={};github=None;write_base=None;root=None;pid=""
+        if mode=="development":
+            if b.turns!=3 or effort!="none":raise ProtocolError("共同開発は回答数3・DeepSeek推論noneに設定してください")
+            pid=settings.get("project","")
+            if pid:
+                project=self.store.read().get("projects",{}).get(pid)
+                if not project or not project["permissions"].get("send_files"):
+                    raise ProtocolError("登録済みプロジェクトと外部送信権限を確認してください")
+                root=project["root"];workspace=Workspace(root,self.store,pid)
+                permissions=dict(project["permissions"])
+            if self.write_enabled.get() and not self.enabled.get():
+                raise ProtocolError("GitHub連携を有効にしてください")
+            if self.enabled.get():
+                parts=self.repo.get().strip().split("/")
+                files=list((ROOT/".github-mcp-probe").rglob("github-mcp-server.exe"))
+                if len(parts)!=2 or len(files)!=1 or not self.token:
+                    raise ProtocolError("GitHubリポジトリ・トークン・MCPを確認してください")
+                branch=self.branch.get().strip()
+                github=(str(files[0].resolve()),parts[0],parts[1],"refs/heads/"+branch,self.token)
+                from app.github_mcp_bridge import GitHubReadBridge
+                GitHubReadBridge(parts[0],parts[1],github[3])
+                if self.write_enabled.get():
+                    from app.github_project_write_tools import ProjectWriteTools
+                    write_base=self.writebase.get().strip()
+                    ProjectWriteTools(parts[0],parts[1],branch,write_base)
+                    if not root:root=str(ROOT/".github-write-resource")
+            if not workspace and not github:raise ProtocolError("共同開発にはプロジェクトまたはGitHub連携が必要です")
+            if not permissions.get("write") and write_base is None:
+                raise ProtocolError("共同開発の実装工程には書き込み権限が必要です")
+            if write_base is not None and self.scheduler.jobs:
+                raise ProtocolError("GitHub書き込みは他タスク終了後に開始してください")
+            scope={"local_root":root if workspace else None,"local_permissions":permissions,
+                   "github":list(github[1:4]) if github else None,"draft_pr_base":write_base}
+            if not messagebox.askyesno("共同開発の範囲",json.dumps(scope,ensure_ascii=False,indent=2)
+                +"\n実装担当のみ変更可能。各API送信と各操作は個別承認。開始しますか？"):return
+        elif settings.get("project") or self.enabled.get() or self.write_enabled.get():
+            raise ProtocolError("テキスト共同対話ではプロジェクト・GitHub連携を無効にしてください")
         catalog=list(self.catalog);client=DeepSeekClient(self.deepseek_key);control=Control()
-        runtime=Runtime(self.store,cid,"",b,control,lambda k,v:self.events.put((k,v)))
+        runtime=Runtime(self.store,cid,pid,b,control,lambda k,v:self.events.put((k,v)))
+        runtime.github_write=write_base is not None
+        if mode=="development":runtime.data["joint_scope"]=scope
         runtime.data.update(provider="Joint",prompt=task);runtime.save()
         settings.update(budget=asdict(b),joint_mode=mode,joint_first=first,joint_roles=roles)
         book.update(cid,settings=settings)
@@ -397,14 +436,43 @@ class IntegratedApp(FoundationApp):
                 runtime.before_request()
                 with self.ledger_lock:rid=self.ledger.begin(name,model)
             def report(response):
+                nonlocal rid
                 runtime.on_response(response)
                 with self.ledger_lock:self.ledger.record(rid,response)
+                rid=None
+            def approve_operation(action,args):
+                runtime.check()
+                allowed=approve(name,model,json.dumps({"operation":action,"details":args,
+                    "scope":scope if mode=="development" else None},ensure_ascii=False,indent=2))
+                if allowed:runtime.check()
+                return allowed
+            def approve_body(body):
+                return approve_operation("API送信",body)
+            def send(body):
+                if not approve_body(body):raise ProtocolError("API送信を停止しました")
+                before()
+                result=client._call("/responses",body,stopped=control.stop.is_set)
+                report(result)
+                return result
             provider=(GPTProvider(self.vault,catalog,before_request=before,on_response=report) if name=="GPT"
                       else DeepSeekProvider(client,effort=effort,max_output=2048,before_request=before,on_response=report))
             async def complete(history,prompt,model,**kwargs):
                 nonlocal rid
                 rid=None
-                try:return await provider.complete(history,prompt,model,**kwargs)
+                try:
+                    if mode=="development":
+                        local,base=stage_tools(runtime,workspace,permissions,write_base)
+                        if name=="GPT":
+                            return await live_turn(self.vault,history,prompt,model,catalog,github,approve_operation,
+                                control.stop.is_set,base,local_tools=local,before_request=before,
+                                on_response=report,on_tool=runtime.on_tool,approve_request=approve_body)
+                        from app.deepseek_provider import tool_turn
+                        if github:
+                            return await github_turn(history,prompt,model,local,send,approve_operation,
+                                github,base,approve_github=approve_operation,on_tool=runtime.on_tool,stopped=control.stop.is_set)
+                        return await tool_turn(history,prompt,model,local,send,approve_operation,
+                                on_tool=runtime.on_tool,stopped=control.stop.is_set)
+                    return await provider.complete(history,prompt,model,**kwargs)
                 except DeepSeekError as e:raise ProtocolError(str(e)) from None
                 finally:
                     if rid is not None:
@@ -418,7 +486,7 @@ class IntegratedApp(FoundationApp):
             self.events.put(("history",cid))
         self.streams.pop(cid,None)
         self.scheduler.submit(runtime,lambda:run_shared_review(runtime,task,agents,approve=approve,
-                              commit=commit,mode=mode,roles=roles))
+                              commit=commit,mode=mode,roles=roles),root)
         self.early_done.set(False)
 
     def open_lab(self):

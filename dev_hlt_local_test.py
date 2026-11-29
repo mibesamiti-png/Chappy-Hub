@@ -441,3 +441,31 @@ class AssignedAcceptanceTests(unittest.TestCase):
         abstain=dict(model_response_template(t),kind="no_proposal",budget_minutes=0,max_tests=0)
         self.assertEqual(assemble_provider_payload(abstain,t),t)
         validate_acceptance_payload(t,t,q)
+
+
+    def test_followup_model_chooses_continuation_hub_copies_prior_exactly(self):
+        from app.hlt_local import (digest,trading_lab_template,model_response_template,assemble_provider_payload,
+            validate_provider_payload,validate_acceptance_payload,acceptance_prompt)
+        q=self.request();q["cycle"]=2
+        prior=dict(decision="propose",next_question="Reconcile volume",next_method="Use saved counts",
+            next_expected_evidence="Use the same saved result",next_stop_condition="Stop after reconciliation",
+            budget_minutes=5,max_tests=1)
+        q["context"]["previous"]={"response":prior};q["request_sha256"]=digest(q["context"])
+        t=trading_lab_template(q)
+        ai=dict(kind="proposal",novelty="Assigned engineering reconciliation")
+        self.assertEqual(set(model_response_template(t,q)),{"kind","novelty"})
+        self.assertEqual(json.loads(acceptance_prompt(q,t).split("\n")[-1])["response_template"],model_response_template(t,q))
+        v=assemble_provider_payload(ai,t,q)
+        for k in ("question","method","expected_evidence","stop_condition"):
+            self.assertEqual(v[k],prior["next_"+k])
+        self.assertEqual((v["budget_minutes"],v["max_tests"]),(5,1))
+        validate_provider_payload(v,t);validate_acceptance_payload(v,t,q)
+        # Reproduce the observed one-word paraphrase in a legacy full reply.
+        old=dict(v,expected_evidence="Use the same saved measured result")
+        with self.assertRaisesRegex(HLTError,"HLT_PROVIDER_NEXT_PLAN"):
+            validate_acceptance_payload(assemble_provider_payload(old,t,q),t,q)
+        for bad in (dict(ai,expected_evidence="Changed evidence"),dict(ai,budget_minutes=6),dict(ai,kind="unknown"),
+                    dict(ai,kind="no_proposal")):
+            with self.assertRaises(HLTError):assemble_provider_payload(bad,t,q)
+        self.assertEqual(assemble_provider_payload(dict(kind="no_proposal",novelty=""),t,q),t)
+        self.assertEqual(prior["next_expected_evidence"],"Use the same saved result")

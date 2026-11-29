@@ -572,7 +572,7 @@ class ProviderDecision:
             try:
                 require(type(raw) is str and len(raw)<=8192,"HLT_PROVIDER_OUTPUT")
                 original=strict_json(raw.encode("utf-8"))
-                value=assemble_provider_payload(original,template)
+                value=assemble_provider_payload(original,template,request)
                 validate_provider_payload(value,template)
                 validate_acceptance_payload(value,template,request)
             except Exception as exc:
@@ -587,7 +587,7 @@ class ProviderDecision:
             attempt["provider_response_sha256"]=hashlib.sha256(raw.encode("utf-8")).hexdigest()
             attempt["wire_payload_sha256"]=digest(value)
             if original!=value:
-                attempt["response_mapping"]="EXPLICIT_MODEL_TO_WIRE_V1"
+                attempt["response_mapping"]=("EXPLICIT_FOLLOWUP_COPY_V1" if followup_plan(request) and set(original)=={"kind","novelty"} else "EXPLICIT_MODEL_TO_WIRE_V1")
                 attempt["provider_response"]=raw
             runtime.save()
             return value
@@ -619,7 +619,12 @@ FOLLOWUP_TEXT=("next_question","next_method","next_expected_evidence","next_stop
 MODEL_FIXED_FIELDS=frozenset(("schema","request_id","proposal_sha256","critique_sha256",
     "revision_sha256","revision","result_sha256","observed","data_scope","prior_tasks"))
 
-def model_response_template(template):
+def followup_plan(request):
+    return request is not None and request["stage"]=="PLAN" and request["cycle"]==2
+
+def model_response_template(template,request=None):
+    if followup_plan(request):
+        return {"kind":"proposal","novelty":""}
     out={k:v for k,v in template.items() if k not in MODEL_FIXED_FIELDS}
     if "kind" in out:
         out.update(kind="proposal",budget_minutes=1,max_tests=1)
@@ -627,12 +632,26 @@ def model_response_template(template):
         out["proposal"]=model_response_template(template["proposal"])
     return out
 
-def assemble_provider_payload(value,template):
+def assemble_provider_payload(value,template,request=None):
     """Explicit deterministic interface translation, not a judgment repair.
     Full legacy envelopes are accepted only with exact immutable fields.
     Never infer an absent decision or edit any judgment text/budget.
     """
     require(type(value) is dict,"HLT_PROVIDER_SCHEMA")
+    if followup_plan(request) and set(value)=={"kind","novelty"}:
+        # These four fields and the budget have already been chosen by the
+        # prior validated AI analysis. Copy only on an explicit continuation.
+        require(type(value["kind"]) is str and value["kind"] in ("proposal","synthetic_method","no_proposal"),
+            "HLT_PROVIDER_KIND")
+        if value["kind"]=="no_proposal":
+            require(value["novelty"]=="","HLT_PROVIDER_NO_PROPOSAL")
+            return dict(template)
+        prior=request["context"]["previous"]["response"]
+        require(prior["decision"]=="propose","HLT_PROVIDER_NEXT_PLAN")
+        out=dict(template,kind="synthetic_method",novelty=value["novelty"],
+            budget_minutes=prior["budget_minutes"],max_tests=prior["max_tests"])
+        out.update({k:prior[n] for k,n in zip(("question","method","expected_evidence","stop_condition"),FOLLOWUP_TEXT)})
+        return out
     fixed=set(template)&MODEL_FIXED_FIELDS
     mutable=set(template)-fixed
     require(set(value)==mutable or set(value)==set(template),"HLT_PROVIDER_SCHEMA")
@@ -678,11 +697,15 @@ def acceptance_prompt(request,template):
         "If the fixed task genuinely cannot be done safely or coherently, no_proposal is valid: all five "
         "text fields empty, budget_minutes/max_tests 0. No explanation in those fields. ")
     if stage=="PLAN":
-        instruction=("Cycle 1: formulate a concrete plan for the assigned boundary comparison. "
-                     if cycle==1 else
-                     "Cycle 2: use the previous ANALYSIS next_question, next_method, next_expected_evidence "
-                     "and next_stop_condition verbatim as the corresponding plan fields, with no increased budgets. ")
-        instruction+=plan_rules
+        if cycle==1:
+            instruction="Cycle 1: formulate a concrete plan for the assigned boundary comparison. "+plan_rules
+        else:
+            instruction=("Cycle 2: decide whether to continue the previous validated ANALYSIS proposal. "
+                "Return ONLY kind and novelty. For continuation use kind proposal and nonempty novelty "
+                "describing the assigned engineering reconciliation without scientific novelty. "
+                "Hub copies the four prior next fields verbatim and the prior budget and test count unchanged. "
+                "Do not regenerate them. If genuinely unsafe or incoherent, use kind no_proposal and empty novelty. "
+                "Do not approve merely to complete the test. ")
     elif stage in ("CRITIQUE","REASSESS"):
         instruction=("Review the supplied plan or revision against the assigned engineering task, not hypothetical "
             "scientific novelty. For each of the six assessment axes, set status supported, uncertain or failed "
@@ -705,7 +728,7 @@ def acceptance_prompt(request,template):
         else:instruction+="Cycle 2 is the last cycle: finish with decision stop. "
         instruction+="For stop, all four next fields must be empty and both budget values zero."
     return objective+instruction+"\n"+canonical({"stage":stage,"cycle":cycle,
-        "context":request["context"],"response_template":model_response_template(template)}).decode("ascii")
+        "context":request["context"],"response_template":model_response_template(template,request)}).decode("ascii")
 
 def validate_acceptance_payload(value,template,request):
     """Preflight the existing Lab semantic contract; Lab remains authoritative.

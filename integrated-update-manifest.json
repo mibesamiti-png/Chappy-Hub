@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "50cd50da5b628f0b3e5438876d35fc14886eee03",
-  "revision": 30,
-  "notes": "知能基盤M0/M1：保存済み実行の短期メモリ閲覧、人工実測値とAI判断の分離、証拠ハッシュ照合。外部送信・権限・通信仕様は変更なし。",
+  "commit": "a57ff0713f776546222ff26835e793a25c261580",
+  "revision": 31,
+  "notes": "知能基盤M2：根拠付き長期メモリ、ローカル検索、無効化履歴、任意管理画面。Lab v0.8.51/52互換CI成功。外部送信・権限・通信契約変更なし。",
   "files": {
-    "app/integrated_ui.py": "2defe3bb279b6d87acefa9ef9621f734fb5a68ef6589538c05818f652424cc4c",
+    "app/integrated_ui.py": "2df6ce1e987a8513705553d9411dc8cd26c7b0e68ca81b3da600ae3bc7080aae",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",
@@ -16,13 +16,13 @@
     "app/github_mcp_bridge.py": "ea294f8697e87f75abaeaa8629daadfa10c061d25bc250fb36b8d19b2675f178",
     "app/github_repository_tools.py": "2f14e62ca4e057f7e9b00f53804ce1e131ebb77c28bc7a18cf85b682aa075f13",
     "app/github_project_write_tools.py": "cde87cfe1b6571d7e0f1dae0ac98ce39973f56b47e35e5192b4e36f273870257",
-    "app/foundation_store.py": "9df9171a271960b81ead24f43e6b1120636646e45cab7dfa0b013455f4bb2222",
+    "app/foundation_store.py": "e24e211b86db326a7c319e31ece0de2df9b3e8ad3b7332b402ed8860ad751f06",
     "app/foundation_conversations.py": "42af9815bc7cd815608b915a79aaa0a23145e5a0e0241b72b2443611b6ebdf7b",
     "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
     "app/foundation_python.py": "dcee9516c745788855c484b869c39d12357c5d08015965a402aa1356607e94b8",
     "app/foundation_runtime.py": "48e035cbfaf1014005dea53ee8de65dab87ccdaaed30ecdbd097142d3533ed85",
     "app/foundation_interfaces.py": "bdbea6c9e65f496796bfe8b38ba42286fbfc03d09044635a495ba704e60f32c0",
-    "app/foundation_ui.py": "525739c820885c6d641eed9e31871863532a762de5324efd337c90bc33ac1edd",
+    "app/foundation_ui.py": "70b26f6a47738a695a4e27cf4382b934cf4e5be94a9ddcb6c1a66678cc180e67",
     "dev_siwc_desktop.py": "dbadc9b866e2003d1e4007737d3214a535bcc128f73f09c2b6f94eb268e53e80",
     "dev_ai_collaboration_lab.py": "ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d"
   }

@@ -924,6 +924,49 @@ class GuiTests(unittest.TestCase):
             try:root.destroy()
             except tk.TclError:pass
 
+
+    def test_memory_manager_gui_policy_selection_and_scope(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from app.foundation_ui import FoundationApp
+        from app.foundation_store import LocalPolicy
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            app.book=ConversationBook(h,'fixture');cid=app.book.create('記憶管理試験')
+            with tempfile.TemporaryDirectory() as temp:
+                pid=register_project(app.store,Path(temp).resolve(),'人工プロジェクト')
+                app.book.update(cid,settings={'project':pid});app.reload_sessions()
+                def descendants(w):
+                    for c in w.winfo_children():
+                        yield c
+                        yield from descendants(c)
+                before=app.store.read()
+                dialog=app.memory_manager_dialog();root.update()
+                self.assertEqual(app.store.read(),before)
+                def button(label):
+                    return next(c for c in descendants(dialog) if isinstance(c,ttk.Button) and c.cget('text')==label)
+                table=next(c for c in descendants(dialog) if isinstance(c,ttk.Treeview) and 'origin' in c['columns'])
+                policy=LocalPolicy(app.store,'fixture',pid)
+                with patch('app.foundation_ui.messagebox.askyesno',return_value=True):
+                    button('ユーザー方針を保存').invoke();root.update()
+                    rows=policy.inspect()
+                    self.assertEqual(rows[0]['history'][-1]['value'],'COMPLETE_FIRST')
+                    table.selection_set(table.get_children()[0]);root.update()
+                    button('選択を無効化').invoke();root.update()
+                    self.assertEqual(policy.inspect()[0]['history'][-1]['status'],'DISABLED')
+                # Stale displayed account/conversation may not edit.
+                app.cid='other'
+                before=app.store.read()
+                with patch('app.foundation_ui.messagebox.showerror') as error:
+                    button('ユーザー方針を保存').invoke()
+                    self.assertTrue(error.called)
+                self.assertEqual(app.store.read(),before)
+                app.cid=cid;dialog.destroy();app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
     def test_gui_send_stream_save_and_finite_completion(self):
         import tkinter as tk
         from app.foundation_ui import FoundationApp

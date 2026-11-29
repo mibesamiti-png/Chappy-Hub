@@ -249,7 +249,8 @@ class DesktopLink:
                         and remote['max_ticks']==40,'HLT_REMOTE_AUTHORITY')
                     msg=('プロジェクト: '+state['projects'][project].get('name',project)+
                         '\n計画・改訂・評価: GPT '+gm+'\n批評・再評価: DeepSeek '+dm+
-                        '\n既知の人工課題（4分・6分セッションの5分足境界比較）を計画・批評・計算・評価します。新規研究テーマ探索ではありません。'\n                        '\n固定人工contextのみを上記AIへ送信します。過去の会話・私有成果・市場・2026は送信しません。'
+                        '\n既知の人工課題（4分・6分セッションの5分足境界比較）を計画・批評・計算・評価します。新規研究テーマ探索ではありません。'
+                        '\n固定人工contextのみを上記AIへ送信します。過去の会話・私有成果・市場・2026は送信しません。'
                         '\n相手側期限まで最大30分、40変異要求、AI判断10回、API報告トークン30,000。Work総利用量・実請求額の上限ではありません。DeepSeekは有料APIです。'
                         '\n途中の個別操作なし。停止で永続取消します。この範囲を許可しますか？')
                     if not messagebox.askyesno('初回のAI送信・有限予算の承認',msg,parent=d):return

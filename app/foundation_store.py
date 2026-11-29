@@ -196,6 +196,46 @@ class LocalKnowledge:
         return {"items":matches[:limit],"total":len(matches),"truncated":len(matches)>limit}
 
 
+    def compare_claim(self, source_adapter, *, knowledge_id, expected_revision, field, value, unit):
+        """M5: compare one typed claim to one currently validated saved fact.
+
+        Only a trusted local adapter can validate the source. A match verifies
+        this value/unit/field, not the AI, method, interpretation or permission.
+        No write, retry, computation, model call or automatic claim correction.
+        """
+        from app.siwc_protocol import ProtocolError
+        import re
+        if (not self._hex(knowledge_id) or not self._hex(expected_revision)
+                or type(field) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",field) is None
+                or type(value) is not int or not 0<=value<=2**63-1
+                or type(unit) is not str or unit not in ("bars","minutes","synthetic_volume_units")):
+            raise ProtocolError("CLAIM_FORMAT")
+        result={"status":"UNKNOWN","reason":"EVIDENCE_NOT_FOUND",
+                "claim":{"field":field,"value":value,"unit":unit},
+                "knowledge_id":knowledge_id,"expected_revision":expected_revision,
+                "observed":None,"classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
+                "authority":"NOT_ESTABLISHED","interpretation":"NOT_VERIFIED"}
+        state=self.store.read()
+        row=next((x for x in self._inspect(state,source_adapter) if x["id"]==knowledge_id),None)
+        if row is None:return result
+        last=row["history"][-1]
+        if last["sha256"]!=expected_revision:
+            result["reason"]="STALE_REVISION";return result
+        if row["verification"]!="RECEIPT_BOUND":
+            result["reason"]=row["verification"];return result
+        fact=last["fact"]
+        if field!=fact["field"]:
+            result["reason"]="FIELD_MISMATCH";return result
+        result["observed"]=deepcopy(fact)
+        if unit!=fact["unit"]:
+            result.update(status="UNIT_MISMATCH",reason="DIFFERENT_UNITS")
+        elif value!=fact["value"]:
+            result.update(status="VALUE_MISMATCH",reason="DIFFERENT_VALUES")
+        else:
+            result.update(status="MATCH",reason="EXACT_TYPED_VALUE")
+        return result
+
+
 class LocalFailure:
     """M3 typed mismatch lessons. Initial source: synthetic assertion only.
 

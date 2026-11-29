@@ -62,6 +62,28 @@ class DesktopLink:
                 reason=(last or {}).get('reason'),remote_stop=stop.get('state','未要求')))
         return rows
 
+    def evidence(self):
+        """Read only this synthetic link's saved facts; exclude all auth/config."""
+        state=self.o.store.read();out=[]
+        for sid,cfg in state.get('hlt_project_bindings',{}).items():
+            run=state.get('runs',{}).get(cfg.get('run_id'),{})
+            journal=state.get('hlt_sessions',{}).get(sid,{})
+            decisions=state.get('hlt_decisions',{}).get(sid,{})
+            out.append(dict(scope=self.hlt.SCOPE,deadline=cfg.get('deadline'),revoked=cfg.get('revoked'),
+                runtime={k:run.get(k) for k in ('state','phase','error','requests','input_tokens',
+                    'output_tokens','usage_missing','hlt_provider_attempts')},
+                ticks=[{k:t.get(k) for k in ('seq','request_sha256','result')} for t in journal.get('ticks',[])],
+                decisions=[{k:d.get(k) for k in ('cycle','stage','request_sha256','answer','answer_sha256')}
+                    for d in decisions.get('decisions',[])],
+                stop={k:state.get('hlt_stop_observations',{}).get(sid,{}).get(k) for k in ('state','reason','at')}))
+        return out
+
+    def evidence_window(self):
+        import tkinter as tk
+        d=tk.Toplevel(self.o.root);d.title('HLT saved evidence');d.geometry('1000x700')
+        text=tk.Text(d,wrap='word');text.pack(fill='both',expand=True)
+        text.insert('1.0',json.dumps(self.evidence(),ensure_ascii=False,indent=2));text.configure(state='disabled')
+
     def _identity(self,roles):
         return self.hlt.provider_identity(self.o.vault,self.o.deepseek_key,roles)
 
@@ -244,4 +266,5 @@ class DesktopLink:
             d.after(100,ready)
         button=ttk.Button(d,text='初回接続を設定',command=lambda:o.safe(setup));button.pack(side='left',padx=12,pady=10)
         ttk.Button(d,text='連携を停止・許可取消',command=self.stop_all).pack(side='left',padx=6)
+        ttk.Button(d,text='保存済み証拠',command=self.evidence_window).pack(side='left',padx=6)
         ttk.Button(d,text='閉じる',command=d.destroy).pack(side='right',padx=12)

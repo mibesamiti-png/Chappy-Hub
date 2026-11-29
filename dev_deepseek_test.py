@@ -1123,3 +1123,32 @@ class ResearchDashboardTests(unittest.TestCase):
                        "c":{"project":"","state":"running","phase":"checkpoint"}}}
         totals=research_dashboard(state,"")["totals"]
         self.assertEqual((totals["runs"],totals["review"],totals["active"],totals["usage_missing"]),(3,1,1,1))
+
+
+class TradingLabReadOnlyProgressTests(unittest.TestCase):
+    def test_fixed_mailbox_read_chain_and_rejection(self):
+        import hashlib
+        from copy import deepcopy
+        from app.foundation_interfaces import trading_lab_mailbox_progress
+        from app.github_project_write_tools import fetch_trading_lab_progress
+        from app.siwc_protocol import ProtocolError
+        digest=lambda x:hashlib.sha256(json.dumps(x,sort_keys=True,ensure_ascii=True,separators=(",",":")).encode()).hexdigest()
+        sid="a"*32;q="b"*64
+        ready={"schema":2,"session_id":sid,"queue_sha256":q,"scope":"SYNTHETIC_ONLY","operation":"SEQUENTIAL_SYNTHETIC","operations":["session-boundary-v1"],"max_commands":4,"market_access":"LOCKED","holdout":"LOCKED"}
+        cmd={"schema":2,"session_id":sid,"queue_sha256":q,"sequence":1,"previous_result_sha256":None,"operation":"session-boundary-v1","parameters":{}}
+        result={"schema":2,"session_id":sid,"sequence":1,"operation":cmd["operation"],"command_sha256":digest(cmd),"scope":"SYNTHETIC_ONLY","status":"PASS","observations":{},"market_member_reads":0,"holdout_evaluation":"NOT_PERFORMED","scientific_research_authorized":False}
+        def comment(i,kind,obj):return {"id":i,"author_association":"OWNER","user":{"id":290672948},"body":"CTL_REMOTE_SEQUENCE_"+kind+"_V2\n"+json.dumps(obj)}
+        rows=[comment(1,"READY",ready),comment(2,"COMMAND",cmd),comment(3,"RESULT",result)]
+        self.assertEqual(trading_lab_mailbox_progress(rows[:2])["items"][0]["state"],"running")
+        calls=[]
+        def get(token,url):calls.append(url);return rows
+        out=fetch_trading_lab_progress("fixture",reader=get)
+        self.assertEqual(calls,["https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments?per_page=100"])
+        self.assertEqual(out["items"][0]["state"],"completed")
+        self.assertIn("数値未独立検証",out["items"][0]["evidence"])
+        for changed in (dict(result,command_sha256="0"*64),dict(result,market_member_reads=1),dict(result,scientific_research_authorized=True)):
+            with self.assertRaises(ProtocolError):trading_lab_mailbox_progress(rows[:2]+[comment(3,"RESULT",changed)])
+        wrong=deepcopy(rows);wrong[2]["user"]["id"]=123
+        with self.assertRaises(ProtocolError):trading_lab_mailbox_progress(wrong)
+        wrong=deepcopy(rows);wrong.append(comment(4,"COMMAND",dict(cmd,sequence=2,previous_result_sha256="0"*64)))
+        with self.assertRaises(ProtocolError):trading_lab_mailbox_progress(wrong)

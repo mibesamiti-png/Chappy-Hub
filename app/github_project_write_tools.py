@@ -200,3 +200,11 @@ def valid_github_token(value):
     # Do not guess token prefixes; support GitHub PAT variants without whitespace.
     return isinstance(value,str) and 1<=len(value)<=512 and all(33<=ord(c)<=126 for c in value)
 
+
+
+def fetch_trading_lab_progress(token,*,reader=rest_json):
+    """Fixed PR 47 GET only. No generic comment posting or research access."""
+    from app.foundation_interfaces import trading_lab_mailbox_progress
+    if not valid_github_token(token):raise ProtocolError("Trading Lab用のGitHubトークンが必要です")
+    comments=reader(token,"https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments?per_page=100")
+    return trading_lab_mailbox_progress(comments)

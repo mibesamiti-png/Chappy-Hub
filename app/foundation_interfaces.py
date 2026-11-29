@@ -87,3 +87,60 @@ def parse_external_progress(raw):
         return data
     except (ValueError,TypeError,KeyError,UnicodeError,RecursionError):
         raise ProtocolError("外部進捗JSONの形式が不正です") from None
+
+
+def trading_lab_mailbox_progress(comments):
+    """Read-only projection of the fixed CTL V2 mailbox. Validate sender and
+    chain binding, not the scientific or numerical correctness of observations.
+    Never derive authority to post a command from a READY or result."""
+    import json,re,hashlib
+    from app.siwc_protocol import ProtocolError
+    prefix="CTL_REMOTE_SEQUENCE_"
+    markers={prefix+x+"_V2":x for x in ("READY","COMMAND","RESULT")}
+    operations={"adjacent-pair-missingness-v1","session-boundary-v1","horizon-completeness-v1","descriptive-pattern-v1"}
+    def unique(pairs):
+        d=dict(pairs)
+        if len(d)!=len(pairs):raise ValueError()
+        return d
+    def digest(obj):
+        return hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=True,separators=(",",":"),allow_nan=False).encode("utf-8")).hexdigest()
+    def hexstr(x,n):return isinstance(x,str) and bool(re.fullmatch("[0-9a-f]{"+str(n)+"}",x))
+    def require(ok):
+        if not ok:raise ValueError()
+    try:
+        require(type(comments)is list and len(comments)<100)
+        sessions=[];last=0;seen=set();pending=None;prior=None;current=None
+        for item in comments:
+            require(isinstance(item,dict) and type(item.get("id"))is int and item["id"]>last and isinstance(item.get("body"),str))
+            last=item["id"];parts=item["body"].split("\n",2);marker=parts[0]
+            if not marker.startswith(prefix):continue
+            require(marker in markers and len(parts)>=2 and len(parts[1].encode("utf-8"))<=8192)
+            require(item.get("author_association")=="OWNER" and type(item.get("user",{}).get("id"))is int and item["user"]["id"]==290672948)
+            obj=json.loads(parts[1],object_pairs_hook=unique)
+            require(type(obj)is dict and type(obj.get("schema"))is int and obj["schema"]==2 and hexstr(obj.get("session_id"),32))
+            kind=markers[marker]
+            if kind=="READY":
+                require(current is None or (pending is None and len(current["items"])==4 and all(x["state"]=="completed" for x in current["items"])))
+                require(len(sessions)<3 and obj["session_id"] not in seen and set(obj)=={"schema","session_id","queue_sha256","scope","operation","operations","max_commands","market_access","holdout"})
+                require(obj["scope"]=="SYNTHETIC_ONLY" and obj["operation"]=="SEQUENTIAL_SYNTHETIC" and obj["market_access"]==obj["holdout"]=="LOCKED" and type(obj["max_commands"])is int and obj["max_commands"]==4 and hexstr(obj["queue_sha256"],64))
+                require(type(obj["operations"])is list and 1<=len(obj["operations"])<=4 and len(set(obj["operations"]))==len(obj["operations"]) and set(obj["operations"])<=operations)
+                seen.add(obj["session_id"]);current={"session_id":obj["session_id"],"queue_sha256":obj["queue_sha256"],"operations":obj["operations"],"items":[]};sessions.append(current);prior=None;pending=None
+            elif kind=="COMMAND":
+                require(current is not None and pending is None and len(current["items"])<4 and all(x["state"]=="completed" for x in current["items"]))
+                require(set(obj)=={"schema","session_id","queue_sha256","sequence","previous_result_sha256","operation","parameters"})
+                require(obj["session_id"]==current["session_id"] and obj["queue_sha256"]==current["queue_sha256"] and type(obj["sequence"])is int and obj["sequence"]==len(current["items"])+1 and obj["previous_result_sha256"]==prior and obj["operation"] in current["operations"] and type(obj["parameters"])is dict)
+                pending=obj
+                current["items"].append({"id":str(len(sessions))+"-"+str(obj["sequence"]),"label":obj["operation"],"state":"running","evidence":"命令コメント "+str(last)+" / 結果待ち"})
+            else:
+                require(current is not None and pending is not None)
+                require(set(obj)=={"schema","session_id","sequence","operation","command_sha256","scope","status","observations","market_member_reads","holdout_evaluation","scientific_research_authorized"})
+                require(obj["session_id"]==pending["session_id"] and type(obj["sequence"])is int and obj["sequence"]==pending["sequence"] and obj["operation"]==pending["operation"] and obj["command_sha256"]==digest(pending))
+                require(obj["scope"]=="SYNTHETIC_ONLY" and obj["holdout_evaluation"]=="NOT_PERFORMED" and obj["scientific_research_authorized"] is False and type(obj["market_member_reads"])is int and obj["market_member_reads"]==0 and obj["status"] in ("PASS","FAIL") and type(obj["observations"])is dict)
+                prior=digest(obj);pending=None
+                current["items"][-1].update(state="completed" if obj["status"]=="PASS" else "failed",
+                    evidence="外部報告 "+obj["status"]+" / 結果コメント "+str(last)+" / 命令SHA照合済み / 数値未独立検証")
+        items=[row for s in sessions for row in s["items"]]
+        if not items:items=[{"id":"mailbox","label":"人工試験の通信履歴","state":"unknown","evidence":"結果報告なし。新しい実行権限は付与されません。"}]
+        return parse_external_progress(json.dumps({"schema":"chappy-external-progress-v1","source":"Chappy-Trading-Lab","project":"PR47-synthetic","revision":"V2-"+str(last),"items":items},ensure_ascii=False))
+    except (ValueError,TypeError,KeyError,AttributeError,UnicodeError,RecursionError):
+        raise ProtocolError("Trading Lab V2履歴が不整合です。読み取り停止（実行許可なし）") from None

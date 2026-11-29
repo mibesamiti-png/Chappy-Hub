@@ -103,3 +103,8 @@ v2のGUI実行では、実装工程の実際の書込イベントが1件あり�
 ### 研究・開発の進捗画面
 
 プロジェクト別に保存済み実行、API利用量、実行状態、工程数、ジョブ測定PASS/NOT_VERIFIED/未測定を別表示。会話の実行終了を研究の成功件数に数えない。保存時点の証拠であり現在のファイルは自動走査しない。Hubの表示用データは chappy-hub-progress-v1 JSON としてコピー可能。別タブで明示的に選んだ64KiB以下の chappy-external-progress-v1 JSON を表示する。形式は schema, source, project, revision, items（各項目 id,label,state,evidence）だけ。state は pending/running/completed/failed/blocked/unknown。外部報告はHub実測と分離し、実行・DB更新・ネット通信を発生させない。Trading Lab専用アダプタはまだ実装していない。
+
+
+### Trading Lab固定PR読み取り接続（候補）
+
+Trading Lab PR #69 の controller contract、PR #68 の仕様、release V2 contract および PR #47 の実履歴を確認し、既存のプロトコルを利用する読み取り専用接続を追加。Hubの研究進捗画面から固定PR #47を明示承認で一度GETする。OWNERと固定アカウントID、セッション、連番、queue/command/previous-result digest、人工スコープ、封印・市場読取禁止の報告を照合し、外部進捗タブに報告状態だけ表示する。数値の独立検証・最新の実行権限・キューやリースの検証ではない。新しい命令投稿機能はなく、既存Trading Labのリポジトリ・実データ・研究状態は変更しない。実機通信は未検証。D4の投稿には専用の既存controllerと実際の許可・queue・lease検証の接続が別途必要。

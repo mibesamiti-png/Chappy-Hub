@@ -675,7 +675,7 @@ def reload_development_acceptance_checkpoint(runtime,workspace):
     return resumed
 
 
-def development_usage_evidence(run,ledger_rows):
+def development_usage_evidence(run,ledger_rows,*,jobs=2):
     """Reconcile saved request IDs with the separate encrypted usage ledger.
     Local evidence only, not remote attestation or proof of a model's identity."""
     from collections import Counter
@@ -683,7 +683,8 @@ def development_usage_evidence(run,ledger_rows):
     ids=run.get("development_request_ids",[])
     models=run.get("batch_models",[])
     missing={"state":"NOT_VERIFIED","requests_matched":0,"provider_requests":{}}
-    if type(ids)is not list or not ids or len(ids)>24 or len(ids)!=run.get("requests") or len(models)!=2 or run.get("usage_missing")!=0:
+    if type(jobs)is not int or jobs not in (1,2):return missing
+    if type(ids)is not list or not ids or len(ids)>12*jobs or len(ids)!=run.get("requests") or len(models)!=2 or run.get("usage_missing")!=0:
         return missing
     if any(not isinstance(x,str) or not re.fullmatch(r"[0-9a-f]{32}",x) for x in ids) or len(set(ids))!=len(ids):
         return missing
@@ -699,6 +700,49 @@ def development_usage_evidence(run,ledger_rows):
         if type(usage)is not dict or any(type(usage.get(k))is not int or usage[k]<0 for k in ("input_tokens","output_tokens")):return missing
         counts[provider]+=1
         tokens[0]+=usage["input_tokens"];tokens[1]+=usage["output_tokens"]
-    if counts["GPT"]<4 or counts["DeepSeek"]<2 or tokens!=[run.get("input_tokens"),run.get("output_tokens")]:return missing
+    if counts["GPT"]<2*jobs or counts["DeepSeek"]<jobs or tokens!=[run.get("input_tokens"),run.get("output_tokens")]:return missing
     return {"state":"LOCAL_LEDGER_MATCHED","requests_matched":len(ids),"provider_requests":dict(counts),
             "input_tokens":tokens[0],"output_tokens":tokens[1]}
+
+
+DOCKER_ACCEPTANCE_TARGET=dict(DEVELOPMENT_ACCEPTANCE_TARGET,path="chappy-jobs-docker.json",
+    blob_sha="d36d0546282d1802621b766f260decf1770161a0")
+
+def validate_docker_acceptance(snapshot):
+    from app.siwc_protocol import ProtocolError
+    if any(snapshot.get(k)!=v for k,v in DOCKER_ACCEPTANCE_TARGET.items()):
+        raise ProtocolError("固定Python受入のコミットまたはblobが変更されました")
+    plan=validate_batch_plan(json.dumps(snapshot["plan"],ensure_ascii=False))
+    if plan["schema"]!="chappy-jobs-v2" or plan["id"]!="docker-fixture-02" or len(plan["jobs"])!=1:
+        raise ProtocolError("固定Python受入の形式が異なります")
+    j=plan["jobs"][0]
+    if (j["id"],j["objective_path"],j["before_sha256"],j["read_files"],j["objective"])!=(
+        "isolated","sample-run.py",None,[],{"kind":"python_stdout","stdout":"10\n"}):
+        raise ProtocolError("固定Python受入の範囲が異なります")
+    return plan
+
+def docker_acceptance_receipt(snapshot,result,runtime,workspace,events):
+    plan=validate_docker_acceptance(snapshot);job=plan["jobs"][0]
+    rows=result.get("results",[]);row=rows[0] if len(rows)==1 else {}
+    evidence=row.get("evidence",{})
+    q=runtime.get("batch_isolation_qualification",{})
+    checks=q.get("checks",[])
+    qualified=(q.get("qualified") is True and q.get("backend")=="docker-linux" and
+        [x.get("check") for x in checks]==["uid/root/network","exception","timeout"] and
+        all(x.get("passed") is True for x in checks))
+    observed=[(x.get("job"),x.get("stage"),x.get("participant")) for x in runtime.get("batch_records",[])]
+    digest=observed_development_write(workspace,job,events)
+    measured=(bool(digest) and digest==row.get("measured_sha256")==evidence.get("sha256") and
+        evidence.get("code_executed") is True and evidence.get("observed_write") is True and
+        evidence.get("passed") is True and type(evidence.get("exit_code")) is int and evidence["exit_code"]==0 and evidence.get("reason")=="exit")
+    review=any(x.get("job")==job["id"] and x.get("stage")==2 and x.get("tool")=="local_read" and x.get("path")==job["objective_path"] for x in events)
+    passed=(qualified and measured and review and result.get("state")=="completed" and
+        row.get("status")=="PASS" and runtime.get("usage_missing")==0 and
+        runtime.get("batch_integrity")=={"state":"MATCHED","jobs":1} and
+        observed==[(job["id"],i,p) for i,p in enumerate(("GPT","DeepSeek","GPT"))])
+    return {"schema":"chappy-docker-acceptance-v1","status":"PASS_LIMITED" if passed else "NOT_VERIFIED",
+        "source_commit":snapshot["commit"],"source_blob":snapshot["blob_sha"],"qualification":q,
+        "host_os":runtime.get("batch_isolation_host_os"),"measured_output_match":bool(measured),
+        "review_read":review,"stages":len(observed),"requests":runtime.get("requests",0),
+        "usage_missing":runtime.get("usage_missing"),"not_tested":["AI自動修正","GitHub書込","無人再起動","科学研究"],
+        "note":"固定人工出力のみ。Dockerの完全な安全性や任意Pythonの正しさを証明しない。"}

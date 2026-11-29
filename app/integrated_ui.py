@@ -92,6 +92,7 @@ class IntegratedApp(FoundationApp):
         researchbar=ttk.Frame(root,padding=(8,2));researchbar.pack(fill="x",before=left.master)
         ttk.Button(researchbar,text="研究・開発の進捗",command=lambda:self.safe(self.research_dashboard_dialog)).pack(side="left")
         ttk.Button(researchbar,text="連続開発の実機受入",command=lambda:self.safe(self.prepare_development_acceptance)).pack(side="left",padx=4)
+        ttk.Button(researchbar,text="隔離Python実機受入",command=lambda:self.safe(lambda:self.prepare_development_acceptance(docker_test=True))).pack(side="left",padx=4)
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
@@ -828,22 +829,25 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
         d.protocol("WM_DELETE_WINDOW",close);poll()
 
-    def prepare_development_acceptance(self):
+    def prepare_development_acceptance(self,docker_test=False):
         from tkinter import filedialog
-        from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,create_development_acceptance_project
+        from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,create_development_acceptance_project
+        target=DOCKER_ACCEPTANCE_TARGET if docker_test else DEVELOPMENT_ACCEPTANCE_TARGET
         if self.busy or self.scheduler.jobs or self.lab_open or self.ctl_active.is_set() or (self.batch_window and self.batch_window.winfo_exists()):
             raise ProtocolError("全タスクとジョブ画面を終了してください")
         if not self.enabled.get() or self.repo.get().strip()!=DEVELOPMENT_ACCEPTANCE_TARGET["repository"] or not self.token or not self.catalog or not self.deepseek_key:
             raise ProtocolError("HubのGitHub読取認証・GPTモデル・DeepSeekキーが必要です")
         parent=filedialog.askdirectory(parent=self.root,title="専用人工試験フォルダの親フォルダ")
         if not parent:return
-        if not self.approve_dialog("固定人工連続開発の準備",{"target":DEVELOPMENT_ACCEPTANCE_TARGET,"note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行は次の一括承認まで行わない。"}):return
+        if not self.approve_dialog("固定人工連続開発の準備",{"target":target,"note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行は次の一括承認まで行わない。"}):return
         pid=create_development_acceptance_project(self.store,parent)
-        self.batch_dialog(acceptance=pid)
+        self.batch_dialog(acceptance=pid,docker_test=docker_test)
 
-    def batch_dialog(self,acceptance=None):
-        from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan
-        from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET
+    def batch_dialog(self,acceptance=None,docker_test=False):
+        from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan,fetch_docker_acceptance_plan
+        from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance
+        if docker_test and not acceptance:raise ProtocolError("専用人工フォルダが必要です")
+        acceptance_target=DOCKER_ACCEPTANCE_TARGET if docker_test else DEVELOPMENT_ACCEPTANCE_TARGET
         from app.github_mcp_bridge import GitHubReadBridge
         from app.ai_collaboration import batch_history_status,batch_discovery_status,discovery_result_current
         if self.batch_window and self.batch_window.winfo_exists():self.batch_window.lift();return
@@ -864,7 +868,7 @@ class IntegratedApp(FoundationApp):
         d=tk.Toplevel(self.root);self.batch_window=d;d.title("GitHub指示書・連続ジョブ");d.geometry("940x760");d.transient(self.root);d.grab_set()
         ttk.Label(d,text=owner+"/"+repo+" / "+branch).pack(anchor="w")
         ttk.Label(d,text="指示書JSONの相対パス").pack(anchor="w")
-        path=tk.StringVar(value="chappy-jobs.json");pathentry=ttk.Entry(d,textvariable=path);pathentry.pack(fill="x")
+        path=tk.StringVar(value=acceptance_target["path"] if acceptance else "chappy-jobs.json");pathentry=ttk.Entry(d,textvariable=path);pathentry.pack(fill="x")
         pids=list(allowed);pidvar=ttk.Combobox(d,values=[allowed[k]["name"]+" / "+k for k in pids],state="readonly");pidvar.pack(fill="x");pidvar.current(0)
         modelbar=ttk.Frame(d);modelbar.pack(fill="x")
         gm=ttk.Combobox(modelbar,values=[m["display_name"] for m in self.catalog],state="readonly");gm.pack(side="left");gm.current(0)
@@ -1055,7 +1059,7 @@ class IntegratedApp(FoundationApp):
             if not preapproved and not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name,"project":allowed[pid]["root"]}):return
             d.grab_set();loaded.clear();loaded_project[0]=None;control.stop.clear();active.set();status.set("固定コミット取得中")
             def work():
-                try:messages.append(("plan",((fetch_development_acceptance_plan(token) if acceptance else fetch_batch_plan(token,owner,repo,branch,name)),pid,name)))
+                try:messages.append(("plan",((fetch_docker_acceptance_plan(token) if docker_test else fetch_development_acceptance_plan(token) if acceptance else fetch_batch_plan(token,owner,repo,branch,name)),pid,name)))
                 except Exception as e:messages.append(("error",str(e) if isinstance(e,ProtocolError) else "指示書取得エラー"))
             threading.Thread(target=work,daemon=True).start()
         def start_batch():
@@ -1064,7 +1068,7 @@ class IntegratedApp(FoundationApp):
             snap=loaded[0];plan=snap["plan"];pid=selected_pid()
             if acceptance:
                 from app.ai_collaboration import validate_development_acceptance
-                validate_development_acceptance(snap)
+                (validate_docker_acceptance if docker_test else validate_development_acceptance)(snap)
                 if pid!=acceptance or not scoped.get() or publish.get():raise ProtocolError("受入試験の範囲変更")
             if not connection_current() or loaded_project[0]!=pid:
                 raise ProtocolError("取得時と対象が異なります。指示書を取り直してください")
@@ -1109,7 +1113,7 @@ class IntegratedApp(FoundationApp):
                 base=self.writebase.get().strip();ProjectWriteTools(owner,repo,branch,base)
                 report_config=(str(files[0].resolve()),owner,repo,branch,base,token)
             if not self.approve_dialog("固定ジョブ列の実行",{"snapshot":snap,"project":project["root"],
-                "acceptance_checkpoint":"1件完了後に試験用停止・保存状態を読み直して同一予算で再開（利用者の停止は尊重）" if acceptance and not resume_id else None,
+                "acceptance_checkpoint":"1件完了後に試験用停止・保存状態を読み直して同一予算で再開（利用者の停止は尊重）" if acceptance and not docker_test and not resume_id else None,
                 "models":[gm_id,dm_id],"max_requests":12*len(plan["jobs"]),"max_seconds":900,
                 "report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
                 "isolation":{"docker":runner.docker,"image":runner.image} if runner else None,"note":(
@@ -1234,12 +1238,15 @@ class IntegratedApp(FoundationApp):
                 try:
                     if runner:
                         messages.append(("progress","固定Docker隔離検証中（AIコードは未実行）"))
-                        qualification.qualify(runner,stopped=control.stop.is_set)
+                        qualified=qualification.qualify(runner,stopped=control.stop.is_set)
+                        runtime.data["batch_isolation_qualification"]=qualified
+                        runtime.data["batch_isolation_host_os"]=os.name
+                        runtime.save()
                     def run_part(resuming=False,checkpoint=None):
                         return run_job_batch(runtime,plan,workspace,[participant("GPT",gm_id),participant("DeepSeek",dm_id)],
                             approve=stage_approve,notify=record_stage,measure=measure if v2 else None,
                             stop_at_boundary=boundary.is_set if v2 else lambda:False,resume=resuming,test_checkpoint=checkpoint)
-                    result=run_part(bool(resume_id),1 if acceptance and not resume_id else None)
+                    result=run_part(bool(resume_id),1 if acceptance and not docker_test and not resume_id else None)
                     if acceptance and not resume_id and not control.stop.is_set() and not boundary.is_set() and runtime.data.get("development_acceptance_checkpoint")=={"state":"REQUESTED","completed":1}:
                         from app.ai_collaboration import reload_development_acceptance_checkpoint
                         check_scope()
@@ -1258,13 +1265,13 @@ class IntegratedApp(FoundationApp):
                         try:result["report"]=asyncio.run(publish_result(result));result["report_status"]="VERIFIED"
                         except Exception:result["report_status"]="NOT_VERIFIED"
                 if acceptance:
-                    from app.ai_collaboration import development_acceptance_receipt
-                    try:result["acceptance"]=development_acceptance_receipt(snap,result,runtime.data,workspace,scoped_events)
+                    from app.ai_collaboration import development_acceptance_receipt,docker_acceptance_receipt
+                    try:result["acceptance"]=(docker_acceptance_receipt if docker_test else development_acceptance_receipt)(snap,result,runtime.data,workspace,scoped_events)
                     except (ProtocolError,ValueError,OSError,KeyError):result["acceptance"]={"status":"NOT_VERIFIED","note":"受入証拠照合失敗"}
                     from app.ai_collaboration import development_usage_evidence
                     with self.ledger_lock:
-                        result["acceptance"]["ledger"]=development_usage_evidence(runtime.data,self.usagevault.load().get("requests",{}))
-                    runtime.data["development_acceptance"]=result["acceptance"]
+                        result["acceptance"]["ledger"]=development_usage_evidence(runtime.data,self.usagevault.load().get("requests",{}),jobs=1 if docker_test else 2)
+                    runtime.data["docker_acceptance" if docker_test else "development_acceptance"]=result["acceptance"]
                 runtime.data["batch_summary"]=result;runtime.save();messages.append(("done",result))
             try:self.scheduler.submit(runtime,work,project["root"])
             except Exception:active.clear();raise

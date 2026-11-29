@@ -84,3 +84,6 @@ Rev.19配信済み（349f3f70d41c61f74ba4ca82c4015a4ca0c28772、CI46236999449 Wi
 
 ## H12 保存証拠の集約
 Rev.20配信済み（22ca33f5d3c10052f9ae7a7471d2ac4fd1152a3c、CI46237356479 Windows133 PASS/1 SKIP、Linux成功）。固定実機受入の各API要求IDを既存暗号化利用量台帳と結合し、GPT/DeepSeek・モデル・要求数・トークン集計・不明件数を照合する。研究進捗画面から保存受入証拠を表示。旧記録や外部報告だけで合格させない。ローカル保存の照合であり独立外部証明ではない。実機・現時点の成果再測定・Windows Docker・GitHub書込み・再起動未確認。正式9/12維持。Trading Lab変更なし。
+
+## H06 隔離Pythonの受入経路
+Rev.21配信済み（5c96d058f9bcf134217dc69869323ebbb8aacd1c、CI46237793428 Windows135 PASS/1 SKIP、Linux成功）。固定既存docker-fixture-02（同一commit・固定blob）を既存連続開発GUIで再利用。人工専用フォルダ、GPT/DeepSeek/GPT 3工程、承認済みCLI/ローカルイメージの隔離probe、終了コード0・標準出力10改行の独立測定、実ファイルSHA・レビュー読取・使用量照合を保存。ホスト直接実行・自動イメージ取得なし。Linux既存実Docker試験に正誤出力比較追加。Windows Docker・実AI・実GUIは未確認。自動修正受入は残る。正式9/12維持。Trading Lab変更なし。

@@ -683,6 +683,23 @@ print('isolated fixture OK')
         self.assertIn("ValueError: fixture",result["stderr"])
         result=r.run("while True: pass",approve=lambda *_:True,stopped=lambda:False,timeout=2)
         self.assertEqual(result["reason"],"timeout")
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from app.foundation_python import IsolationSession
+        from app.foundation_projects import Workspace
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        from app.ai_collaboration import measure_development_objective
+        session=IsolationSession();self.assertTrue(session.qualify(r)["qualified"])
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();ws=Workspace(root,Store(Vault()),"p")
+            job={"objective_path":"sample-run.py","before_sha256":None,"objective":{"kind":"python_stdout","stdout":"10\n"}}
+            (root/"sample-run.py").write_text("print(sum([2,3,5]))",encoding="utf-8")
+            execute=lambda source:session.execute(r,source,approve=lambda *_:True,stopped=lambda:False)
+            actual=measure_development_objective(ws,job,execute_python=execute)
+            self.assertTrue(actual["passed"],actual);self.assertTrue(actual["code_executed"])
+            (root/"sample-run.py").write_text("print(9)",encoding="utf-8")
+            self.assertFalse(measure_development_objective(ws,job,execute_python=execute)["passed"])
 
 
 class IsolationGateTests(unittest.TestCase):
@@ -1687,3 +1704,34 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
         self.assertEqual(development_acceptance_overview(state,{})["records"],[])
         state["runs"]["x"]["provider"]="Batch"
         self.assertEqual(development_acceptance_overview(state,{})["records"][0]["state"],"NOT_VERIFIED")
+
+
+class DockerAcceptanceFixtureTests(unittest.TestCase):
+    def test_fixed_docker_target_and_measurement_receipt(self):
+        from app.ai_collaboration import DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance,docker_acceptance_receipt
+        from app.foundation_projects import Workspace
+        from app.foundation_store import Store
+        from app.siwc_protocol import ProtocolError
+        from dev_foundation_test import Vault
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import hashlib
+        j={"id":"isolated","task":"fixture","objective_path":"sample-run.py","before_sha256":None,"read_files":[],"objective":{"kind":"python_stdout","stdout":"10\n"}}
+        plan={"schema":"chappy-jobs-v2","id":"docker-fixture-02","jobs":[j]}
+        snap=dict(DOCKER_ACCEPTANCE_TARGET,plan=plan)
+        self.assertEqual(validate_docker_acceptance(snap),plan)
+        with self.assertRaises(ProtocolError):validate_docker_acceptance(dict(snap,blob_sha="a"*40))
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();ws=Workspace(root,Store(Vault()),"p")
+            source=b"print(sum([2,3,5]))";(root/"sample-run.py").write_bytes(source);digest=hashlib.sha256(source).hexdigest()
+            events=[{"job":"isolated","stage":1,"tool":"local_write","path":"sample-run.py","sha256":digest},
+                    {"job":"isolated","stage":2,"tool":"local_read","path":"sample-run.py"}]
+            runtime={"batch_isolation_qualification":{"qualified":True,"backend":"docker-linux",
+                    "checks":[{"check":x,"passed":True} for x in ("uid/root/network","exception","timeout")]},
+                "batch_records":[{"job":"isolated","stage":i,"participant":p} for i,p in enumerate(("GPT","DeepSeek","GPT"))],
+                "batch_integrity":{"state":"MATCHED","jobs":1},"usage_missing":0}
+            result={"state":"completed","results":[{"status":"PASS","measured_sha256":digest,"evidence":{"sha256":digest,
+                "code_executed":True,"observed_write":True,"passed":True,"exit_code":0,"reason":"exit"}}]}
+            self.assertEqual(docker_acceptance_receipt(snap,result,runtime,ws,events)["status"],"PASS_LIMITED")
+            result["results"][0]["evidence"]["code_executed"]=False
+            self.assertEqual(docker_acceptance_receipt(snap,result,runtime,ws,events)["status"],"NOT_VERIFIED")

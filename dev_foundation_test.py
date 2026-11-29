@@ -85,6 +85,81 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(state['drafts'],{'account':{'chat':''},'other':{'chat':'first'}})
         self.assertEqual(state['sentinel'],{'retained':True})
 
+    def test_typed_claim_verification_exact_unknown_and_mismatch(self):
+        from app.foundation_store import LocalKnowledge
+        k=LocalKnowledge(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ids=k.capture(lambda state,project:[deepcopy(fact)])
+        ident=ids[0]
+        adapter=lambda state,project,rid:[deepcopy(fact)]
+        revision=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        args={"knowledge_id":ident,"expected_revision":revision,"field":"tail_minutes",
+              "value":4,"unit":"minutes"}
+        before=self.store.read()
+        def compare(**changes):
+            return k.compare_claim(adapter,**{**args,**changes})
+        self.assertEqual(compare()["status"],"MATCH")
+        self.assertEqual(compare(value=0)["status"],"VALUE_MISMATCH")
+        self.assertEqual(compare(unit="bars")["status"],"UNIT_MISMATCH")
+        self.assertEqual(compare(field="other")["reason"],"FIELD_MISMATCH")
+        self.assertEqual(compare(field="other")["status"],"UNKNOWN")
+        self.assertIsNone(compare(field="other")["observed"])
+        self.assertEqual(compare(knowledge_id="c"*64)["reason"],"EVIDENCE_NOT_FOUND")
+        self.assertEqual(compare(expected_revision="d"*64)["reason"],"STALE_REVISION")
+        self.assertEqual(compare()["interpretation"],"NOT_VERIFIED")
+        self.assertEqual(compare()["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(compare()["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(k.compare_claim(lambda *a:[],**args)["status"],"UNKNOWN")
+        self.assertEqual(k.compare_claim(lambda *a:[{**fact,"value":5}],**args)["status"],"UNKNOWN")
+        for invalid in (True,-1,4.0,"4"):
+            with self.assertRaisesRegex(ProtocolError,"CLAIM_FORMAT"):
+                compare(value=invalid)
+        self.assertEqual(before,self.store.read())
+        k.disable(ident,revision)
+        self.assertEqual(compare()["status"],"UNKNOWN")
+        disabled=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        self.assertEqual(compare(expected_revision=disabled)["reason"],"DISABLED")
+
+
+    def test_memory_context_preview_bounded_and_scope_bound(self):
+        from app.foundation_store import LocalKnowledge,LocalPolicy,preview_memory_context
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}},
+            "other":{"chat":{"settings":{"project":"elsewhere"}}}}))
+        p=LocalPolicy(self.store,"account",self.pid)
+        p.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+        p.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+        k=LocalKnowledge(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ident=k.capture(lambda *a:[deepcopy(fact)])[0]
+        adapter=lambda *a:[deepcopy(fact)]
+        args={"account":"account","project":self.pid,"conversation":"chat","knowledge_ids":[ident,"c"*64]}
+        before=self.store.read()
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            v=preview_memory_context(self.store,adapter,**args)
+            self.assertEqual(load.call_count,1)
+        self.assertEqual(v["evidence"][0]["fact"],fact)
+        self.assertEqual(v["unknown"],[{"id":"c"*64,"reason":"NOT_FOUND"}])
+        self.assertEqual(v["owner_preferences"][0]["value"],"COMPLETE_FIRST")
+        self.assertEqual(v["inferred_suggestions"][0]["value"],"EXPLORE_FIRST")
+        self.assertEqual(v["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(v["external_egress"],"NOT_AUTHORIZED")
+        self.assertIsNone(v["provider"])
+        self.assertEqual(before,self.store.read())
+        for changes in ({"account":"other"},{"conversation":"missing"},{"project":"elsewhere"}):
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_SCOPE"):
+                preview_memory_context(self.store,adapter,**{**args,**changes})
+        for ids in ([ident]*2,["bad"],["%064x"%n for n in range(9)]):
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_FORMAT"):
+                preview_memory_context(self.store,adapter,**{**args,"knowledge_ids":ids})
+        revision=v["evidence"][0]["revision"]
+        k.disable(ident,revision)
+        v=preview_memory_context(self.store,adapter,**args)
+        self.assertEqual(v["evidence"],[])
+        self.assertEqual(v["unknown"][0]["reason"],"DISABLED")
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

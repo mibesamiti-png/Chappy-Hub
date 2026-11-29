@@ -203,6 +203,11 @@ class LocalKnowledge:
         this value/unit/field, not the AI, method, interpretation or permission.
         No write, retry, computation, model call or automatic claim correction.
         """
+        state=self.store.read()
+        return self._compare_claim({x["id"]:x for x in self._inspect(state,source_adapter)},
+            knowledge_id=knowledge_id,expected_revision=expected_revision,field=field,value=value,unit=unit)
+
+    def _compare_claim(self, rows, *, knowledge_id, expected_revision, field, value, unit):
         from app.siwc_protocol import ProtocolError
         import re
         if (not self._hex(knowledge_id) or not self._hex(expected_revision)
@@ -215,8 +220,7 @@ class LocalKnowledge:
                 "knowledge_id":knowledge_id,"expected_revision":expected_revision,
                 "observed":None,"classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
                 "authority":"NOT_ESTABLISHED","interpretation":"NOT_VERIFIED"}
-        state=self.store.read()
-        row=next((x for x in self._inspect(state,source_adapter) if x["id"]==knowledge_id),None)
+        row=rows.get(knowledge_id)
         if row is None:return result
         last=row["history"][-1]
         if last["sha256"]!=expected_revision:
@@ -324,10 +328,15 @@ class LocalFailure:
         self.store.change(action)
 
     def inspect(self,source_adapter):
-        state=self.store.read();rows=self._rows(state)
+        state=self.store.read()
         knowledge={x["id"]:x for x in self.knowledge._inspect(state,source_adapter)}
+        return self._inspect(state,knowledge)
+
+    def _inspect(self,state,knowledge,selected=None):
+        rows=self._rows(state)
         out=[]
-        for key in sorted(rows):
+        for key in sorted(rows) if selected is None else selected:
+            if key not in rows:continue
             row=rows[key];event=self._validate(row,key)
             fact=knowledge.get(event["knowledge_id"])
             status="DISABLED" if row["disabled"] is not None else "EVIDENCE_UNAVAILABLE_OR_CHANGED"
@@ -436,7 +445,8 @@ class LocalPolicy:
         return out
 
 
-def preview_memory_context(store, source_adapter, *, account, project, conversation, knowledge_ids):
+def preview_memory_context(store, source_adapter, *, account, project, conversation, knowledge_ids,
+                           failure_ids=None, claims=None):
     """M6 initial local preview; no provider transport or permission grant.
 
     Explicit IDs only. Existing account conversation must point to project.
@@ -444,6 +454,14 @@ def preview_memory_context(store, source_adapter, *, account, project, conversat
     One snapshot, no arbitrary text, no external output or automatic lookup.
     """
     from app.siwc_protocol import ProtocolError
+    failure_ids=[] if failure_ids is None else failure_ids
+    claims=[] if claims is None else claims
+    if (type(failure_ids) is not list or len(failure_ids)>8
+            or any(not LocalKnowledge._hex(x) for x in failure_ids)
+            or len(set(failure_ids))!=len(failure_ids)
+            or type(claims) is not list or len(claims)>8
+            or any(type(c) is not dict or set(c)!={"knowledge_id","expected_revision","field","value","unit"} for c in claims)):
+        raise ProtocolError("MEMORY_CONTEXT_FORMAT")
     if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
             or type(knowledge_ids) is not list or len(knowledge_ids)>8
             or any(not LocalKnowledge._hex(x) for x in knowledge_ids)
@@ -467,6 +485,27 @@ def preview_memory_context(store, source_adapter, *, account, project, conversat
         else:
             last=row["history"][-1]
             evidence.append({"id":ident,"revision":last["sha256"],"fact":deepcopy(last["fact"])})
+    # Failures and claims must refer to the explicitly selected evidence set.
+    # Missing, disabled or stale failures remain unknown, not reusable lessons.
+    failures=[];unknown_failures=[]
+    selected=set(knowledge_ids)
+    f=LocalFailure(store,project)
+    found={x["id"]:x for x in f._inspect(state,rows,failure_ids)}
+    for ident in failure_ids:
+        row=found.get(ident)
+        if row is None:
+            unknown_failures.append({"id":ident,"reason":"NOT_FOUND"});continue
+        event=row["record"]["event"]
+        if event["knowledge_id"] not in selected:
+            unknown_failures.append({"id":ident,"reason":"EVIDENCE_NOT_SELECTED"});continue
+        if row["verification"]!="RECEIPT_BOUND_MISMATCH":
+            unknown_failures.append({"id":ident,"reason":row["verification"]});continue
+        failures.append({"id":ident,"event_sha256":row["record"]["event_sha256"],"event":deepcopy(event)})
+    comparisons=[]
+    for claim in claims:
+        if type(claim["knowledge_id"]) is not str or claim["knowledge_id"] not in selected:
+            raise ProtocolError("MEMORY_CONTEXT_CLAIM_SCOPE")
+        comparisons.append(k._compare_claim(rows,**claim))
     p=LocalPolicy(store,account,project);policies=p._rows(state)
     owner=[];inferred=[]
     for key in sorted(p.OPTIONS):
@@ -477,4 +516,5 @@ def preview_memory_context(store, source_adapter, *, account, project, conversat
     return {"classification":"LOCAL_PREVIEW_ONLY","authority":"NOT_ESTABLISHED",
             "external_egress":"NOT_AUTHORIZED","provider":None,
             "evidence":evidence,"unknown":unknown,"owner_preferences":owner,
-            "inferred_suggestions":inferred}
+            "inferred_suggestions":inferred,"failures":failures,
+            "unknown_failures":unknown_failures,"claim_comparisons":comparisons}

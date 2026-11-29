@@ -23,6 +23,73 @@ def import_protected_pairing(hlt, path, *, unprotect=None):
     except Exception:
         raise hlt.HLTError('HLT_PAIRING_UNREADABLE') from None
 
+
+def session_usage(run,ledger_rows):
+    """Only the ledger IDs explicitly linked to this run, never unrelated requests.
+    Missing rows and missing details are not zero. Billing estimates are not charges.
+    """
+    from decimal import Decimal, InvalidOperation
+    attempts=run.get('hlt_provider_attempts') or []
+    details=[];groups={};seen=set();complete=True
+    if type(attempts) is not list:attempts=[];complete=False
+    def count(v):return v if type(v) is int and v>=0 else None
+    for a in attempts:
+        if type(a) is not dict:complete=False;continue
+        rid=a.get('ledger_id');provider=a.get('provider');model=a.get('model')
+        if type(rid) is not str or rid in seen or provider not in ('GPT','DeepSeek') or type(model) is not str:
+            complete=False;continue
+        seen.add(rid)
+        r=ledger_rows.get(rid,{})
+        match=type(r) is dict and r.get('provider')==provider and r.get('model')==model
+        u=r.get('usage') if match and r.get('state')=='reported' else None
+        u=u if type(u) is dict else {}
+        i,o=count(u.get('input_tokens')),count(u.get('output_tokens'))
+        known=i is not None and o is not None
+        cache,reason=count(u.get('cached_tokens')),count(u.get('reasoning_tokens'))
+        cache=cache if known and cache is not None and cache<=i else None
+        reason=reason if known and reason is not None and reason<=o else None
+        cost=None
+        if known and provider=='DeepSeek':
+            try:
+                v=r.get('cost_usd')
+                if type(v) is list and len(v)==2:
+                    lo,hi=map(Decimal,v)
+                    if lo.is_finite() and hi.is_finite() and 0<=lo<=hi:cost=[str(lo),str(hi)]
+            except (ValueError,TypeError,InvalidOperation):pass
+        if not known:complete=False
+        row=dict(provider=provider,model=model,stage=a.get('stage'),cycle=a.get('cycle'),
+            ledger_state=r.get('state') if match else 'UNAVAILABLE_OR_MISMATCH',
+            input_tokens=i,output_tokens=o,cached_tokens=cache,reasoning_tokens=reason,
+            estimated_cost_usd=cost,actual_billed_usd=None,
+            prompt_utf8_bytes=a.get('prompt_utf8_bytes'),prompt_sha256=a.get('prompt_sha256'),
+            response_validation=a.get('response_validation'))
+        details.append(row)
+        g=groups.setdefault((provider,model),dict(provider=provider,model=model,attempts=0,
+            usage_known=0,usage_unknown=0,reported_input_tokens=0,reported_output_tokens=0,
+            cached_tokens_known=0,reasoning_tokens_known=0,details_unknown=0,
+            estimate_rows=0,estimated_cost_low=Decimal(0),estimated_cost_high=Decimal(0)))
+        g['attempts']+=1
+        if known:
+            g['usage_known']+=1;g['reported_input_tokens']+=i;g['reported_output_tokens']+=o
+            g['cached_tokens_known']+=cache or 0;g['reasoning_tokens_known']+=reason or 0
+            if cache is None or reason is None:g['details_unknown']+=1
+        else:g['usage_unknown']+=1
+        if cost is not None:
+            g['estimate_rows']+=1;g['estimated_cost_low']+=Decimal(cost[0]);g['estimated_cost_high']+=Decimal(cost[1])
+    for g in groups.values():
+        lo,hi=g.pop('estimated_cost_low'),g.pop('estimated_cost_high')
+        g['estimated_cost_usd']=[str(lo),str(hi)] if g['estimate_rows'] else None
+        g['actual_billed_usd']=None
+    expected=count(run.get('requests'))
+    match=(expected is not None and expected==len(details) and complete and
+        sum(r['input_tokens'] or 0 for r in details)==run.get('input_tokens') and
+        sum(r['output_tokens'] or 0 for r in details)==run.get('output_tokens') and
+        run.get('usage_missing')==0)
+    return dict(scope='HLT_PROVIDER_REPORTED_ONLY_NOT_WORK_TOTAL',actual_total_billed_usd=None,
+        work_total_tokens=None,runtime_attempts=expected,linked_ledger_attempts=len(details),
+        runtime_ledger_reconciled=match,per_model=list(groups.values()),attempts=details)
+
+
 class DesktopLink:
     def __init__(self, owner, hlt):
         self.o,self.hlt=owner,hlt
@@ -65,13 +132,25 @@ class DesktopLink:
     def evidence(self):
         """Read only this synthetic link's saved facts; exclude all auth/config."""
         state=self.o.store.read();out=[]
+        ledger_rows={}
+        try:
+            with self.o.ledger_lock:
+                _,ledger_rows=self.o.ledger._rows()
+        except Exception:
+            # Legacy or unreadable ledger: show unavailable, not fabricated zeros.
+            pass
         for sid,cfg in state.get('hlt_project_bindings',{}).items():
             run=state.get('runs',{}).get(cfg.get('run_id'),{})
             journal=state.get('hlt_sessions',{}).get(sid,{})
             decisions=state.get('hlt_decisions',{}).get(sid,{})
-            out.append(dict(scope=self.hlt.SCOPE,deadline=cfg.get('deadline'),revoked=cfg.get('revoked'),
+            out.append(dict(scope=self.hlt.SCOPE,session=sid,deadline=cfg.get('deadline'),revoked=cfg.get('revoked'),
                 runtime={k:run.get(k) for k in ('state','phase','error','requests','input_tokens',
-                    'output_tokens','usage_missing','hlt_provider_attempts')},
+                    'output_tokens','usage_missing','hlt_provider_attempts','hlt_terminal')},
+                provider_usage=session_usage(run,ledger_rows),
+                mutation_intents=len(journal.get('ticks',[])),
+                mutation_receipts=sum(t.get('result') is not None for t in journal.get('ticks',[])),
+                authenticated_http_requests=None, # peer journal, not Hub tick count
+                fixed_computation_receipts=sum((t.get('result') or {}).get('stage')=='FIXED_COMPUTATION' for t in journal.get('ticks',[])),
                 ticks=[{k:t.get(k) for k in ('seq','request_sha256','result')} for t in journal.get('ticks',[])],
                 decisions=[{k:d.get(k) for k in ('cycle','stage','request_sha256','answer','answer_sha256')}
                     for d in decisions.get('decisions',[])],

@@ -257,3 +257,65 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(current["runs"][rt.id],old_state["runs"][rt.id])
         self.assertTrue(current["hlt_project_bindings"][oldp.session_id]["revoked"])
         self.assertEqual(current["hlt_sessions"][oldp.session_id]["ticks"][1]["result"],None)
+
+
+    def test_invalid_provider_response_kept_locally_and_peer_revoked_without_mutation(self):
+        import time
+        from unittest.mock import patch
+        from app.hlt_local import BoundRun
+        from app.foundation_runtime import Scheduler
+        from app import gpt_collaboration_provider as gpt
+        root=Path(os.environ["CHAPPY_HLT_LAB"]).resolve()
+        sys.path[:0]=[str(root/"operations"),str(root/"tests")]
+        import runner_hlt_host as host
+        import runner_hlt_journal as lj
+        import runner_synthetic_cycles as lc
+        import test_runner_zip_synthetic_cycles as labtest
+        f=labtest.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp();self.addCleanup(f.doCleanups)
+        pairid="d"*32;sid=f.session["session_id"];key=b"w"*32
+        now=lambda:f.now
+        lj.provision(f.root,pairid,sid,40)
+        lab=host.LocalCycleHost(f.root,f.s,key=key,pairing_id=pairid,session_id=sid,now=now,
+            pairing_valid=lambda:True,execution_allowed=lambda _:f.allow,context_allowed=lambda _:f.allow,
+            execution_lock=f.lock,cancel=threading.Event(),app_version="0.8.51")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+        server=lab.listener(port)
+        worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        store=Store(Vault());p=Pairing(port,pairid,sid,key)
+        store.change(lambda s:s.update(projects={"fixture":{"root":str(f.root)}}))
+        roles={stage:dict(provider="GPT",model="fixture-model") for stage in STAGES}
+        identity={"GPT":"d"*64}
+        binding=SavedProjectBinding.provision(store,"fixture",p,issued=101,deadline=600,
+            max_ticks=40,max_decisions=10,tokens=30000,roles=roles,approved=True,provider_identity=identity)
+        scheduler=Scheduler();ledger=Ledger(Vault());calls=[]
+        def infer(_session,prompt,**_kw):
+            ctx=json.loads(prompt.split("\n")[-1]);calls.append(1)
+            bad=dict(ctx["response_template"],stop_condition="invalid explanation")
+            return {"output":[{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":json.dumps(bad)}]}],
+                "usage":{"input_tokens":281,"output_tokens":158}}
+        svc=BoundRun(binding,scheduler,ledger,threading.RLock(),vault=Vault(),
+            catalog=[{"slug":"fixture-model"}],deepseek_key=None,current_identity=lambda _:identity,now=now)
+        with patch.object(gpt,"ensure_session",return_value=object()),\
+             patch.object(gpt,"text_request",side_effect=lambda model,messages,catalog:messages[-1]["content"]),\
+             patch.object(gpt,"infer_once",side_effect=infer):
+            rid=svc.submit();end=time.monotonic()+15
+            while rid in scheduler.jobs and time.monotonic()<end:time.sleep(.01)
+        self.assertNotIn(rid,scheduler.jobs)
+        state=store.read();run=state["runs"][rid]
+        self.assertEqual(calls,[1]);self.assertEqual(run["requests"],1)
+        self.assertEqual(run["input_tokens"],281);self.assertEqual(run["output_tokens"],158)
+        self.assertEqual(run["state"],"needs_review")
+        self.assertEqual(len(state["hlt_sessions"][sid]["ticks"]),1)
+        self.assertIsNone(state["hlt_decisions"][sid]["decisions"][0]["answer"])
+        a=run["hlt_provider_attempts"][0]
+        self.assertEqual(a["response_validation"],"REJECTED")
+        self.assertEqual(a["validation_error"],"HLT_PROVIDER_NO_PROPOSAL")
+        self.assertIn("invalid explanation",a["rejected_response"])
+        self.assertTrue(state["hlt_project_bindings"][sid]["revoked"])
+        self.assertEqual(state["hlt_stop_observations"][sid]["state"],"STOPPED")
+        self.assertTrue((f.root/lc.REVOKED).is_file())
+        self.assertEqual(f.computations,0)

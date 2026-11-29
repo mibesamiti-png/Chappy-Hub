@@ -150,3 +150,5 @@ D4後続候補 Trading Lab PR74 5610b92e083079645af7bc930ce42f494cbcb64b は既�
 Rev30: M1 local memory view includes HLT receipt-bound measured results separately from saved unverified AI judgments. Available via existing run details; optional local inspection only. Publication CI pending; installed UI not independently tested.
 
 Rev31: 「実行状況・利用量」→「長期メモリ」で対象プロジェクトの保存済み人工実測値を任意に記憶・閲覧・無効化できる。対象は成功終端の固定HLT人工結果のみ。外部送信なし。実機GUI未確認。配信CI待ち。
+
+Rev32: 待機中のHLT状態確認は1秒、実行中は0.25秒、結果queueは0.1秒のまま。scanごとに新鮮なStoreを1回取得し、変更のないGUI/下書きの再書込を省く。権限・停止の照合は従来どおり。人工fixtureで読取回数削減を確認、実機CPUは未計測。M3の失敗メモリは人工数値誤認のローカル記録基盤のみ。外部送信なし。配信CI待ち。

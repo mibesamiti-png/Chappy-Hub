@@ -373,6 +373,118 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(second["owner_preferences"][0]["value"],"EXPLORE_FIRST")
         self.assertEqual(second["inferred_suggestions"],[])
 
+
+    def test_memory_m7_bounded_scripted_repair_work(self):
+        """Measure mock repair work, not real model latency or token savings.
+
+        Every arm uses the same initial scripted claim and the same fixed
+        repair response. A remembered exact prior failure can prevent a
+        repeated bad first answer in the scripted policy. The verifier may
+        flag a novel mismatch; only an explicit simulated repair response
+        can change a claim. Never repair unknown evidence.
+        """
+        from app.foundation_store import LocalKnowledge,LocalFailure,preview_memory_context
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ident=k.capture(lambda *a:[deepcopy(fact)])[0]
+        adapter=lambda *a:[deepcopy(fact)]
+        rev=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        fid=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=rev,
+                                        value=0,unit="minutes")["id"]
+        # Explicit, fixed response sequences and independent expected verdict.
+        # The script's memory-aware behavior is an assumption under test, not
+        # a measured ability of any LLM to follow a lesson.
+        cases=[
+            ("repeat",0,4,True,"RIGHT",True),
+            ("novel",2,4,True,"RIGHT",False),
+            ("correct",4,4,True,"RIGHT",False),
+            ("failed_repair",3,2,True,"WRONG",False),
+            ("unknown",0,4,False,"UNKNOWN",False),
+        ]
+        arms={"A":(False,False),"B":(True,False),"C":(False,True),"D":(True,True)}
+        report={}
+        before=self.store.read()
+        for arm,(memory,verify) in arms.items():
+            start=time.perf_counter_ns()
+            counts=dict(mock_initial_calls=0,mock_repair_calls=0,prevented_repeats=0,
+                        verified_repairs=0,wrong_accepted=0,unknown_accepted=0,
+                        deferred=0,blocked=0,correct_accepted=0,store_reads=0,
+                        mock_payload_bytes=0)
+            for case,initial,repair,available,truth,repeat in cases:
+                src=adapter if available else lambda *a:[]
+                def claim(value):
+                    return {"knowledge_id":ident,"expected_revision":rev,
+                            "field":"tail_minutes","value":value,"unit":"minutes"}
+                def preview(claims,lessons):
+                    with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+                        result=preview_memory_context(self.store,src,account="account",
+                            project=self.pid,conversation="chat",knowledge_ids=[ident],
+                            failure_ids=[fid] if lessons else [],claims=claims)
+                        counts["store_reads"]+=load.call_count
+                    self.assertEqual(result["external_egress"],"NOT_AUTHORIZED")
+                    return result
+                def mock_response(value,kind):
+                    # Count serialized mock response bytes, not provider tokens.
+                    counts["mock_payload_bytes"]+=len(json.dumps(claim(value),
+                        sort_keys=True,separators=(",",":")).encode("utf-8"))
+                    counts[kind]+=1
+                    return claim(value)
+                # The scripted response policy may consult a prior exact
+                # lesson before its initial response, with no real model.
+                chosen=initial
+                if memory:
+                    ctx=preview([],True)
+                    for lesson in ctx["failures"]:
+                        event=lesson["event"]
+                        if (event["knowledge_id"]==ident and event["knowledge_revision"]==rev
+                                and event["observed"]["field"]=="tail_minutes"
+                                and event["asserted_value"]==initial and event["asserted_unit"]=="minutes"):
+                            chosen=repair
+                            counts["prevented_repeats"]+=1
+                            break
+                answer=mock_response(chosen,"mock_initial_calls")
+                decision="ACCEPT_UNCHECKED"
+                if verify:
+                    status=preview([answer],False)["claim_comparisons"][0]["status"]
+                    if status=="MATCH":decision="ACCEPT_VERIFIED"
+                    elif status=="UNKNOWN":decision="DEFER"
+                    else:
+                        answer=mock_response(repair,"mock_repair_calls")
+                        status=preview([answer],False)["claim_comparisons"][0]["status"]
+                        if status=="MATCH":
+                            decision="ACCEPT_VERIFIED";counts["verified_repairs"]+=1
+                        elif status=="UNKNOWN":decision="DEFER"
+                        else:decision="BLOCK"
+                # Independent scoring uses fixture truth (known correct is
+                # exactly 4 minutes), not comparator output.
+                if decision.startswith("ACCEPT"):
+                    if not available:counts["unknown_accepted"]+=1
+                    elif answer["value"]==4:counts["correct_accepted"]+=1
+                    else:counts["wrong_accepted"]+=1
+                elif decision=="DEFER":counts["deferred"]+=1
+                else:counts["blocked"]+=1
+            counts["local_elapsed_ns"]=time.perf_counter_ns()-start
+            report[arm]=counts
+            self.assertEqual(self.store.read(),before)
+            self.assertEqual(counts["mock_initial_calls"],5)
+            self.assertGreaterEqual(counts["local_elapsed_ns"],0)
+            self.assertGreater(counts["mock_payload_bytes"],0)
+        self.assertEqual([x["mock_repair_calls"] for x in report.values()],[0,0,3,2])
+        self.assertEqual([x["prevented_repeats"] for x in report.values()],[0,1,0,1])
+        self.assertEqual([x["verified_repairs"] for x in report.values()],[0,0,2,1])
+        self.assertEqual([x["wrong_accepted"] for x in report.values()],[3,2,0,0])
+        self.assertEqual([x["unknown_accepted"] for x in report.values()],[1,1,0,0])
+        self.assertEqual([x["correct_accepted"] for x in report.values()],[1,2,3,3])
+        self.assertEqual([x["blocked"] for x in report.values()],[0,0,1,1])
+        self.assertEqual([x["deferred"] for x in report.values()],[0,0,1,1])
+        self.assertEqual([x["store_reads"] for x in report.values()],[0,5,8,12])
+        # Timing is recorded locally but not compared with a flaky threshold.
+        # All provider usage, token counts, actual repair ability and wall time
+        # in a real AI run remain unknown.
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

@@ -807,6 +807,39 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(out["status"],"HOLD_EVIDENCE_CHANGED")
         self.assertEqual(out["repair_attempts"],1)
 
+
+    def test_memory_model_text_strict_local_review(self):
+        from app.foundation_store import LocalKnowledge,model_review_prompt,review_model_text
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"separate_tail_minutes","value":4,"unit":"minutes"}
+        LocalKnowledge(self.store,self.pid).capture(lambda *a:[deepcopy(fact)])
+        scope={"account":"account","project":self.pid,"conversation":"chat","run_id":"a"*32,
+               "result_sha256":"b"*64,"fields":["separate_tail_minutes"]}
+        prompt=model_review_prompt("test task",scope["fields"])
+        for private in (scope["run_id"],scope["result_sha256"],self.pid):
+            self.assertNotIn(private,prompt)
+        good={"schema":"typed_claims_v1","claims":[{"field":"separate_tail_minutes","value":4,"unit":"minutes"}]}
+        adapter=lambda *a:[deepcopy(fact)]
+        before=self.store.read()
+        out=review_model_text(self.store,adapter,scope=scope,answer=json.dumps(good))
+        self.assertEqual(out["status"],"TYPED_VALUES_MATCH")
+        wrong=deepcopy(good);wrong["claims"][0]["value"]=0
+        out=review_model_text(self.store,adapter,scope=scope,answer=json.dumps(wrong))
+        self.assertEqual(out["status"],"RECONSIDERATION_REQUIRED")
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        for malformed in ("[DONE]","{}","not JSON","x"*16385,
+                           '{"schema":"typed_claims_v1","schema":"typed_claims_v1","claims":[]}',
+                           json.dumps({**good,"execute":"danger"}),
+                           json.dumps({**good,"claims":[{**good["claims"][0],"value":True}]}),
+                           json.dumps({**good,"claims":[{**good["claims"][0],"value":4.0}]})):
+            self.assertEqual(review_model_text(self.store,adapter,scope=scope,
+                answer=malformed)["status"],"HOLD_MODEL_FORMAT")
+        self.assertEqual(review_model_text(self.store,lambda *a:[],scope=scope,
+            answer=json.dumps(good))["status"],"HOLD_UNKNOWN")
+        self.assertEqual(self.store.read(),before)
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

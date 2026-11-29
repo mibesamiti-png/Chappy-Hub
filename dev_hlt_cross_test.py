@@ -311,6 +311,28 @@ class CrossRepositoryTests(unittest.TestCase):
         item=next(x for x in rows if x["history"][0]["fact"]["field"]=="joined_tail_minutes")
         self.assertEqual(item["history"][0]["fact"]["value"],0)
         self.assertEqual(item["history"][0]["fact"]["unit"],"minutes")
+        from app.foundation_store import LocalFailure
+        failures=LocalFailure(Store(store.vault),"fixture")
+        params=dict(knowledge_id=item["id"],expected_revision=item["history"][0]["sha256"],unit="minutes")
+        self.assertEqual(failures.record_synthetic_mismatch(local_knowledge_facts,value=0,**params)["status"],"MATCH")
+        self.assertEqual(failures.inspect(local_knowledge_facts),[])
+        with self.assertRaisesRegex(ProtocolError,"FAILURE_UNIT"):
+            failures.record_synthetic_mismatch(local_knowledge_facts,value=4,**dict(params,unit="bars"))
+        event=failures.record_synthetic_mismatch(local_knowledge_facts,value=4,**params)
+        self.assertEqual(event["status"],"RECORDED")
+        row=failures.inspect(local_knowledge_facts)[0]
+        self.assertEqual(row["verification"],"RECEIPT_BOUND_MISMATCH")
+        self.assertEqual(row["record"]["event"]["cause"],"UNDETERMINED")
+        self.assertEqual(row["record"]["event"]["origin"],"SYNTHETIC_ASSERTION")
+        self.assertEqual(row["record"]["event"]["observed"]["value"],0)
+        self.assertEqual(failures.record_synthetic_mismatch(local_knowledge_facts,value=4,**params)["status"],"EXISTING")
+        with self.assertRaisesRegex(ProtocolError,"FAILURE_STALE"):failures.disable(event["id"],"0"*64)
+        failures.disable(event["id"],row["record"]["event_sha256"])
+        self.assertEqual(failures.record_synthetic_mismatch(local_knowledge_facts,value=4,**params)["status"],"DISABLED")
+        self.assertEqual(failures.inspect(local_knowledge_facts)[0]["verification"],"DISABLED")
+        # The existing M2 state assertions now include these separate local records.
+        first=store.read()
+
         self.assertEqual(kb.find(local_knowledge_facts,field="joined_tail_minutes")["items"][0]["fact"]["value"],0)
         self.assertEqual(kb.find(local_knowledge_facts,limit=2)["total"],7)
         self.assertTrue(kb.find(local_knowledge_facts,limit=2)["truncated"])

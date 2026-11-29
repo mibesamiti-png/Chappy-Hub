@@ -71,3 +71,29 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(infer.call_args.args[1]["store"])
             self.assertNotIn("tools",infer.call_args.args[1])
         self.assertEqual(seen,["completed"])
+
+
+    async def test_legacy_transport_no_keyword_arguments(self):
+        from app.gpt_collaboration_provider import GPTProvider
+        calls=[];deltas=[];reports=[]
+        def old_infer(session,request):
+            calls.append(request)
+            return response()
+        with patch("app.gpt_collaboration_provider.ensure_session",return_value=object()),patch("app.gpt_collaboration_provider.infer_once",old_infer):
+            p=GPTProvider(object(),[{"slug":"gpt-test"}],on_response=reports.append)
+            self.assertEqual(await p.complete([],"x","gpt-test",stopped=lambda:False,on_delta=deltas.append),"日本語")
+        self.assertEqual(len(calls),1)
+        self.assertEqual(deltas,["日本語"])
+        self.assertEqual(len(reports),1)
+
+    async def test_transport_error_is_not_retried(self):
+        from app.gpt_collaboration_provider import GPTProvider
+        calls=[]
+        def new_infer(session,request,on_delta,stopped):
+            calls.append(request)
+            raise TypeError("fixture")
+        with patch("app.gpt_collaboration_provider.ensure_session",return_value=object()),patch("app.gpt_collaboration_provider.infer_once",new_infer):
+            p=GPTProvider(object(),[{"slug":"gpt-test"}])
+            with self.assertRaises(TypeError):
+                await p.complete([],"x","gpt-test",stopped=lambda:False,on_delta=lambda _:None)
+        self.assertEqual(len(calls),1)

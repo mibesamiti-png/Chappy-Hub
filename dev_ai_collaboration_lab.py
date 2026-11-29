@@ -69,7 +69,7 @@ def run(vault,keyvault):
         def work():
             try:action()
             except (DeepSeekError,ProtocolError) as e:events.put(("error",str(e)))
-            except Exception:events.put(("error","予期しない処理エラー"))
+            except Exception as exc:events.put(("error","予期しない処理エラー（"+type(exc).__name__+"）"))
             finally:events.put(("idle",None))
         threading.Thread(target=work,daemon=True).start()
     def load_gpt():
@@ -83,10 +83,13 @@ def run(vault,keyvault):
         start(lambda:events.put(("balance",client.balance())))
     def approve(name,model,text):
         event=threading.Event();result=[]
+        events.put(("stage",name+" 送信承認待ち"))
         events.put(("approval",(name,model,text,event,result)))
         while not event.wait(.1):
             if stop.is_set():return False
-        return bool(result and result[0] and not stop.is_set())
+        allowed=bool(result and result[0] and not stop.is_set())
+        if allowed:events.put(("stage",name+" 応答取得中"))
+        return allowed
     def approval_dialog(name,model,text):
         dialog=tk.Toplevel(root);dialog.title("外部APIへの送信確認");dialog.geometry("760x540");dialog.transient(root);dialog.grab_set()
         ttk.Label(dialog,text=f"送信先：{name} / {model}（送信内容を確認）").pack(anchor="w",padx=8,pady=8)
@@ -128,6 +131,7 @@ def run(vault,keyvault):
                     events.put(("append",f"\nあなた：{text}\n{name}："))
                     chunks=[]
                     def delta(d):chunks.append(d);events.put(("append",d))
+                    events.put(("stage",name+" 応答取得中"))
                     a=await agent.complete(h,text,agent.model,stopped=stop.is_set,on_delta=delta)
                     if "".join(chunks)!=a:events.put(("append","\n確定回答："+a))
                     histories[(name,agent.model)]=h+[{"role":"user","content":text},{"role":"assistant","content":a}]
@@ -165,7 +169,8 @@ def run(vault,keyvault):
                     if c is not None:append(" / 概算 USD %.8f～%.8f（ピーク・オフピーク範囲）"%c)
                     append("\n")
                 elif kind=="balance":append("\nDeepSeek残高："+str(value["balance_infos"])+"\n")
-                elif kind=="error":append("\nエラー："+value+"\n")
+                elif kind=="stage":status.set(value)
+                elif kind=="error":append("\nエラー（"+status.get()+"）："+value+"\n")
                 elif kind=="idle":
                     busy=False;status.set("待機中")
                     for w in controls:w.configure(state="readonly" if w in combos else "normal")

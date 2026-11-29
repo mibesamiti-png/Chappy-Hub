@@ -1157,3 +1157,46 @@ def ctl_saved_cycle_reports(state,*,running=False):
             row["result"]={"state":"INTERRUPTED_UNVERIFIED","reason":"保存済み終了記録なし。自動再開しない。"}
         rows.append(row)
     return rows
+
+
+def ctl_startup_status_history(comments):
+    """Read only the fixed Runner v0.8.45 startup status contract.
+    Reported PASS is not original Work identity or scientific authorization."""
+    from app.siwc_protocol import ProtocolError
+    marker="CTL001_STARTUP_STATUS_V1\n"
+    local_keys=("completed_task_ids","pilot_receipts","selected_db")
+    dep_keys=("exchange_calendars","numpy","pandas","pyarrow","sqlite")
+    dep_codes=("PASS","NOT_INSTALLED","FAIL_IMPORT","FAIL_PERMISSION","FAIL_OPERATION",
+               "FAIL_TIMEOUT","FAIL_IO","FAIL_RECEIPT")
+    def unique(pairs):
+        value=dict(pairs)
+        if len(value)!=len(pairs):raise ValueError()
+        return value
+    try:
+        if type(comments)is not list or len(comments)>=100:raise ValueError()
+        last=0;ids=set();reports=[]
+        for row in comments:
+            if type(row)is not dict or type(row.get("id"))is not int or row["id"]<=last or type(row.get("body"))is not str:raise ValueError()
+            last=row["id"];body=row["body"]
+            if not body.startswith(marker):continue
+            if row.get("author_association")!="OWNER" or type(row.get("user",{}).get("id"))is not int or row["user"]["id"]!=REMOTE_OWNER_ID or len(body.encode("utf-8"))>8192:raise ValueError()
+            obj=json.loads(body[len(marker):],object_pairs_hook=unique)
+            if type(obj)is not dict or set(obj)!={"schema","scope","report_id","version","local_checks","dependency_checks",
+                "ctl001","original_work","research_access","holdout","market_member_reads"}:raise ValueError()
+            if type(obj["schema"])is not int or obj["schema"]!=1 or obj["scope"]!="PUBLIC_FIXED_STARTUP_STATUS_ONCE" or not re.fullmatch(r"[0-9a-f]{64}",obj["report_id"]) or obj["report_id"] in ids or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}",obj["version"]):raise ValueError()
+            if obj["ctl001"]!="BLOCKED" or obj["original_work"]!="UNVERIFIED" or obj["research_access"]!="LOCKED" or obj["holdout"]!="LOCKED" or type(obj["market_member_reads"])is not int or obj["market_member_reads"]!=0:raise ValueError()
+            local=obj["local_checks"];deps=obj["dependency_checks"]
+            if type(local)is not dict or set(local)!=set(local_keys) or any(type(v)is not str or v not in ("PASS","FAIL","UNVERIFIED") for v in local.values()):raise ValueError()
+            if type(deps)is not dict or set(deps)!=set(dep_keys) or any(type(v)is not str or v not in dep_codes for v in deps.values()):raise ValueError()
+            ids.add(obj["report_id"]);reports.append({"comment_id":last,**obj})
+        latest=reports[-1] if reports else None
+        blockers=["元WorkのDB/成果との同一性と独立AI引き継ぎが未検証","科学研究の共有実行権・別途許可未確認"]
+        if latest:
+            blockers += [k+": "+v for k,v in latest["local_checks"].items() if v!="PASS"]
+            blockers += [k+": "+v for k,v in latest["dependency_checks"].items() if v!="PASS"]
+        else:blockers.append("固定起動時報告なし")
+        return {"schema":"ctl-hub-startup-observation-v1","source":"PR47_RUNNER_REPORTED_STATUS","reports":reports,
+                "latest":latest,"blockers":blockers,"ctl001":"BLOCKED","research_access":"LOCKED","holdout":"LOCKED",
+                "note":"Runner側の報告。現PCの再測定、Work環境の同一性、科学研究権限は証明しない。"}
+    except (ValueError,TypeError,KeyError,AttributeError,UnicodeError,RecursionError):
+        raise ProtocolError("CTL-001起動時報告の形式または範囲が不正です") from None

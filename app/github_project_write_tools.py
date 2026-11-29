@@ -303,3 +303,9 @@ def fetch_trading_lab_verified_history(token,*,reader=rest_json):
     from app.foundation_interfaces import ctl_verified_history
     if not valid_github_token(token):raise ProtocolError("Trading Labの認証が必要です")
     return ctl_verified_history(reader(token,"https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments?per_page=100"))
+
+
+def fetch_trading_lab_startup_history(token,*,reader=rest_json):
+    from app.foundation_interfaces import ctl_startup_status_history
+    if not valid_github_token(token):raise ProtocolError("Trading Labの認証が必要です")
+    return ctl_startup_status_history(reader(token,"https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments?per_page=100"))

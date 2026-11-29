@@ -130,3 +130,12 @@ Trading Lab release d7a728f37745323be9fcc9f666e6b1c1e46ba7d8 の既存 planner/c
 
 ### 自律試験の永続報告と読み取り専用期待値照合
 Hubの自律試験開始・AI計画・確認済み投稿・全結果照合を暗号化Storeへ逐次保存。最大20履歴。完了・停止・エラーを記録し、終了記録なしは中断・未確認として表示する。送信意図台帳とは別で再開権限なし。成功したセッションの各操作・引数・観測値・コメントID・結果SHAを保存。研究画面からJSON確認・コピー可能。固定PR #47は上限到達後でも読み取り専用で全人工結果を既存scannerの期待値と照合可能。公開通信の数値一致はHubが送った証拠ではない。2026-11-29の取得時点で既存12件がPASS報告済み。新規投稿なし。
+
+
+### 実用研究への引き継ぎ（2026-11-29）
+
+UX-01 必須契約をHubにも継承する。根拠：Trading Lab PR68 revision 3、bb6430af6f773519b992aab4b7b64acf87345f9e の USER_AUTOMATION_CONTRACT.md / DEVELOPMENT_SPEC.md。正常運転・通常更新・同一許可の引き継ぎでは必須利用者操作0件を目標とし、既存許可・認証・保存証拠を再利用する。新しい権限・期限・予算・外部公開範囲は明示承認が必要。手動報告閲覧は任意であり、ログ貼付や毎回のGUI操作を通常運転の条件にしない。実機未測定をUX-01合格と扱わない。
+
+現行Runner release c55ca32fcb0a96b342e32e0cb42c6cc7dd2fcee8 の CTL001_STARTUP_STATUS_V1 を固定PR47から読み取る接続を追加。実報告2件（comment 7251711121, 7251713685）では選択DB・人工保存記録・完了IDがPASS、numpy/pandas/sqliteがPASS、pyarrow/exchange_calendarsがNOT_INSTALLED、元Work同一性はUNVERIFIED。CTL-001 BLOCKED。PCでの再測定ではなく過去報告であり、科学研究許可にはならない。GUIの取得は任意診断。新規公開・投稿・依存導入・研究実行なし。
+
+D4後続候補 Trading Lab PR74 5610b92e083079645af7bc930ce42f494cbcb64b は既存12件の封印を保った別の有限継続grant（最大24追加）を提案。repository側CI合格を確認したが実Runner許可/UI/Hub連携は未実装。Hubは現行3セッション12件の上限を変更せず、正式な共通接続仕様とRunner側の実装・許可を待って再利用する。独自grantや別の命令形式を新設しない。D3/D4/D5受入・科学用許可・利用権・私有成果送信範囲が揃うまで学術研究モードを拒否。CTL005 no-go、2026封印、売買禁止を維持。

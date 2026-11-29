@@ -1474,3 +1474,28 @@ class TradingLabDurableReportTests(unittest.TestCase):
         self.assertEqual(ctl_verified_history(rows[:2])["sessions"][0]["pending"],1)
         result["observations"]={}
         with self.assertRaises(ValueError):ctl_verified_history(rows[:2]+[row(3,seq_body(result))])
+
+
+class TradingLabStartupStatusTests(unittest.TestCase):
+    def test_runner_report_is_not_research_authorization(self):
+        from app.foundation_interfaces import ctl_startup_status_history
+        from app.github_project_write_tools import fetch_trading_lab_startup_history
+        from app.siwc_protocol import ProtocolError
+        obj={"schema":1,"scope":"PUBLIC_FIXED_STARTUP_STATUS_ONCE","report_id":"a"*64,"version":"0.8.45",
+             "local_checks":{"completed_task_ids":"PASS","pilot_receipts":"PASS","selected_db":"PASS"},
+             "dependency_checks":{"exchange_calendars":"NOT_INSTALLED","numpy":"PASS","pandas":"PASS","pyarrow":"NOT_INSTALLED","sqlite":"PASS"},
+             "ctl001":"BLOCKED","original_work":"UNVERIFIED","research_access":"LOCKED","holdout":"LOCKED","market_member_reads":0}
+        def row(i,o):return {"id":i,"author_association":"OWNER","user":{"id":290672948},"body":"CTL001_STARTUP_STATUS_V1\n"+json.dumps(o)}
+        rows=[row(1,obj),row(2,dict(obj,report_id="b"*64))]
+        calls=[]
+        def read(token,url):calls.append(url);return rows
+        report=fetch_trading_lab_startup_history("fixture",reader=read)
+        self.assertEqual(report["ctl001"],"BLOCKED");self.assertEqual(report["latest"]["comment_id"],2)
+        self.assertIn("pyarrow: NOT_INSTALLED",report["blockers"])
+        self.assertEqual(calls,["https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments?per_page=100"])
+        self.assertIsNone(ctl_startup_status_history([])["latest"])
+        for bad in (dict(obj,ctl001="PASS"),dict(obj,holdout="OPEN"),dict(obj,market_member_reads=1),dict(obj,original_work="PASS"),dict(obj,private_path="x")):
+            with self.assertRaises(ProtocolError):ctl_startup_status_history([row(1,bad)])
+        with self.assertRaises(ProtocolError):ctl_startup_status_history([row(1,obj),row(2,obj)])
+        wrong=row(1,obj);wrong["user"]["id"]=123
+        with self.assertRaises(ProtocolError):ctl_startup_status_history([wrong])

@@ -512,17 +512,19 @@ class IntegratedApp(FoundationApp):
         def saved_cycles():
             from app.foundation_interfaces import ctl_saved_cycle_reports
             show_report(ctl_saved_cycle_reports(self.store.read(),running=self.ctl_active.is_set()),"Hubの自律試験記録")
-        def fetch_ctl(preflight=False,verified=False):
-            from app.github_project_write_tools import fetch_trading_lab_progress,fetch_trading_lab_preflight,fetch_trading_lab_verified_history
+        def fetch_ctl(preflight=False,verified=False,startup=False):
+            from app.github_project_write_tools import (fetch_trading_lab_progress,fetch_trading_lab_preflight,
+                fetch_trading_lab_verified_history,fetch_trading_lab_startup_history)
             if ctl_active.is_set():return
             if self.repo.get().strip()!="mibesamiti-png/Chappy-Trading-Lab" or not self.enabled.get() or not self.token:
                 raise ProtocolError("GitHub連携で Chappy-Trading-Lab を選択し、読取トークンを設定してください")
             token=self.token
-            if not self.approve_dialog("人工計算の期待値照合" if verified else "Trading Lab接続準備確認" if preflight else "Trading Labの人工試験履歴を読む",{"repository":"mibesamiti-png/Chappy-Trading-Lab","pull_request":47,
+            if not self.approve_dialog("CTL-001起動時報告の取得" if startup else "人工計算の期待値照合" if verified else "Trading Lab接続準備確認" if preflight else "Trading Labの人工試験履歴を読む",{"repository":"mibesamiti-png/Chappy-Trading-Lab","pull_request":47,
                 "note":"認証・固定PR・キュー・リース・人工通信を読み取り確認。実行許可とは別。命令投稿・研究実行・AI送信なし。" if preflight else "固定PRのコメントを1回取得して表示。命令投稿・研究実行・AI送信なし。"}):return
             ctl_active.set();ext_summary.configure(text="Trading Lab 接続準備確認中" if preflight else "PR #47 読み取り中")
             def work():
-                try:ctl_messages.append(("verified" if verified else "ok",(fetch_trading_lab_verified_history if verified else fetch_trading_lab_preflight if preflight else fetch_trading_lab_progress)(token)))
+                try:ctl_messages.append(("startup" if startup else "verified" if verified else "ok",
+                    (fetch_trading_lab_startup_history if startup else fetch_trading_lab_verified_history if verified else fetch_trading_lab_preflight if preflight else fetch_trading_lab_progress)(token)))
                 except Exception as e:ctl_messages.append(("error",str(e) if isinstance(e,ProtocolError) else "Trading Lab読取エラー"))
             threading.Thread(target=work,daemon=True).start()
         def poll_ctl():
@@ -533,8 +535,11 @@ class IntegratedApp(FoundationApp):
                 elif kind=="verified":
                     ext_summary.configure(text="人工応答の期待値一致 "+str(data["verified_replies"])+"/12（送信主体は未証明）")
                     show_report(data,"人工通信の期待値照合")
+                elif kind=="startup":
+                    ext_summary.configure(text="CTL-001：研究ロック中 / Runner起動時報告 "+str(len(data["reports"]))+" 件")
+                    show_report(data,"CTL-001 起動時報告・残存阻害要因")
                 else:ext_summary.configure(text=data+"（以前の表示は最新ではありません）")
-            for button in (ctl_button,ctl_preflight_button,ctl_verified_button):button.configure(state="disabled" if ctl_active.is_set() else "normal")
+            for button in (ctl_button,ctl_preflight_button,ctl_verified_button,ctl_startup_button):button.configure(state="disabled" if ctl_active.is_set() else "normal")
             d.after(150,poll_ctl)
         def load_external():
             filename=filedialog.askopenfilename(parent=d,filetypes=[("進捗JSON","*.json")])
@@ -554,6 +559,7 @@ class IntegratedApp(FoundationApp):
         ctl_button=ttk.Button(ext,text="Trading Lab人工試験履歴（PR #47）を取得",command=lambda:self.safe(fetch_ctl));ctl_button.pack(anchor="w",padx=8,pady=4)
         ctl_preflight_button=ttk.Button(ext,text="Trading Lab接続準備・停止条件を確認",command=lambda:self.safe(lambda:fetch_ctl(True)));ctl_preflight_button.pack(anchor="w",padx=8,pady=4)
         ctl_verified_button=ttk.Button(ext,text="人工試験結果を独立照合（読取専用）",command=lambda:self.safe(lambda:fetch_ctl(verified=True)));ctl_verified_button.pack(anchor="w",padx=8,pady=4)
+        ctl_startup_button=ttk.Button(ext,text="CTL-001起動時報告・研究開始条件",command=lambda:self.safe(lambda:fetch_ctl(startup=True)));ctl_startup_button.pack(anchor="w",padx=8,pady=4)
         ttk.Button(ext,text="Hub自律試験の保存済み記録",command=lambda:self.safe(saved_cycles)).pack(anchor="w",padx=8,pady=4)
         ttk.Button(ext,text="Trading Lab人工試験を制御",command=lambda:self.safe(self.ctl_controller_dialog)).pack(anchor="w",padx=8,pady=4)
         chooser.bind("<<ComboboxSelected>>",lambda _:self.safe(refresh))

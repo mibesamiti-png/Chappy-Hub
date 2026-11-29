@@ -225,3 +225,120 @@ class Client:
             if op=="tick":require(self.record_receipt(seq,digest(req),response) is True,"HLT_SAVE_RECEIPT")
             return response
         finally:self._lock.release()
+
+
+class StoreJournal:
+    """Bounded HLT transport journal in the existing private encrypted Store.
+    Caller must hold the app's single-installation/process lock and use the
+    registered project scheduler. This is not a grant or a cross-process lock.
+    Missing records on reopen are fatal; create is explicit and never resets.
+    """
+    def __init__(self,store,pairing,project,*,create=False,max_ticks=None):
+        require(type(project) is str and 0<len(project)<=128,"HLT_PROJECT")
+        self.store=store;self.sid=pairing.session_id
+        self.binding={"pairing_id":pairing.pairing_id,"session_id":pairing.session_id,
+                      "port":pairing.port,"app":pairing.app,"project":project}
+        if create:
+            require(integer(max_ticks,1,40),"HLT_LIMIT")
+            def init(s):
+                rows=s.setdefault("hlt_sessions",{})
+                require(type(rows) is dict and self.sid not in rows and len(rows)<16,"HLT_ALREADY_BOUND_OR_CAPACITY")
+                rows[self.sid]={"schema":1,"binding":self.binding,"max_ticks":max_ticks,
+                                "ticks":[],"stop_latched":False}
+            store.change(init)
+        else:require(max_ticks is None,"HLT_EXISTING_LIMIT")
+        self.snapshot()
+
+    def _row(self,s):
+        rows=s.get("hlt_sessions",{})
+        require(type(rows) is dict and self.sid in rows,"HLT_JOURNAL_MISSING")
+        r=rows[self.sid]
+        require(keys(r,("schema","binding","max_ticks","ticks","stop_latched"))
+            and type(r["schema"]) is int and r["schema"]==1 and r["binding"]==self.binding
+            and integer(r["max_ticks"],1,40) and type(r["stop_latched"]) is bool
+            and type(r["ticks"]) is list and len(r["ticks"])<=r["max_ticks"],"HLT_JOURNAL_CHANGED")
+        for i,t in enumerate(r["ticks"],1):
+            require(keys(t,("seq","request_sha256","result","result_sha256"))
+                and type(t["seq"]) is int and t["seq"]==i and hexstr(t["request_sha256"],64)
+                and len(canonical(t))<=131072,"HLT_JOURNAL_CHANGED")
+            if t["result"] is None:
+                require(i==len(r["ticks"]) and t["result_sha256"] is None,"HLT_JOURNAL_PENDING")
+            else:
+                validate_tick(t["result"])
+                require(t["result_sha256"]==digest(t["result"]),"HLT_JOURNAL_CHANGED")
+                if t["result"]["state"] not in ("SAVED","NEED_DECISION"):
+                    require(i==len(r["ticks"]),"HLT_JOURNAL_TERMINAL")
+        return r
+
+    def snapshot(self):
+        return self._row(self.store.read())
+
+    def next_seq(self):
+        r=self.snapshot();ticks=r["ticks"]
+        require(not r["stop_latched"] and len(ticks)<r["max_ticks"],"HLT_STOP_OR_LIMIT")
+        if ticks:
+            require(ticks[-1]["result"] is not None,"HLT_PENDING_RECONCILE")
+            require(ticks[-1]["result"]["state"] in ("NEED_DECISION","SAVED"),"HLT_TERMINAL")
+        return len(ticks)+1
+
+    def pending(self):
+        r=self.snapshot();ticks=r["ticks"]
+        if ticks and ticks[-1]["result"] is None:
+            return {"seq":ticks[-1]["seq"],"request_sha256":ticks[-1]["request_sha256"]}
+        return None
+
+    def record_intent(self,seq,request_sha256):
+        require(integer(seq,1,40) and hexstr(request_sha256,64),"HLT_INTENT")
+        def action(s):
+            r=self._row(s);ticks=r["ticks"]
+            require(not r["stop_latched"] and seq==len(ticks)+1<=r["max_ticks"],"HLT_INTENT_ORDER")
+            if ticks:
+                require(ticks[-1]["result"] is not None and ticks[-1]["result"]["state"] in ("SAVED","NEED_DECISION"),"HLT_PENDING_OR_TERMINAL")
+            ticks.append({"seq":seq,"request_sha256":request_sha256,"result":None,"result_sha256":None})
+            return True
+        return self.store.change(action)
+
+    def record_receipt(self,seq,request_sha256,result):
+        validate_tick(result)
+        require(integer(seq,1,40) and hexstr(request_sha256,64),"HLT_RECEIPT")
+        entry={"seq":seq,"request_sha256":request_sha256,"result":result,"result_sha256":digest(result)}
+        require(len(canonical(entry))<=131072,"HLT_JOURNAL_SIZE")
+        def action(s):
+            r=self._row(s);ticks=r["ticks"]
+            require(bool(ticks) and seq==len(ticks) and ticks[-1]["request_sha256"]==request_sha256,"HLT_RECEIPT_BINDING")
+            if ticks[-1]["result"] is not None:
+                require(ticks[-1]==entry,"HLT_RECEIPT_CHANGED")
+                return True
+            ticks[-1]=entry
+            return True
+        return self.store.change(action)
+
+    def check_status(self,status):
+        """Cross-check observed remote cursor before any new mutation.
+        Uncertain previous claims cannot be silently adopted or replayed.
+        """
+        r=self.snapshot();validate_status(status,self.binding["app"])
+        ticks=r["ticks"]
+        require(not r["stop_latched"] and status["authorized"] is True
+            and status["state"] in ("WAITING","RUNNING","NEED_DECISION","SAVED")
+            and status["max_ticks"]>=r["max_ticks"],"HLT_REMOTE_AUTHORITY")
+        require(not self.pending(),"HLT_PENDING_RECONCILE")
+        last=None if not ticks else {"seq":ticks[-1]["seq"],"request_sha256":ticks[-1]["request_sha256"]}
+        require(status["next_seq"]==len(ticks)+1 and status["last_receipt"]==last,"HLT_REMOTE_CURSOR")
+        return True
+
+    def reconcile(self,client):
+        """Read exact prior receipt, never resend a tick. NOT_FOUND stays pending."""
+        p=self.pending()
+        require(p is not None and client.pairing.session_id==self.sid
+                and client.pairing.pairing_id==self.binding["pairing_id"]
+                and client.pairing.port==self.binding["port"]
+                and client.pairing.app==self.binding["app"],"HLT_RECONCILE")
+        out=client.call("receipt",p)
+        if out["state"]=="FOUND":self.record_receipt(p["seq"],p["request_sha256"],out["result"])
+        return out["state"]
+
+    def latch_stop(self):
+        def action(s):
+            self._row(s)["stop_latched"]=True
+        self.store.change(action)

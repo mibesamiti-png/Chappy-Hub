@@ -138,3 +138,74 @@ class HLTTests(unittest.TestCase):
                 self.assertEqual(c.call("tick",{"response":None},seq=1)["state"],"NEED_DECISION")
                 self.assertEqual(server.path_seen,"/hlt/v1/rpc")
             finally:server.shutdown();worker.join(timeout=5)
+
+
+class JournalTests(unittest.TestCase):
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+        from app.foundation_store import Store
+        from app.hlt_local import StoreJournal
+        self.tmp=TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.path=Path(self.tmp.name)/"mock-store.json"
+        self.path.write_text("{}")
+        # File-backed synthetic vault surrogate, not a test of Windows DPAPI.
+        class FixtureVault:
+            def __init__(self,path):self.path=path
+            def load(self):return json.loads(self.path.read_text())
+            def save(self,state):
+                p=self.path.with_suffix(".tmp");p.write_text(json.dumps(state));p.replace(self.path)
+        self.open_store=lambda:Store(FixtureVault(self.path))
+        self.pair=Pairing(12345,PAIR,SESSION,KEY)
+        self.j=StoreJournal(self.open_store(),self.pair,"fixture",create=True,max_ticks=4)
+        self.lab=MockLab()
+    def reopen(self):
+        from app.hlt_local import StoreJournal
+        return StoreJournal(self.open_store(),self.pair,"fixture")
+    def client(self,j):
+        return Client(self.pair,allowed=lambda _:True,record_intent=j.record_intent,
+            record_receipt=j.record_receipt,transport=self.lab.exchange,now=lambda:NOW)
+    def test_durable_resume_and_remote_cursor(self):
+        c=self.client(self.j)
+        self.assertTrue(self.j.check_status(c.call("status")))
+        need=c.call("tick",{"response":None},seq=self.j.next_seq())["request"]
+        j=self.reopen();c=self.client(j)
+        self.assertTrue(j.check_status(c.call("status")));self.assertEqual(j.next_seq(),2)
+        answer=dict(cycle=need["cycle"],stage=need["stage"],request_sha256=need["request_sha256"],payload={"fixture":"ok"})
+        c.call("tick",{"response":answer},seq=j.next_seq())
+        self.assertEqual(self.reopen().next_seq(),3);self.assertEqual(self.lab.ticks,2)
+        self.assertNotIn(KEY.hex(),self.path.read_text())
+        bad=c.call("status");bad["next_seq"]=4;bad["last_receipt"]["seq"]=3
+        with self.assertRaises(HLTError):j.check_status(bad)
+    def test_uncertain_after_restart_receipt_only(self):
+        c=self.client(self.j);self.lab.drop=True
+        with self.assertRaises(HLTError):c.call("tick",{"response":None},seq=1)
+        j=self.reopen();c=self.client(j)
+        self.assertIsNotNone(j.pending())
+        with self.assertRaises(HLTError):j.next_seq()
+        with self.assertRaises(HLTError):c.call("tick",{"response":None},seq=2)
+        self.assertEqual(self.lab.ticks,1)
+        self.assertEqual(j.reconcile(c),"FOUND");self.assertIsNone(self.reopen().pending())
+        self.assertEqual(self.lab.ticks,1);self.assertEqual(self.reopen().next_seq(),2)
+    def test_missing_remote_receipt_never_replays(self):
+        self.j.record_intent(1,"f"*64)
+        j=self.reopen()
+        self.assertEqual(j.reconcile(self.client(j)),"NOT_FOUND")
+        self.assertIsNotNone(j.pending())
+        with self.assertRaises(HLTError):j.next_seq()
+        self.assertEqual(self.lab.ticks,0)
+    def test_no_reset_corruption_limit_stop(self):
+        from app.hlt_local import StoreJournal
+        with self.assertRaises(HLTError):StoreJournal(self.open_store(),self.pair,"fixture",create=True,max_ticks=40)
+        with self.assertRaises(HLTError):StoreJournal(self.open_store(),self.pair,"other")
+        self.j.record_intent(1,"a"*64)
+        with self.assertRaises(HLTError):self.j.record_receipt(1,"b"*64,{"state":"STOPPED","reason":"USER_STOP","completed_cycles":0})
+        self.j.record_receipt(1,"a"*64,{"state":"STOPPED","reason":"USER_STOP","completed_cycles":0})
+        with self.assertRaises(HLTError):self.reopen().next_seq()
+        self.j.latch_stop()
+        self.assertTrue(self.reopen().snapshot()["stop_latched"])
+        s=self.open_store()
+        s.change(lambda st:st["hlt_sessions"][SESSION]["ticks"][0]["result"].update(completed_cycles=1))
+        with self.assertRaises(HLTError):self.reopen()
+    def test_missing_local_journal_is_not_created(self):
+        self.open_store().change(lambda s:s.pop("hlt_sessions"))
+        with self.assertRaises(HLTError):self.reopen()

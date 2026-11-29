@@ -1320,6 +1320,115 @@ class GuiTests(unittest.TestCase):
             try:root.destroy()
             except tk.TclError:pass
 
+
+    def test_memory_structured_gui_actual_deepseek_adapter_mock_transport(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from types import SimpleNamespace
+        from app.foundation_ui import FoundationApp
+        from app.foundation_store import LocalPolicy,LocalKnowledge
+        from app.siwc_desktop_core import account_key
+        from app.deepseek_provider import DeepSeekClient
+        from app.collaboration_ledger import Ledger
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            session=SimpleNamespace(client_id='fixture',subject='synthetic')
+            account=account_key(session);v.state['session']={'fixture':True}
+            app.book=ConversationBook(h,account);cid=app.book.create('DeepSeek構造化照合試験')
+            app.deepseek_key='sk-syntheticfixture'
+            app.dsmodel=ttk.Combobox(root,values=['deepseek-flash']);app.dsmodel.current(0)
+            app.ledger=Ledger(Vault());app.ledger_lock=threading.RLock()
+            with tempfile.TemporaryDirectory() as temp:
+                pid=register_project(app.store,Path(temp).resolve(),'fixture')
+                app.book.update(cid,settings={'project':pid,'provider':'DeepSeek'})
+                app.book.commit(cid,'private previous input','private previous output')
+                app.reload_sessions()
+                rev=LocalPolicy(app.store,account,pid).record_owner_selection(
+                    'development_priority','COMPLETE_FIRST',expected_revision=None)
+                scope={'account':account,'project':pid,'conversation':cid,
+                       'revisions':{'development_priority':rev}}
+                fact={'source':'HLT_FIXED_SYNTHETIC_RECEIPT','run_id':'a'*32,
+                      'result_sha256':'b'*64,'field':'separate_tail_minutes','value':4,'unit':'minutes'}
+                kb=LocalKnowledge(app.store,pid)
+                ident=kb.capture(lambda *a:[deepcopy(fact)])[0]
+                available=[True]
+                adapter=lambda *a:[deepcopy(fact)] if available[0] else []
+                app.hlt_link=SimpleNamespace(hlt=SimpleNamespace(local_knowledge_facts=adapter))
+                source={'run_id':fact['run_id'],'result_sha256':fact['result_sha256'],'fields':[fact['field']]}
+                history=app.book.history(cid);calls=[];approvals=[]
+                def response(value):
+                    return json.dumps({'schema':'typed_claims_v1','claims':[{'field':fact['field'],'value':value,'unit':'minutes'}]})
+                def finish():
+                    deadline=time.monotonic()+5
+                    while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                    root.update()
+                    self.assertFalse(app.scheduler.jobs)
+                cases=[(response(4),'TYPED_VALUES_MATCH','completed',False),
+                       (response(0),'RECONSIDERATION_REQUIRED','needs_review',False),
+                       ('not JSON','HOLD_MODEL_FORMAT','needs_review',False),
+                       (response(4),'HOLD_UNKNOWN','needs_review',True)]
+                for answer,status,state,drop in cases:
+                    available[0]=True
+                    def transport(path,body,**kw):
+                        self.assertEqual(path,'/responses')
+                        calls.append(deepcopy(body))
+                        if drop:available[0]=False
+                        return {'status':'completed','output':[{'type':'message','role':'assistant',
+                            'content':[{'type':'output_text','text':answer}]}],
+                            'usage':{'input_tokens':3,'output_tokens':2}}
+                    with patch('app.siwc_login.Session',return_value=session), \
+                            patch.object(DeepSeekClient,'_call',side_effect=transport), \
+                            patch.object(app,'approve_dialog',side_effect=lambda n,a:approvals.append(a) or True):
+                        rid=app.submit_policy_memory_request(scope=scope,prompt='explicit synthetic task',review_source=source)
+                        finish()
+                    run=app.store.read()['runs'][rid]
+                    self.assertEqual(run['state'],state)
+                    self.assertEqual(run['memory_review']['status'],status)
+                    self.assertEqual((run['requests'],run['input_tokens'],run['output_tokens']),(1,3,2))
+                    self.assertEqual(run['last_answer'],answer)
+                    self.assertEqual(app.book.history(cid),history)
+                    body=json.dumps(calls[-1])
+                    for excluded in (fact['run_id'],fact['result_sha256'],ident,pid,account,rev,
+                                     'sk-syntheticfixture','private previous input','private previous output'):
+                        self.assertNotIn(excluded,body)
+                    self.assertNotIn('tools',calls[-1])
+                    self.assertEqual(calls[-1]['max_output_tokens'],1024)
+                    self.assertEqual(approvals[-1]['request'],{'provider':'DeepSeek','model':'deepseek-flash',
+                        'paid':True,'body':calls[-1]})
+                    self.assertTrue(approvals[-1]['paid'])
+                self.assertEqual(len(calls),4)
+                self.assertEqual(len(approvals),4)
+                totals=list(app.ledger.totals().values())
+                self.assertEqual(len(totals),1)
+                self.assertEqual((totals[0]['requests'],totals[0]['input_tokens'],totals[0]['output_tokens']),(4,12,8))
+                available[0]=True
+                def revoke(n,a):
+                    available[0]=False;return True
+                def switch(n,a):
+                    app.deepseek_key='sk-otherfixture';return True
+                for reject,reason in ((lambda *_:False,'MEMORY_POLICY_DENIED'),
+                                      (revoke,'MEMORY_REVIEW_EVIDENCE_CHANGED'),
+                                      (switch,'MEMORY_POLICY_CREDENTIAL')):
+                    available[0]=True;app.deepseek_key='sk-syntheticfixture'
+                    with patch('app.siwc_login.Session',return_value=session), \
+                            patch.object(DeepSeekClient,'_call') as infer, \
+                            patch.object(app,'approve_dialog',side_effect=reject), \
+                            patch('app.foundation_ui.messagebox.showerror'):
+                        rid=app.submit_policy_memory_request(scope=scope,prompt='explicit synthetic task',review_source=source)
+                        finish()
+                        infer.assert_not_called()
+                    run=app.store.read()['runs'][rid]
+                    self.assertEqual(run['requests'],0)
+                    self.assertEqual(run['state'],'needs_review')
+                    self.assertEqual(run['error'],reason)
+                self.assertEqual(list(app.ledger.totals().values())[0]['requests'],4)
+                self.assertEqual(app.book.history(cid),history)
+                app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
     def test_gui_send_stream_save_and_finite_completion(self):
         import tkinter as tk
         from app.foundation_ui import FoundationApp

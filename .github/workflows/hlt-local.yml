@@ -62,3 +62,16 @@ jobs:
           python -m pip install pywin32
           $env:CHAPPY_HLT_INSTALLED_VAULT = (Resolve-Path .hlt-lab-fixture/operations/runner_dist/vault.py).Path
           python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_real_existing_dpapi_primitive_to_hub_no_plaintext
+
+      - uses: actions/checkout@v4
+        if: runner.os == 'Windows'
+        with:
+          ref: 'cc53b443fb3e97fbf63c118bc97f55d8ab4fca03'
+          path: .hub-rev33-source
+          persist-credentials: false
+
+      - name: Real DPAPI Rev33 to Rev34 upgrade and fresh process reopen
+        if: runner.os == 'Windows'
+        run: |
+          $env:CHAPPY_HUB_REV33_SOURCE = (Resolve-Path .hub-rev33-source).Path
+          python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_rev33_rev34_real_dpapi_memory_update_and_process_reopen

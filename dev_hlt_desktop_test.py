@@ -98,3 +98,20 @@ class DesktopIntegrationTests(unittest.TestCase):
             with self.assertRaises(OSError):u.apply(root,sha,reader=reader,writer=fail)
             self.assertEqual((root/u.VERSION).read_text(),'22')
             self.assertFalse((root/u.PENDING).exists())
+
+
+    def test_close_during_read_only_preflight_cannot_submit_a_new_run(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace
+        class Store:
+            def read(self):return {}
+        owner=SimpleNamespace(store=Store(),scheduler=SimpleNamespace(updating=False))
+        link=DesktopLink(owner,h)
+        link.closing=True
+        submitted=[]
+        link.runs['fixture']=SimpleNamespace(submit=lambda:submitted.append(1))
+        link.probes['fixture']=object()
+        link.results.put(('probe','fixture',{'authorized':True,'state':'WAITING'}))
+        link.poll()
+        self.assertEqual(submitted,[])
+        self.assertEqual(link.probes,{})

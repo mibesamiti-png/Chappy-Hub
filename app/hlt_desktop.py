@@ -72,6 +72,7 @@ class DesktopLink:
             except queue.Empty:break
             if kind=='probe':
                 self.probes.pop(sid,None)
+                if self.closing or o.scheduler.updating:continue
                 if value=='HLT_TRANSPORT_UNCERTAIN':
                     self.next_probe[sid]=time.monotonic()+2
                     continue

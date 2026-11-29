@@ -166,6 +166,10 @@ class CrossRepositoryTests(unittest.TestCase):
             q["request_sha256"]=digest(q["context"])
             calls.append(q["stage"])
             value=f.answer({"request":q})["payload"]
+            if q["stage"]=="ANALYSIS":
+                from app.hlt_local import HLT_MEASUREMENT_UNITS
+                value=dict(value,numeric_claims=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]}
+                                                for k,v in value["observed"].items()])
             return {"output":[{"type":"message","role":"assistant",
                 "content":[{"type":"output_text","text":json.dumps(value)}]}],
                 "usage":{"input_tokens":7,"output_tokens":3}}
@@ -185,6 +189,22 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(f.computations,1)
         self.assertEqual(saved["requests"],8)
         self.assertEqual(len(store.read()["hlt_sessions"][sid]["ticks"]),18)
+        analyses=[x for x in saved["hlt_provider_attempts"] if x["stage"]=="ANALYSIS"]
+        self.assertEqual(len(analyses),2)
+        self.assertTrue(all(x["numeric_review"]["status"]=="ALL_TYPED_VALUES_MATCH" for x in analyses))
+        self.assertTrue(all(len(x["numeric_review"]["comparisons"])==7 for x in analyses))
+        from app.hlt_local import verify_hlt_analysis_claims,HLTError,HLT_MEASUREMENT_UNITS
+        before=store.read()
+        q=next(t["result"]["request"] for t in before["hlt_sessions"][sid]["ticks"]
+               if (t["result"] or {}).get("request",{}).get("stage")=="ANALYSIS")
+        good=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]} for k,v in q["context"]["record"]["public"]["result"].items()]
+        wrong=[{**c,"value":4} if c["field"]=="joined_tail_minutes" else c for c in good]
+        check=verify_hlt_analysis_claims(before,rid,q,wrong)
+        self.assertEqual(check["status"],"HOLD_MISMATCH")
+        self.assertEqual(next(x["status"] for x in check["comparisons"] if x["field"]=="joined_tail_minutes"),"VALUE_MISMATCH")
+        with self.assertRaisesRegex(HLTError,"HLT_TYPED_CLAIMS_FORMAT"):
+            verify_hlt_analysis_claims(before,rid,q,good[:-1])
+        self.assertEqual(store.read(),before)
         # A duplicate submit cannot create a new run or a new model attempt.
         with self.assertRaises(ValueError):service.submit()
         self.assertEqual(len(calls),8)
@@ -263,7 +283,10 @@ class CrossRepositoryTests(unittest.TestCase):
                 if "kind" in out and out["kind"]=="synthetic_method":out["kind"]="proposal"
                 if "proposal" in out:out["proposal"]=project(out["proposal"],t["proposal"])
                 return out
-            reply=project(full,context["response_template"])
+            reply=project(full,{k:v for k,v in context["response_template"].items() if k!="numeric_claims"})
+            if q["stage"]=="ANALYSIS":
+                from app.hlt_local import HLT_MEASUREMENT_UNITS
+                reply["numeric_claims"]=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]} for k,v in full["observed"].items()]
             return {"output":[{"type":"message","role":"assistant","content":[{"type":"output_text",
                 "text":json.dumps(reply)}]}],
                 "usage":{"input_tokens":7,"output_tokens":3}}

@@ -113,3 +113,5 @@ Trading Lab PR #69 の controller contract、PR #68 の仕様、release V2 contr
 ### Trading Lab接続準備（読み取り専用）
 
 Rev.9の通信履歴表示に、認証OWNER確認、固定PRのopen・リポジトリ確認、現在のTASK_QUEUE.jsonと共有leaseの固定コミット・blob照合、人工セッションの上限/待機状態表示を追加。固定7 GETのみ。idleは取得権限ではない。READYのqueue digestの意味と実際のRunner許可・永続送信意図・live_record callbackはまだ接続されていないためgrantは常にblocked。D4の実装済みrunner_job_controller.pyを再実装せず将来の正式接続に利用する。PR #69のa5b2d3a7a3a8957b8abc993d96c0870788962c7dを確認。現時点のPR #47は4件完了の旧セッションのみで新READYなし。外部研究・市場・封印データ・命令投稿・リース変更なし。
+
+接続準備の空メールボックス表示でIDが重複する不具合を修正。Trading Lab PR69 の固定ソース START_GUI.pyw の job_snapshot/plan_record/handoff_job_record を確認し、revision 2のタスク行（ID・状態・優先度・依存関係）をASCII JSONで正規化するSHA256互換照合を追加。封印・no-go・idleを必須とし、現行READYとの一致を別項目表示する。既存PR47の実READY digestを回帰テストに固定した。grantは引き続きblocked。実行権限や共通私有台帳への接続は未実装。

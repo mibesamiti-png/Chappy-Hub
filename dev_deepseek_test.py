@@ -1191,3 +1191,26 @@ class TradingLabPreflightTests(unittest.TestCase):
         self.assertEqual(next(i for i in data["items"] if i["id"]=="grant")["state"],"blocked")
         fixtures[base+"/contents/TASK_QUEUE.json?ref="+"a"*40]["sha"]="0"*40
         with self.assertRaises(ProtocolError):fetch_trading_lab_preflight("fixture",reader=get)
+
+
+class TradingLabQueueBindingTests(unittest.TestCase):
+    def test_actual_revision_two_digest_and_scope_changes(self):
+        from app.foundation_interfaces import trading_lab_queue_digest
+        from app.siwc_protocol import ProtocolError
+        from copy import deepcopy
+        tasks=[{"id":"CTL-%03d"%i,"priority":i,"status":"blocked" if i==1 else "approval_required" if i==6 else "completed",
+                "depends_on":["CTL-%03d"%(i-1)] if i>=3 else []} for i in range(1,7)]
+        tasks[4]["decision"]="no_go_for_new_predictive_models_on_this_branch"
+        queue={"schema_version":1,"revision":2,"holdout":{"year":2026,"status":"locked"},"tasks":tasks}
+        lease={"schema_version":1,"status":"idle","owner":None,"expires_utc":None,"task_ids":[]}
+        # Observed READY queue digest in the existing public PR47 transcript.
+        self.assertEqual(trading_lab_queue_digest(queue,lease),"fa9de0f87453027f77a8138bbe7b4a187bf07e7ab0056588b9b9a77a4ab7d74b")
+        reordered=dict(queue,tasks=list(reversed(tasks)))
+        self.assertEqual(trading_lab_queue_digest(reordered,lease),trading_lab_queue_digest(queue,lease))
+        changed=deepcopy(queue);changed["tasks"][0]["priority"]=10
+        self.assertNotEqual(trading_lab_queue_digest(changed,lease),trading_lab_queue_digest(queue,lease))
+        for bad in (dict(queue,revision=3),dict(queue,holdout={"year":2026,"status":"open"}),dict(queue,tasks=tasks[:-1])):
+            with self.assertRaises(ProtocolError):trading_lab_queue_digest(bad,lease)
+        with self.assertRaises(ProtocolError):trading_lab_queue_digest(queue,dict(lease,status="active",owner="other"))
+        changed=deepcopy(queue);changed["tasks"][4].pop("decision")
+        with self.assertRaises(ProtocolError):trading_lab_queue_digest(changed,lease)

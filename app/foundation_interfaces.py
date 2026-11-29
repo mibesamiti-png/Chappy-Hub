@@ -181,11 +181,17 @@ def trading_lab_preflight(account,pr,queue,lease,mailbox):
         lease_idle=(type(lease.get("schema_version"))is int and lease["schema_version"]==1 and
                     lease.get("status")=="idle" and "owner" in lease and lease["owner"] is None and
                     "expires_utc" in lease and lease["expires_utc"] is None and lease.get("task_ids")==[])
+        try:queue_digest=trading_lab_queue_digest(queue,lease)
+        except ProtocolError:queue_digest=None
+        ready_digest=mailbox.get("ready_queue_sha256")
+        digest_match=queue_digest is not None and ready_digest is not None and queue_digest==ready_digest
         rows=[
             ("owner","GitHub認証アカウント","completed" if owner_ok else "blocked","固定OWNERのアカウントID照合。読取権限と書込権限は別。"),
             ("pr","固定PR #47","completed" if pr_ok else "blocked","対象リポジトリとopen状態を照合。"),
             ("queue","研究キューの封印状態","completed" if queue_ok and locked and research_blocked else "blocked",
-             "現在のTASK_QUEUE.jsonの観測。READYとキューの正規化digestの同一性は未検証。"),
+             "現在のTASK_QUEUE.jsonの観測。正規化照合は別項目。"),
+            ("queue-digest","READYと現行キューのSHA256照合","completed" if digest_match else "blocked",
+             "Runnerのrevision 2正規化仕様と照合："+("一致" if digest_match else "未一致または未取得")+"。照合だけでは送信権限なし。"),
             ("lease","共有リースの観測","completed" if lease_idle else "blocked","idleの観測のみ。取得・更新・所有権の付与なし。"),
             ("mailbox","人工通信セッション","completed" if mailbox["mailbox_state"]=="FRESH_READY_REPORTED" else "blocked",
              mailbox["mailbox_state"]+" / セッション "+str(mailbox["sessions"])+"/3 / 結果報告 "+str(mailbox["reported_results"])+"/12"),
@@ -195,3 +201,34 @@ def trading_lab_preflight(account,pr,queue,lease,mailbox):
             "items":[{"id":i,"label":label,"state":state,"evidence":evidence} for i,label,state,evidence in rows]+mailbox["progress"]["items"]},ensure_ascii=False))
     except (ValueError,KeyError,TypeError,AttributeError,OverflowError):
         raise ProtocolError("Trading Labの接続準備情報が不正です。命令送信不可") from None
+
+
+def trading_lab_queue_digest(queue,lease):
+    """Compatibility with CTL PR69 job_snapshot/handoff_job_record.
+    The revision-2 approved queue only. Idle is observed, never acquired.
+    No local runner grants or controller journal are inferred here."""
+    import hashlib,json
+    from app.siwc_protocol import ProtocolError
+    ids=tuple("CTL-%03d"%i for i in range(1,7))
+    try:
+        if type(queue["schema_version"])is not int or queue["schema_version"]!=1 or type(queue["revision"])is not int or queue["revision"]!=2:
+            raise ValueError()
+        h=queue["holdout"]
+        if type(h["year"])is not int or h["year"]!=2026 or h["status"]!="locked":raise ValueError()
+        if type(lease["schema_version"])is not int or lease["schema_version"]!=1 or lease["status"]!="idle" or lease["owner"] is not None or lease["task_ids"]!=[] or lease["expires_utc"] is not None:
+            raise ValueError()
+        if type(queue["tasks"])is not list or len(queue["tasks"])!=6:raise ValueError()
+        by={}
+        for item in queue["tasks"]:
+            i=item["id"];deps=item.get("depends_on",[])
+            if i not in ids or i in by or type(item["priority"])is not int or item["priority"]<=0 or item["status"] not in ("blocked","completed","approval_required","ready","pending"):
+                raise ValueError()
+            if type(deps)is not list or len(deps)>6 or any(type(x)is not str or x not in ids or x==i for x in deps) or len(set(deps))!=len(deps):raise ValueError()
+            by[i]=item
+        if by["CTL-001"]["status"]!="blocked" or by["CTL-006"]["status"]!="approval_required" or any(by[i]["status"]!="completed" for i in ids[1:5]) or by["CTL-005"].get("decision")!="no_go_for_new_predictive_models_on_this_branch":raise ValueError()
+        for item in by.values():
+            if item["status"]=="completed" and any(by[x]["status"]!="completed" for x in item.get("depends_on",[])):raise ValueError()
+        rows=[{"id":x["id"],"status":x["status"],"priority":x["priority"],"dependencies":x.get("depends_on",[])} for x in sorted(by.values(),key=lambda x:(x["priority"],x["id"]))]
+        return hashlib.sha256(json.dumps(rows,sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
+    except (ValueError,TypeError,KeyError,AttributeError):
+        raise ProtocolError("Trading Labのキューまたはリースが承認済み人工試験範囲と異なります") from None

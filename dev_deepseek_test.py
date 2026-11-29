@@ -1026,3 +1026,29 @@ class DevelopmentBatchTests(unittest.TestCase):
             self.assertEqual(rt.data["requests"],6)
             (root/"one.json").write_text("changed")
             with self.assertRaises(ProtocolError):validate_batch_resume(old.data,plan,ws)
+
+
+class BatchWriteEvidenceTests(unittest.TestCase):
+    def test_model_claim_or_external_write_is_not_evidence(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace
+        from app.ai_collaboration import observed_development_write,batch_file_digest
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();ws=Workspace(root,Store(Vault()),"p")
+            j={"id":"j","objective_path":"out.txt","before_sha256":None}
+            (root/"out.txt").write_bytes(b"done")
+            digest=batch_file_digest(ws,"out.txt")
+            self.assertIsNone(observed_development_write(ws,j,[]))
+            event={"job":"j","stage":1,"tool":"local_write","path":"out.txt","sha256":digest}
+            self.assertEqual(observed_development_write(ws,j,[event]),digest)
+            self.assertIsNone(observed_development_write(ws,j,[event,event]))
+            (root/"out.txt").write_bytes(b"changed")
+            self.assertIsNone(observed_development_write(ws,j,[event]))
+    def test_token_value_validation(self):
+        from app.integrated_ui import valid_github_token
+        for bad in (None,"","with space","line\nbreak","\x00","日本語","x"*513):
+            self.assertFalse(valid_github_token(bad))
+        self.assertTrue(valid_github_token("github_pat_fixture"))

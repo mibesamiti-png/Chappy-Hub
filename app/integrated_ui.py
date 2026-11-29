@@ -23,6 +23,10 @@ from app import integrated_update
 from app.collaboration_chats import LabChats
 from dev_siwc_live_probe import WindowsVault
 
+def valid_github_token(value):
+    # Do not guess token prefixes; support GitHub PAT variants without whitespace.
+    return isinstance(value,str) and 1<=len(value)<=512 and all(33<=ord(c)<=126 for c in value)
+
 def chat_provider(chat):
     # Legacy GPT conversations have no provider attribute. Unknown providers
     # must never silently route to GPT.
@@ -45,6 +49,12 @@ class IntegratedApp(FoundationApp):
         super().__init__(root,vault,history_vault)
         root.title("Chappy Hub — 統合開発候補")
         self.keyvault=self._vault("deepseek-lab-key.dpapi")
+        self.githubvault=self._vault("integrated-github.dpapi")
+        self.tokenbutton.configure(text="GitHubトークン設定")
+        ttk.Label(self.repoentry.master,text="リポジトリ：").pack(side="left",before=self.repoentry)
+        ttk.Label(self.branchentry.master,text="ブランチ：").pack(side="left",before=self.branchentry)
+        self.repo.trace_add("write",self.restore_github_token)
+        self.restore_github_token()
         self.usagevault=self._vault("collaboration-usage.dpapi")
         self.reviewvault=self._vault("collaboration-reviews.dpapi")
         self.chatvault=self._vault("collaboration-chats.dpapi")
@@ -84,6 +94,48 @@ class IntegratedApp(FoundationApp):
 
     def _vault(self,name):
         v=WindowsVault();v.path=self.vault.path.parent/name;return v
+
+    def restore_github_token(self,*_):
+        # Credentials are scoped to the exact user-selected repository.
+        self.token=None
+        repo=self.repo.get().strip()
+        try:
+            if self.githubvault.path.exists():
+                state=self.githubvault.load()
+                value=state.get("github_tokens",{}).get(repo)
+                if valid_github_token(value):self.token=value
+            self.tokenbutton.configure(text="GitHubトークン設定（入力済）" if self.token else "GitHubトークン設定")
+        except (ProtocolError,ValueError,TypeError,AttributeError):
+            self.tokenbutton.configure(text="GitHubトークン設定（復元失敗）")
+            # Never replace a broken credential vault.
+    def set_token(self):
+        from app.github_mcp_bridge import GitHubReadBridge
+        def configure():
+            repo=self.repo.get().strip();parts=repo.split("/")
+            if len(parts)!=2:raise ProtocolError("先にリポジトリを入力してください")
+            GitHubReadBridge(*parts,"refs/heads/main")
+            d=tk.Toplevel(self.root);d.title("GitHubトークン設定");d.geometry("680x240");d.transient(self.root);d.grab_set()
+            ttk.Label(d,text="対象："+repo).pack(anchor="w",padx=8,pady=6)
+            ttk.Label(d,text="トークンはAIに送信しません。保存する場合のみWindows DPAPIで暗号化します。").pack(anchor="w",padx=8)
+            value=tk.StringVar();entry=ttk.Entry(d,textvariable=value,show="*");entry.pack(fill="x",padx=8,pady=8);entry.focus_set()
+            ttk.Label(d,text="現在："+("入力済み" if self.token else "未入力")).pack(anchor="w",padx=8)
+            def change(mode):
+                if self.repo.get().strip()!=repo:raise ProtocolError("接続先が変更されました")
+                token=value.get().strip() if mode!="forget" else None
+                if mode!="forget" and not valid_github_token(token):raise ProtocolError("トークンの形式が不正です")
+                state=self.githubvault.load()
+                tokens=state.setdefault("github_tokens",{})
+                if not isinstance(tokens,dict):raise ProtocolError("暗号化記録の形式が不正です")
+                if mode=="remember":tokens[repo]=token
+                else:tokens.pop(repo,None)
+                self.githubvault.save(state)
+                self.token=token;self.tokenbutton.configure(text="GitHubトークン設定（入力済）" if token else "GitHubトークン設定")
+                value.set("");d.destroy()
+            bar=ttk.Frame(d);bar.pack(fill="x",padx=8,pady=8)
+            for label,mode in (("この起動中だけ使用","session"),("暗号化して保存","remember"),("保存済み・入力済みを削除","forget")):
+                ttk.Button(bar,text=label,command=lambda m=mode:self.safe(lambda:change(m))).pack(side="left",padx=3)
+            ttk.Button(bar,text="キャンセル",command=d.destroy).pack(side="right")
+        self.safe(configure)
 
     def restore_key(self):
         try:
@@ -615,11 +667,19 @@ class IntegratedApp(FoundationApp):
                     out=await bridge.execute(call,invoke,lambda name,args:approve("GitHub報告 / "+name,"Chappy Hub",args))
                     return json.loads(out["output"])
             def measure(job):
+                from app.ai_collaboration import observed_development_write
+                digest=observed_development_write(workspace,job,scoped_events)
+                if digest is None:
+                    return {"kind":job["objective"]["kind"],"passed":False,"sha256":None,"code_executed":False,
+                            "error":"実装工程の書込記録と実ファイルが一致しません"}
                 def execute_python(source):
                     check_scope();runtime.on_tool()
                     return qualification.execute(runner,source,approve=lambda *_:not control.stop.is_set(),
                         stopped=control.stop.is_set,timeout=20)
-                return measure_development_objective(workspace,job,execute_python=execute_python if runner else None)
+                result=measure_development_objective(workspace,job,execute_python=execute_python if runner else None)
+                result["observed_write"]=result.get("sha256")==digest
+                result["passed"]=bool(result["passed"] and result["observed_write"])
+                return result
             def record_stage(rec):
                 runtime.data["batch_operations"]=list(scoped_events);runtime.save()
                 messages.append(("record",rec))

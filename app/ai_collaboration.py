@@ -483,3 +483,16 @@ class DevelopmentBatchTools:
                 event["sha256"]=digest
             self.events.append(event)
             return result
+
+
+def observed_development_write(workspace,job,events):
+    """Require one measured implementation-stage write, then independent readback."""
+    from app.siwc_protocol import ProtocolError
+    rows=[x for x in events if x.get("job")==job["id"] and x.get("tool")=="local_write"]
+    if len(rows)!=1:return None
+    row=rows[0]
+    if row.get("stage")!=1 or row.get("path")!=job["objective_path"]:return None
+    try:
+        digest=batch_file_digest(workspace,job["objective_path"])
+        return digest if digest is not None and digest==row.get("sha256") and digest!=job["before_sha256"] else None
+    except (OSError,ProtocolError):return None

@@ -1,0 +1,55 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+from app.deepseek_provider import *
+from app.ai_collaboration import Participant,review_exchange
+
+def response(text="日本語"):
+    return {"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}],
+            "usage":{"input_tokens":12,"output_tokens":37,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}
+
+class ProviderTests(unittest.IsolatedAsyncioTestCase):
+    def test_key_and_body(self):
+        self.assertEqual(normalize_key(" sk-abc123456789 \n"),"sk-abc123456789")
+        with self.assertRaises(DeepSeekError):normalize_key("sk-abc\n123456789")
+        body=request_body([],"日本語","deepseek-flash")
+        self.assertFalse(body["store"]);self.assertTrue(body["stream"])
+        self.assertEqual(body["reasoning"]["effort"],"none")
+        with self.assertRaises(DeepSeekError):request_body([],"x","unknown")
+        with self.assertRaises(DeepSeekError):request_body([],"x","deepseek-flash",max_output=99999)
+    def test_utf8_sse_and_usage(self):
+        r=response()
+        events=[{"type":"response.output_text.delta","delta":"日本語"},{"type":"response.completed","response":r}]
+        stream=io.BytesIO("".join("data: "+json.dumps(e,ensure_ascii=False)+"\n\n" for e in events).encode("utf-8"))
+        chunks=[]
+        self.assertEqual(parse_sse(stream,on_delta=chunks.append),r)
+        self.assertEqual(chunks,["日本語"])
+        self.assertEqual(answer_text(r),"日本語")
+        self.assertEqual(usage_summary(r)["output_tokens"],37)
+        self.assertIsNone(usage_summary({}))
+        with self.assertRaises(DeepSeekError):parse_sse(io.BytesIO(b""))
+    def test_incomplete_and_stop(self):
+        r={"status":"incomplete","usage":{"input_tokens":1,"output_tokens":2}}
+        e={"type":"response.incomplete","response":r}
+        self.assertEqual(parse_sse(io.BytesIO(("data: "+json.dumps(e)+"\n\n").encode())),r)
+        with self.assertRaises(DeepSeekError):answer_text(r)
+        with self.assertRaises(DeepSeekError):parse_sse(io.BytesIO(b""),stopped=lambda:True)
+    async def test_provider_contract(self):
+        client=DeepSeekClient("sk-abc123456789");seen=[]
+        with patch.object(client,"response",return_value=response()):
+            p=DeepSeekProvider(client,before_request=lambda:seen.append("before"),on_response=lambda r:seen.append(r["status"]))
+            self.assertEqual(await p.complete([],"x","deepseek-flash",stopped=lambda:False,on_delta=lambda _:None),"日本語")
+        self.assertEqual(seen,["before","completed"])
+    async def test_review_limits_and_approval(self):
+        calls=[]
+        async def complete(history,prompt,model,**kwargs):
+            calls.append((model,prompt));return "成果"+str(len(calls))
+        agents=[Participant("GPT","gpt-test",complete),Participant("DeepSeek","deepseek-flash",complete)]
+        records,reason=await review_exchange("課題",agents,approve=lambda *_:True)
+        self.assertEqual(reason,"limit");self.assertEqual(len(records),3)
+        self.assertIn("成果1",calls[1][1]);self.assertIn("成果2",calls[2][1])
+        records,reason=await review_exchange("課題",agents,approve=lambda name,*_:name=="GPT")
+        self.assertEqual(len(records),1);self.assertEqual(reason,"approval_denied")
+        records,reason=await review_exchange("課題",agents,approve=lambda *_:True,stopped=lambda:True)
+        self.assertEqual((records,reason),([],"stopped"))

@@ -1,0 +1,20 @@
+name: DeepSeek collaboration candidate
+on:
+  push:
+    branches: ['chappy-work/deepseek-collaboration-20261129']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest -v dev_deepseek_test
+      - run: python -m compileall -q app/deepseek_provider.py app/ai_collaboration.py dev_deepseek_probe.py

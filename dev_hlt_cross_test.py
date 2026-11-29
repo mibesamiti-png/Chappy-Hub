@@ -259,7 +259,7 @@ class CrossRepositoryTests(unittest.TestCase):
                 self.assertEqual(len(calls),8);self.assertEqual(f.computations,1)
                 attempts=store.read()["runs"][rid]["hlt_provider_attempts"]
                 self.assertEqual(len(attempts),8)
-                self.assertTrue(all(a["response_mapping"]=="EXPLICIT_MODEL_TO_WIRE_V1" for a in attempts))
+                self.assertTrue(all(a["response_mapping"]==("EXPLICIT_FOLLOWUP_COPY_V1" if a["cycle"]==2 and a["stage"]=="PLAN" else "EXPLICIT_MODEL_TO_WIRE_V1") for a in attempts))
             finally:server.shutdown();th.join(timeout=5)
         self.assertEqual(old_bytes,{p:p.read_bytes() for p in old_bytes})
         current=store.read()

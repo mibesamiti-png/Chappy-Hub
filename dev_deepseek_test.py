@@ -745,3 +745,67 @@ class LocalValidationRunnerTests(unittest.TestCase):
             self.assertNotIn("DEEPSEEK_API_KEY",env);self.assertNotIn("GITHUB_TOKEN",env)
             self.assertNotIn("CHAPPY_DOCKER_TEST_IMAGE",env)
             self.assertEqual(len(LEGACY_ONLY),2)
+
+
+class DebugLoopTests(unittest.TestCase):
+    def fixture(self,outputs,turns=3):
+        import hashlib
+        from types import SimpleNamespace
+        from app.foundation_runtime import Budget,Control,Runtime
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        from app.foundation_python import IsolationSession
+        self.runtime=Runtime(Store(Vault()),"debug","",Budget(turns=turns,requests=turns,tools=turns,
+                             early_done=False,interval=0),Control())
+        self.runs=[];self.repairs=[];self.approvals=[]
+        def run(source,**kw):
+            self.runs.append(source)
+            data=dict(outputs.pop(0))
+            return dict(data,source_sha256=hashlib.sha256(source.encode()).hexdigest())
+        self.runner=SimpleNamespace(docker="fixture",host="fixture",image="fixture",run=run)
+        self.session=IsolationSession()
+        with patch("app.foundation_python.qualify_isolated_python",return_value={"qualified":True}):
+            self.session.qualify(self.runner)
+    def result(self,stdout="",stderr="",code=0,reason="exit"):
+        return dict(stdout=stdout,stderr=stderr,exit_code=code,reason=reason)
+    def run_loop(self,repair="print(6)",allow=lambda *_:True):
+        from app.foundation_python import run_debug_loop
+        def fix(prompt):
+            self.repairs.append(prompt);self.runtime.before_request()
+            self.runtime.on_response({"usage":{"input_tokens":10,"output_tokens":5}})
+            return json.dumps({"source":repair})
+        def approve(*args):self.approvals.append(args);return allow(*args)
+        return run_debug_loop(self.runtime,self.session,self.runner,"print(3)","6\n","fixture",fix,approve)
+    def test_error_repair_success_and_actual_output(self):
+        self.fixture([self.result(stderr="NameError",code=1),self.result(stdout="6\n")])
+        result=self.run_loop()
+        self.assertTrue(result["success"]);self.assertEqual(result["state"],"completed")
+        self.assertEqual(self.runs,["print(3)","print(6)"])
+        self.assertIn("NameError",self.repairs[0]);self.assertEqual(len(self.approvals),3)
+        self.assertEqual(self.runtime.data["requests"],1);self.assertEqual(self.runtime.data["tools"],2)
+        self.assertEqual(len(self.runtime.data["debug_records"]),2)
+    def test_exit_zero_wrong_output_not_success(self):
+        self.fixture([self.result(stdout="3\n"),self.result(stdout="5\n")],turns=2)
+        result=self.run_loop()
+        self.assertFalse(result["success"]);self.assertEqual(result["state"],"budget_reached")
+    def test_timeout_stops_without_repair(self):
+        self.fixture([self.result(code=137,reason="timeout")])
+        result=self.run_loop()
+        self.assertFalse(result["success"]);self.assertEqual(result["state"],"stopped")
+        self.assertEqual(self.repairs,[])
+    def test_denied_repair_preserves_first_record(self):
+        from app.siwc_protocol import ProtocolError
+        self.fixture([self.result(stderr="fixture",code=1)])
+        with self.assertRaises(ProtocolError):self.run_loop(allow=lambda name,*_:name!="AI修正送信")
+        self.assertEqual(len(self.runtime.data["debug_records"]),1);self.assertEqual(self.repairs,[])
+    def test_invalid_or_duplicate_response_refused(self):
+        from app.foundation_python import parse_debug_source
+        from app.siwc_protocol import ProtocolError
+        for bad in ('print(1)','{"source":"x","source":"y"}','{"source":"x","command":"echo"}'):
+            with self.assertRaises(ProtocolError):parse_debug_source(bad)
+        self.assertEqual(parse_debug_source('{"source":"print(1)"}'),"print(1)")
+    def test_identical_repair_never_reexecuted(self):
+        from app.siwc_protocol import ProtocolError
+        self.fixture([self.result(code=1)])
+        with self.assertRaises(ProtocolError):self.run_loop(repair="print(3)")
+        self.assertEqual(len(self.runs),1)

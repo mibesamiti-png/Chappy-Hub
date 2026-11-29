@@ -548,15 +548,16 @@ class IntegratedApp(FoundationApp):
         from pathlib import Path
         from tkinter import filedialog
         import shutil
-        from app.foundation_python import IsolatedPython,IsolationSession
+        from app.foundation_python import IsolatedPython,IsolationSession,run_debug_loop
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
-        d=tk.Toplevel(self.root);d.title("隔離Python・デバッグ候補");d.geometry("850x700")
+        d=tk.Toplevel(self.root);d.title("隔離Python・自動デバッグ候補");d.geometry("940x840")
         d.transient(self.root);d.grab_set()
         cfg=self.store.read().get("sandbox_settings",{})
         docker=tk.StringVar(value=cfg.get("docker",shutil.which("docker") or ""))
         image=tk.StringVar(value=cfg.get("image",""))
+        settings_entries=[]
         for label,var in (("信頼済みDocker CLI（絶対パス）",docker),("信頼済みローカルLinux PythonイメージID（sha256:...）",image)):
-            ttk.Label(d,text=label).pack(anchor="w");ttk.Entry(d,textvariable=var).pack(fill="x")
+            ttk.Label(d,text=label).pack(anchor="w");entry=ttk.Entry(d,textvariable=var);entry.pack(fill="x");settings_entries.append(entry)
         ttk.Label(d,text="単体Python・ネットなし・ホスト共有なし。Docker導入とイメージ準備は別途必要。").pack(anchor="w")
         source=tk.Text(d,height=12);source.pack(fill="both",expand=True);source.insert("1.0","print(sum([1,2,3]))")
         def load():
@@ -566,9 +567,26 @@ class IntegratedApp(FoundationApp):
                 if p.stat().st_size>IsolatedPython.MAX_SOURCE:raise ProtocolError("64KiB上限です")
                 source.delete("1.0","end");source.insert("1.0",p.read_text(encoding="utf-8"))
         ttk.Button(d,text="Pythonファイルを読み込む",command=lambda:self.safe(load)).pack(anchor="w")
-        output=tk.Text(d,height=13,wrap="word");output.pack(fill="both",expand=True)
+        debugbar=ttk.Frame(d);debugbar.pack(fill="x",pady=4)
+        provider=tk.StringVar(value="GPT")
+        ttk.Label(debugbar,text="修正担当").pack(side="left")
+        ttk.Combobox(debugbar,textvariable=provider,values=("GPT","DeepSeek"),state="readonly",width=10).pack(side="left")
+        ttk.Label(debugbar,text="最大実行回数").pack(side="left",padx=4)
+        attempts=tk.StringVar(value="3")
+        ttk.Spinbox(debugbar,from_=1,to=4,textvariable=attempts,width=4).pack(side="left")
+        ttk.Label(d,text="期待する標準出力（改行も含めて完全一致）").pack(anchor="w")
+        expected=tk.Text(d,height=2);expected.pack(fill="x");expected.insert("1.0","6\n")
+        ttk.Label(d,text="修正の目的（任意）").pack(anchor="w")
+        task=ttk.Entry(d);task.pack(fill="x")
+        output=tk.Text(d,height=10,wrap="word");output.pack(fill="both",expand=True)
         active=threading.Event();stop=threading.Event();results=[]
         qualification=IsolationSession()
+        approvals=[];debug_records=[];final_source=[]
+        def set_active(value):
+            for entry in settings_entries:entry.configure(state="disabled" if value else "normal")
+            runbutton.configure(state="disabled" if value else "normal" if readiness() else "disabled")
+            debugbutton.configure(state="disabled" if value else "normal" if readiness() else "disabled")
+            verifybutton.configure(state="disabled" if value else "normal")
         gate=tk.StringVar(value="未検証：固定隔離検証を実行してください")
         ttk.Label(d,textvariable=gate).pack(anchor="w")
         def readiness():
@@ -576,17 +594,28 @@ class IntegratedApp(FoundationApp):
             except (ValueError,OSError,ProtocolError):return False
         def invalidate(*_):
             qualification.invalidate();gate.set("設定変更：固定隔離検証が必要です")
-            if not active.is_set():runbutton.configure(state="disabled")
+            if not active.is_set():
+                runbutton.configure(state="disabled");debugbutton.configure(state="disabled")
         docker.trace_add("write",invalidate);image.trace_add("write",invalidate)
         def render():
             if not d.winfo_exists():return
+            if approvals:
+                name,detail,event,answer=approvals.pop(0)
+                try:
+                    answer.append(not stop.is_set() and self.approve_dialog(name,detail))
+                finally:
+                    event.set()
+                    if d.winfo_exists():d.grab_set()
+            if debug_records:
+                record=debug_records.pop(0)
+                output.delete("1.0","end");output.insert("1.0",json.dumps(record,ensure_ascii=False,indent=2))
             if results:
                 result=results.pop(0);active.clear()
+                if result.get("source") is not None:final_source[:]=[result["source"]]
                 output.delete("1.0","end");output.insert("1.0",json.dumps(result,ensure_ascii=False,indent=2))
                 ready=readiness()
                 gate.set("固定検証合格（この画面・設定のみ）" if ready else "未合格：生成コードは実行不可")
-                runbutton.configure(state="normal" if ready else "disabled")
-                verifybutton.configure(state="normal")
+                set_active(False)
             d.after(100,render)
         def verify():
             if active.is_set() or self.busy or self.scheduler.jobs:return
@@ -595,7 +624,7 @@ class IntegratedApp(FoundationApp):
                  "fixtures":["非root・読み取り専用・ネットなし","例外ログ","無限ループ停止"],
                  "note":"ユーザーコードは実行しません。Dockerの完全な安全性を保証しません。"}):return
             qualification.invalidate();stop.clear();active.set()
-            runbutton.configure(state="disabled");verifybutton.configure(state="disabled")
+            set_active(True)
             gate.set("固定隔離検証中")
             def work():
                 try:
@@ -613,7 +642,7 @@ class IntegratedApp(FoundationApp):
             if not self.approve_dialog("隔離Python（候補・Docker信頼境界）",
                 {"source":code,"image":image.get(),"docker":docker.get(),"timeout":20}):return
             self.store.change(lambda s:s.__setitem__("sandbox_settings",{"docker":docker.get(),"image":image.get()}))
-            stop.clear();active.set();runbutton.configure(state="disabled");verifybutton.configure(state="disabled")
+            stop.clear();active.set();set_active(True)
             def work():
                 try:
                     result=qualification.execute(runner,code,approve=lambda *_:True,stopped=stop.is_set)
@@ -621,17 +650,86 @@ class IntegratedApp(FoundationApp):
                     results.append(result)
                 except Exception as e:results.append({"error":str(e) if isinstance(e,ProtocolError) else "隔離実行のローカル処理エラー"})
             threading.Thread(target=work,daemon=True).start()
+        def debug():
+            if active.is_set() or self.busy or self.scheduler.jobs:return
+            runner=IsolatedPython(docker.get(),image.get())
+            if not qualification.ready(runner):raise ProtocolError("固定隔離検証が未合格です")
+            code=source.get("1.0","end-1c");want=expected.get("1.0","end-1c");goal=task.get()
+            count=int(attempts.get());name=provider.get()
+            if not 1<=count<=4 or not code.strip() or len(code)>12000 or len(want)>4000 or len(goal)>2000:
+                raise ProtocolError("コード12000文字、期待出力4000文字、目的2000文字、実行1～4回以内")
+            if name=="GPT":
+                if not self.catalog or self.model.current()<0:raise ProtocolError("GPTの認証・モデルを選択してください")
+                model=self.catalog[self.model.current()]["slug"]
+            elif name=="DeepSeek":
+                if not self.deepseek_key:raise ProtocolError("DeepSeek APIキーを設定してください")
+                model=self.dsmodel.get() if self.dsmodel.get() in MODELS else MODELS[0]
+            else:raise ProtocolError("修正担当が不正です")
+            if not self.approve_dialog("有限自動デバッグ",{"provider":name,"model":model,
+                    "max_attempts":count,"max_repair_requests":count-1,"max_seconds":300,
+                    "source":code,"expected_stdout":want,"task":goal,
+                    "note":"各AI送信・各隔離実行を確認します。DeepSeekは有料。元ファイルには書き込みません。"}):return
+            d.grab_set()
+            import uuid
+            control=Control();stop.clear();control.stop=stop
+            budget=Budget(turns=count,requests=count,tokens=30000,seconds=300,tools=count,interval=0,early_done=False)
+            runtime=Runtime(self.store,"debug:"+uuid.uuid4().hex,"",budget,control,lambda k,v:self.events.put((k,v)))
+            runtime.data.update(provider="Debug",debug_provider=name,model=model);runtime.save()
+            def approve(action,detail):
+                event=threading.Event();answer=[]
+                approvals.append((name+" / "+action,detail,event,answer))
+                while not event.wait(.1):
+                    if stop.is_set():return False
+                return bool(answer and answer[0]) and not stop.is_set()
+            rid=None
+            def before():
+                nonlocal rid
+                runtime.before_request()
+                with self.ledger_lock:rid=self.ledger.begin(name,model)
+            def report(response):
+                nonlocal rid
+                runtime.on_response(response)
+                with self.ledger_lock:self.ledger.record(rid,response)
+                rid=None
+            adapter=(GPTProvider(self.vault,list(self.catalog),before_request=before,on_response=report) if name=="GPT"
+                else DeepSeekProvider(DeepSeekClient(self.deepseek_key),effort="none",max_output=4096,
+                    before_request=before,on_response=report))
+            def repair(prompt):
+                nonlocal rid
+                try:return asyncio.run(adapter.complete([],prompt,model,stopped=stop.is_set,on_delta=lambda _:None))
+                except DeepSeekError as e:raise ProtocolError(str(e)) from None
+                finally:
+                    if rid is not None:
+                        with self.ledger_lock:self.ledger.finish_unknown(rid)
+                        rid=None
+            def work():
+                try:results.append(run_debug_loop(runtime,qualification,runner,code,want,goal,repair,approve,
+                                                    notify=lambda rec:debug_records.append(rec)))
+                except Exception as e:
+                    saved=runtime.data.get("debug_records",[])
+                    results.append({"run_id":runtime.id,"state":runtime.data["state"],
+                       "error":str(e) if isinstance(e,ProtocolError) else "自動デバッグエラー",
+                       "records":saved,"source":saved[-1]["source"] if saved else code})
+            final_source.clear();active.set();set_active(True);gate.set("自動デバッグ中")
+            try:self.scheduler.submit(runtime,work)
+            except Exception:
+                active.clear();set_active(False);raise
         def copy():
             if active.is_set():return
             self.root.clipboard_clear();self.root.clipboard_append(output.get("1.0","end-1c"))
+        def copy_source():
+            if active.is_set() or not final_source:return
+            self.root.clipboard_clear();self.root.clipboard_append(final_source[0])
         def close():
             if active.is_set():stop.set();return
             d.destroy()
         bar=ttk.Frame(d);bar.pack(fill="x")
         verifybutton=ttk.Button(bar,text="固定隔離検証",command=lambda:self.safe(verify));verifybutton.pack(side="left")
         runbutton=ttk.Button(bar,text="承認して隔離実行",state="disabled",command=lambda:self.safe(run));runbutton.pack(side="left")
+        debugbutton=ttk.Button(bar,text="自動デバッグ",state="disabled",command=lambda:self.safe(debug));debugbutton.pack(side="left")
         ttk.Button(bar,text="停止",command=stop.set).pack(side="left")
-        ttk.Button(bar,text="ログをコピー（AIへの貼付用）",command=copy).pack(side="left")
+        ttk.Button(bar,text="ログをコピー",command=copy).pack(side="left")
+        ttk.Button(bar,text="修正版をコピー",command=copy_source).pack(side="left")
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
         d.protocol("WM_DELETE_WINDOW",close);render()
 

@@ -377,3 +377,39 @@ class RealPlanRegressionTests(unittest.TestCase):
         nested=dict(schema=1,proposal=observed)
         with self.assertRaisesRegex(HLTError,'HLT_PROVIDER_NO_PROPOSAL'):
             validate_provider_payload(nested,dict(schema=1,proposal=template))
+
+
+class AssignedAcceptanceTests(unittest.TestCase):
+    def request(self):
+        from app.hlt_local import digest
+        ctx=dict(record=dict(schema=1,scope="PROPOSAL_ONLY",queue_sha256="a"*64,
+            research_access="LOCKED",holdout="LOCKED"),previous=None)
+        return dict(cycle=1,stage="PLAN",context=ctx,request_sha256=digest(ctx))
+    def test_assigned_task_and_valid_abstention(self):
+        from app.hlt_local import acceptance_prompt,trading_lab_template,validate_acceptance_payload
+        q=self.request();t=trading_lab_template(q);p=acceptance_prompt(q,t)
+        self.assertIn("KNOWN engineering test",p);self.assertIn("four consecutive",p)
+        self.assertIn("six consecutive",p);self.assertIn("not the grant",p)
+        self.assertIn("Do not assert measurements before they arrive",p)
+        self.assertEqual(json.loads(p.split("\n")[-1])["response_template"],t)
+        validate_acceptance_payload(t,t,q)
+        value=dict(t,kind="synthetic_method",question="Does joining sessions cross a boundary?",
+            novelty="Fixed engineering check only",method="Compare complete 5-minute bars",
+            expected_evidence="Bar and tail counts",stop_condition="Stop after fixed comparison",budget_minutes=5,max_tests=1)
+        validate_acceptance_payload(value,t,q)
+        for bad in (dict(value,budget_minutes=0),dict(value,max_tests=True),dict(value,kind="descriptive_research"),
+                    dict(value,method=""),dict(value,prior_tasks=["CTL-001"])):
+            with self.assertRaises(HLTError):validate_acceptance_payload(bad,t,q)
+    def test_followup_binding_refuses_unrelated_task(self):
+        from app.hlt_local import digest,trading_lab_template,validate_acceptance_payload,acceptance_prompt
+        q=self.request();q["cycle"]=2
+        prior=dict(next_question="Reconcile volume",next_method="Use saved counts",next_expected_evidence="Volume and tails",
+                   next_stop_condition="Stop after reconciliation",budget_minutes=5,max_tests=1)
+        q["context"]["previous"]={"response":prior};q["request_sha256"]=digest(q["context"])
+        t=trading_lab_template(q)
+        v=dict(t,kind="synthetic_method",question=prior["next_question"],method=prior["next_method"],
+            novelty="Second engineering check",expected_evidence=prior["next_expected_evidence"],
+            stop_condition=prior["next_stop_condition"],budget_minutes=5,max_tests=1)
+        validate_acceptance_payload(v,t,q)
+        self.assertIn("verbatim",acceptance_prompt(q,t))
+        with self.assertRaises(HLTError):validate_acceptance_payload(dict(v,question="Unrelated topic"),t,q)

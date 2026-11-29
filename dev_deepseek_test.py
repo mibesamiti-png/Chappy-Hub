@@ -1664,3 +1664,26 @@ class DevelopmentAcceptanceCheckpointTests(unittest.TestCase):
             self.assertEqual(rt.data["requests"],6)
             receipt=development_acceptance_receipt(snap,final,rt.data,ws,events)
             self.assertEqual(receipt["status"],"PASS_LIMITED");self.assertTrue(receipt["checkpoint_reload_verified"])
+
+
+class DevelopmentUsageEvidenceTests(unittest.TestCase):
+    def test_ledger_reconciles_exact_request_ids_and_usage(self):
+        from app.ai_collaboration import development_usage_evidence
+        ids=["%032x"%i for i in range(6)]
+        providers=["GPT","DeepSeek","GPT"]*2
+        run={"development_request_ids":ids,"batch_models":["g","d"],"requests":6,"usage_missing":0,"input_tokens":12,"output_tokens":18}
+        rows={rid:{"provider":p,"model":"g" if p=="GPT" else "d","state":"reported",
+              "usage":{"input_tokens":2,"output_tokens":3}} for rid,p in zip(ids,providers)}
+        self.assertEqual(development_usage_evidence(run,rows)["provider_requests"],{"GPT":4,"DeepSeek":2})
+        self.assertEqual(development_usage_evidence(run,rows)["state"],"LOCAL_LEDGER_MATCHED")
+        for bad in (dict(run,development_request_ids=[ids[0]]*6),dict(run,usage_missing=1),dict(run,input_tokens=13),dict(run,requests=7)):
+            self.assertEqual(development_usage_evidence(bad,rows)["state"],"NOT_VERIFIED")
+        rows[ids[0]]["state"]="unknown"
+        self.assertEqual(development_usage_evidence(run,rows)["state"],"NOT_VERIFIED")
+    def test_external_progress_cannot_be_accepted_as_local_run(self):
+        from app.foundation_interfaces import development_acceptance_overview
+        state={"runs":{"x":{"provider":"GPT","development_acceptance":{"status":"PASS_LIMITED"}}},
+               "external":{"status":"PASS_LIMITED"}}
+        self.assertEqual(development_acceptance_overview(state,{})["records"],[])
+        state["runs"]["x"]["provider"]="Batch"
+        self.assertEqual(development_acceptance_overview(state,{})["records"][0]["state"],"NOT_VERIFIED")

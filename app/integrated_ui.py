@@ -540,6 +540,11 @@ class IntegratedApp(FoundationApp):
             def copy():
                 self.root.clipboard_clear();self.root.clipboard_append(raw)
             ttk.Button(report,text="JSONコピー",command=copy).pack()
+        def acceptance_reports():
+            from app.foundation_interfaces import development_acceptance_overview
+            with self.ledger_lock:rows=self.usagevault.load().get("requests",{})
+            show_report(development_acceptance_overview(self.store.read(),rows),"連続開発受入・利用量照合")
+        ttk.Button(overview,text="連続開発受入の保存証拠・利用量照合",command=lambda:self.safe(acceptance_reports)).pack(anchor="w",padx=8,pady=4)
         def saved_cycles():
             from app.foundation_interfaces import ctl_saved_cycle_reports
             show_report(ctl_saved_cycle_reports(self.store.read(),running=self.ctl_active.is_set()),"Hubの自律試験記録")
@@ -1123,6 +1128,10 @@ class IntegratedApp(FoundationApp):
             budget=runtime.budget
             runtime.github_write=bool(report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited,
                 batch_root=project["root"],batch_models=[gm_id,dm_id]);runtime.save()
+            if acceptance:
+                try:runtime.data["development_acceptance_revision"]=int((ROOT/integrated_update.VERSION).read_text().strip())
+                except (ValueError,OSError):runtime.data["development_acceptance_revision"]=None
+                runtime.save()
             scoped_events=list(runtime.data.get("batch_operations",[]))
             if old:
                 for rec in old.get("batch_records",[]):log_record(rec)
@@ -1149,6 +1158,9 @@ class IntegratedApp(FoundationApp):
                     nonlocal rid
                     runtime.before_request()
                     with self.ledger_lock:rid=self.ledger.begin(name,model)
+                    if acceptance:
+                        runtime.data.setdefault("development_request_ids",[]).append(rid)
+                        runtime.save()
                 def report(response):
                     nonlocal rid
                     runtime.on_response(response)
@@ -1249,6 +1261,9 @@ class IntegratedApp(FoundationApp):
                     from app.ai_collaboration import development_acceptance_receipt
                     try:result["acceptance"]=development_acceptance_receipt(snap,result,runtime.data,workspace,scoped_events)
                     except (ProtocolError,ValueError,OSError,KeyError):result["acceptance"]={"status":"NOT_VERIFIED","note":"受入証拠照合失敗"}
+                    from app.ai_collaboration import development_usage_evidence
+                    with self.ledger_lock:
+                        result["acceptance"]["ledger"]=development_usage_evidence(runtime.data,self.usagevault.load().get("requests",{}))
                     runtime.data["development_acceptance"]=result["acceptance"]
                 runtime.data["batch_summary"]=result;runtime.save();messages.append(("done",result))
             try:self.scheduler.submit(runtime,work,project["root"])

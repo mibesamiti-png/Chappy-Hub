@@ -673,3 +673,32 @@ def reload_development_acceptance_checkpoint(runtime,workspace):
         "turns":old["turns"],"requests":old["requests"],"tools":old["tools"],"seconds":old["seconds"]}
     resumed.save()
     return resumed
+
+
+def development_usage_evidence(run,ledger_rows):
+    """Reconcile saved request IDs with the separate encrypted usage ledger.
+    Local evidence only, not remote attestation or proof of a model's identity."""
+    from collections import Counter
+    import re
+    ids=run.get("development_request_ids",[])
+    models=run.get("batch_models",[])
+    missing={"state":"NOT_VERIFIED","requests_matched":0,"provider_requests":{}}
+    if type(ids)is not list or not ids or len(ids)>24 or len(ids)!=run.get("requests") or len(models)!=2 or run.get("usage_missing")!=0:
+        return missing
+    if any(not isinstance(x,str) or not re.fullmatch(r"[0-9a-f]{32}",x) for x in ids) or len(set(ids))!=len(ids):
+        return missing
+    if type(ledger_rows)is not dict:return missing
+    expected=dict(zip(("GPT","DeepSeek"),models))
+    counts=Counter();tokens=[0,0]
+    for rid in ids:
+        row=ledger_rows.get(rid,{})
+        if type(row)is not dict:return missing
+        provider=row.get("provider")
+        if provider not in expected or row.get("model")!=expected[provider] or row.get("state")!="reported":return missing
+        usage=row.get("usage")
+        if type(usage)is not dict or any(type(usage.get(k))is not int or usage[k]<0 for k in ("input_tokens","output_tokens")):return missing
+        counts[provider]+=1
+        tokens[0]+=usage["input_tokens"];tokens[1]+=usage["output_tokens"]
+    if counts["GPT"]<4 or counts["DeepSeek"]<2 or tokens!=[run.get("input_tokens"),run.get("output_tokens")]:return missing
+    return {"state":"LOCAL_LEDGER_MATCHED","requests_matched":len(ids),"provider_requests":dict(counts),
+            "input_tokens":tokens[0],"output_tokens":tokens[1]}

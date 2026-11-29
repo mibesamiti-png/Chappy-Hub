@@ -1279,3 +1279,28 @@ def update_retry_allowed(state,manifest):
     if state.get("integrated_update_intent"):return False
     rows=state.get("integrated_update_receipts",[])
     return not any(x.get("manifest_hash")==manifest.get("manifest_hash") and x.get("state")!="MATCHED_AT_GUI_LAUNCH" for x in rows[-20:])
+
+
+def development_acceptance_overview(state,ledger_rows):
+    """Read-only view; imported external progress never qualifies as a Hub run."""
+    from app.ai_collaboration import development_usage_evidence,validate_development_acceptance
+    from app.siwc_protocol import ProtocolError
+    rows=[]
+    for rid,run in state.get("runs",{}).items():
+        receipt=run.get("development_acceptance")
+        if run.get("provider")!="Batch" or not isinstance(receipt,dict):continue
+        project=state.get("projects",{}).get(run.get("project"),{})
+        scope_ok=project.get("acceptance_fixture") is True and project.get("root")==run.get("batch_root")
+        try:validate_development_acceptance(run["batch_snapshot"])
+        except (ProtocolError,ValueError,KeyError,TypeError,AttributeError):scope_ok=False
+        usage=development_usage_evidence(run,ledger_rows)
+        local_pass=(scope_ok and run.get("state")=="completed" and
+                    receipt.get("schema")=="chappy-development-acceptance-v1" and receipt.get("status")=="PASS_LIMITED" and
+                    receipt.get("checkpoint_reload_verified") is True and receipt.get("stages")==6 and receipt.get("measured_jobs")==2 and
+                    all(receipt.get(k) is True for k in ("writes_match","cross_job_read","review_reads")) and
+                    run.get("batch_integrity")=={"state":"MATCHED","jobs":2} and usage["state"]=="LOCAL_LEDGER_MATCHED")
+        rows.append({"run_id":rid,"day":run.get("day",""),"revision":run.get("development_acceptance_revision"),
+                     "state":"LOCAL_ACCEPTANCE_RECORDED" if local_pass else "NOT_VERIFIED",
+                     "receipt":receipt,"ledger":usage,"scope_matches":scope_ok})
+    return {"schema":"chappy-development-acceptance-overview-v1","records":list(reversed(rows)),
+            "note":"私有保存記録の照合。模擬CIは実機記録に加算しない。現在の成果ファイル、プロセス再起動、GitHub書込み、Windows Docker、外部の独立証明は対象外。正式ゲートは変更しない。"}

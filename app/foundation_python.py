@@ -64,3 +64,153 @@ def _fixed(python,args,operation,approve,stop,timeout):
 
 def execute_generated(*args,**kwargs):
     raise ProtocolError('AI生成コードの実行は無効です。実効的な隔離バックエンドの導入・検証が必要です')
+
+
+# Integrated candidate: isolated single-file Python, never a host-Python fallback.
+# The foundation execute_generated entry remains disabled.
+class IsolatedPython:
+    MAX_SOURCE=64*1024
+    MAX_OUTPUT=64*1024
+    def __init__(self,docker,image):
+        import re
+        exe=Path(docker)
+        if not exe.is_absolute() or not exe.is_file() or exe.name.lower() not in ("docker","docker.exe"):
+            raise ProtocolError("信頼済みDocker CLIの絶対パスを指定してください")
+        if not isinstance(image,str) or not re.fullmatch(r"sha256:[0-9a-f]{64}",image):
+            raise ProtocolError("検証済みローカルイメージID (sha256:...) が必要です")
+        self.docker=str(exe.resolve());self.image=image
+        self.host="npipe:////./pipe/docker_engine" if os.name=="nt" else "unix:///var/run/docker.sock"
+
+    def _env(self):
+        # No provider keys, GitHub tokens, Docker context, proxy or credential env.
+        return {k:v for k,v in os.environ.items() if k.upper() in
+                {"SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","PATH","TEMP","TMP","LANG","LC_ALL"}}
+
+    def _cmd(self,*args):
+        return [self.docker,"--host",self.host,*args]
+
+    def _control(self,*args,timeout=15):
+        try:
+            result=subprocess.run(self._cmd(*args),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,env=self._env(),timeout=timeout,check=False)
+        except (OSError,subprocess.TimeoutExpired):
+            raise ProtocolError("Docker制御通信に失敗しました") from None
+        if result.returncode or len(result.stdout)>1024*1024:
+            raise ProtocolError("Docker制御コマンドが失敗しました: "+args[0])
+        return result.stdout
+
+    def preflight(self):
+        info=json.loads(self._control("info","--format","{{json .}}"))
+        if (info.get("OSType")!="linux" or not all(info.get(k) is True for k in
+            ("MemoryLimit","SwapLimit","CpuCfsQuota","PidsLimit")) or
+            not any("seccomp" in x for x in info.get("SecurityOptions",[]))):
+            raise ProtocolError("Linux隔離・リソース制限を確認できません")
+        image=json.loads(self._control("image","inspect",self.image))[0]
+        if image.get("Id")!=self.image or image.get("Os")!="linux" or image.get("Config",{}).get("Volumes"):
+            raise ProtocolError("イメージID・OS・自動ボリュームを確認してください")
+        # The selected image must be locally trusted; its ID does not prove provenance.
+        if image.get("Config",{}).get("Env") and any(
+            not isinstance(v,str) or v.split("=",1)[0] not in
+            {"PATH","LANG","LC_ALL","GPG_KEY","PYTHON_VERSION","PYTHON_SHA256","PYTHON_PIP_VERSION",
+             "PYTHON_SETUPTOOLS_VERSION","PYTHON_GET_PIP_URL","PYTHON_GET_PIP_SHA256"}
+            for v in image["Config"]["Env"]):
+            raise ProtocolError("イメージに未承認の環境変数があります")
+
+    def create_args(self,name):
+        return ("create","--name",name,"--pull","never","--interactive","--network","none",
+                "--read-only","--cap-drop","ALL","--security-opt","no-new-privileges:true",
+                "--user","65534:65534","--pids-limit","32","--memory","256m","--memory-swap","256m",
+                "--cpus","1","--ipc","none","--cgroupns","private","--log-driver","none",
+                "--tmpfs","/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777",
+                "--workdir","/tmp","--entrypoint","python",self.image,"-I","-S","-B","-u","-")
+
+    def verify(self,container):
+        h=container.get("HostConfig",{});c=container.get("Config",{})
+        if (container.get("Image")!=self.image or container.get("Mounts") or h.get("Binds") or
+            h.get("VolumesFrom") or h.get("Devices") or h.get("DeviceRequests") or h.get("Privileged") or
+            h.get("NetworkMode")!="none" or not h.get("ReadonlyRootfs") or
+            "ALL" not in (h.get("CapDrop") or []) or h.get("CapAdd") or
+            not any(x in ("no-new-privileges","no-new-privileges:true") for x in (h.get("SecurityOpt") or [])) or
+            any("unconfined" in x for x in (h.get("SecurityOpt") or [])) or
+            c.get("User")!="65534:65534" or c.get("Entrypoint")!=["python"] or
+            c.get("Cmd")!=["-I","-S","-B","-u","-"] or
+            h.get("PidsLimit")!=32 or h.get("Memory")!=268435456 or h.get("MemorySwap")!=268435456 or
+            h.get("NanoCpus")!=1000000000 or h.get("IpcMode")!="none" or h.get("PidMode") not in ("","private") or
+            h.get("CgroupnsMode")!="private" or h.get("LogConfig",{}).get("Type")!="none" or
+            h.get("Tmpfs",{})!={"/tmp":"rw,noexec,nosuid,nodev,size=16m,mode=1777"} or
+            h.get("RestartPolicy",{}).get("Name") not in ("","no") or
+            container.get("State",{}).get("Status")!="created"):
+            raise ProtocolError("コンテナの隔離設定が一致しません。実行しません")
+
+    def run(self,source,*,approve,stopped,timeout=20):
+        import hashlib
+        import threading
+        import uuid
+        if not isinstance(source,str) or not source.strip() or len(source.encode("utf-8"))>self.MAX_SOURCE:
+            raise ProtocolError("Pythonソースは64KiB以内の単体コードに限定します")
+        if type(timeout) not in (int,float) or not 1<=timeout<=60:
+            raise ProtocolError("実行時間は1～60秒")
+        raw=source.encode("utf-8");digest=hashlib.sha256(raw).hexdigest()
+        if stopped() or not approve("ISOLATED PYTHON",{"source":source,"sha256":digest,
+              "image":self.image,"timeout":timeout,"network":"none","host_mounts":False}) or stopped():
+            raise ProtocolError("隔離実行が承認されませんでした")
+        self.preflight()
+        if stopped():raise ProtocolError("停止しました")
+        name="chappy-isolated-"+uuid.uuid4().hex
+        p=None;started=time.monotonic();reason="exit";buffers=[bytearray(),bytearray()]
+        overflow=threading.Event();threads=[]
+        try:
+            self._control(*self.create_args(name))
+            self.verify(json.loads(self._control("container","inspect",name))[0])
+            if stopped():raise ProtocolError("停止しました")
+            p=subprocess.Popen(self._cmd("start","-a","-i",name),stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=self._env())
+            def read(pipe,buf):
+                try:
+                    while True:
+                        block=pipe.read1(4096)
+                        if not block:break
+                        remaining=self.MAX_OUTPUT-len(buf)
+                        buf.extend(block[:max(remaining,0)])
+                        if len(block)>remaining:overflow.set()
+                except OSError:overflow.set()
+            def feed():
+                try:p.stdin.write(raw);p.stdin.close()
+                except (OSError,ValueError):pass
+            for pipe,buf in zip((p.stdout,p.stderr),buffers):
+                thread=threading.Thread(target=read,args=(pipe,buf),daemon=True);thread.start();threads.append(thread)
+            thread=threading.Thread(target=feed,daemon=True);thread.start();threads.append(thread)
+            while p.poll() is None:
+                if stopped():reason="stopped";break
+                if overflow.is_set():reason="output_limit";break
+                if time.monotonic()-started>=timeout:reason="timeout";break
+                time.sleep(.05)
+            if reason!="exit":
+                self._control("container","kill",name)
+                if p.poll() is None:p.kill()
+            p.wait(timeout=5)
+            for thread in threads:thread.join(timeout=2)
+            if any(thread.is_alive() for thread in threads):raise ProtocolError("隔離実行のログ回収に失敗しました")
+            if overflow.is_set():reason="output_limit"
+            state=json.loads(self._control("container","inspect",name))[0]["State"]
+            if state.get("Running") or state.get("Status")!="exited":
+                raise ProtocolError("コンテナの終了を確認できません")
+            code=state.get("ExitCode")
+            if type(code)is not int:raise ProtocolError("終了コードを確認できません")
+            if state.get("OOMKilled"):reason="memory_limit"
+            if reason=="exit" and (p.returncode!=code or state.get("Error")):
+                raise ProtocolError("Docker実行結果が不確定です")
+            return {"backend":"docker-linux","source_sha256":digest,"image":self.image,
+                    "exit_code":code,"reason":reason,"seconds":round(time.monotonic()-started,3),
+                    "stdout":buffers[0].decode("utf-8","replace"),"stderr":buffers[1].decode("utf-8","replace")}
+        finally:
+            if p is not None and p.poll() is None:p.kill();p.wait(timeout=5)
+            # No --rm race: always explicitly remove, then confirm absence.
+            try:self._control("container","rm","-f",name)
+            except ProtocolError:pass
+            try:remaining=self._control("container","ls","-a","--filter","name=^/"+name+"$","--format","{{.Names}}")
+            except ProtocolError:raise ProtocolError("隔離コンテナの削除を確認できません。Dockerを確認してください") from None
+            if remaining.strip():raise ProtocolError("隔離コンテナが残っています。Dockerを確認してください")
+            if p is not None:
+                for pipe in (p.stdin,p.stdout,p.stderr):
+                    if pipe:pipe.close()

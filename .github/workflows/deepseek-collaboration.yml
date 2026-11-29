@@ -19,6 +19,12 @@ jobs:
       - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
       - run: python -m unittest -v dev_deepseek_test
       - run: python -m unittest -v dev_foundation_test
+      - name: Linux Docker isolation fixture
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          docker pull python:3.13-slim
+          CHAPPY_DOCKER_TEST_IMAGE="$(docker image inspect --format '{{.Id}}' python:3.13-slim)" python -m unittest -v dev_deepseek_test.IsolatedPythonTests.test_real_isolation
       - run: python build_integrated_package.py Chappy-Hub-Integrated-candidate.zip
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'

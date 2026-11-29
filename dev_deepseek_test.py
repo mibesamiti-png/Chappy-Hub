@@ -618,3 +618,68 @@ class IntegratedUpdateTests(unittest.TestCase):
             self.assertIn("integrated_version.txt",z.namelist())
             self.assertNotIn("foundation_update_helper.py",z.namelist())
             self.assertNotIn("foundation-update-manifest.json",z.namelist())
+
+
+class IsolatedPythonTests(unittest.TestCase):
+    def fixture(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from app.foundation_python import IsolatedPython
+        d=TemporaryDirectory();self.addCleanup(d.cleanup)
+        path=Path(d.name)/"docker";path.touch()
+        return IsolatedPython(str(path),"sha256:"+"a"*64)
+    def test_command_has_no_mount_or_network_or_host_python(self):
+        runner=self.fixture();args=runner.create_args("fixture")
+        for flag,value in (("--network","none"),("--cap-drop","ALL"),("--user","65534:65534"),("--pull","never"),("--pids-limit","32")):
+            self.assertEqual(args[args.index(flag)+1],value)
+        self.assertNotIn("--privileged",args);self.assertNotIn("--volume",args);self.assertNotIn("--mount",args)
+        self.assertIn("--read-only",args)
+        self.assertEqual(args[-5:],("-I","-S","-B","-u","-"))
+    def test_preflight_rejects_nonlinux_and_unlimited_engine(self):
+        from app.siwc_protocol import ProtocolError
+        runner=self.fixture()
+        with patch.object(runner,"_control",return_value=b'{"OSType":"windows"}'):
+            with self.assertRaises(ProtocolError):runner.preflight()
+        with patch.object(runner,"_control",return_value=b'{"OSType":"linux","MemoryLimit":false}'):
+            with self.assertRaises(ProtocolError):runner.preflight()
+    def test_unapproved_never_contacts_docker(self):
+        from app.siwc_protocol import ProtocolError
+        runner=self.fixture()
+        with patch.object(runner,"_control") as control:
+            with self.assertRaises(ProtocolError):runner.run("print(1)",approve=lambda *_:False,stopped=lambda:False)
+            control.assert_not_called()
+    def test_container_inspect_refuses_unverified_configuration(self):
+        from app.siwc_protocol import ProtocolError
+        runner=self.fixture()
+        with self.assertRaises(ProtocolError):runner.verify({"HostConfig":{"Privileged":True}})
+    @unittest.skipUnless(__import__("os").environ.get("CHAPPY_DOCKER_TEST_IMAGE"),"requires trusted local Docker image")
+    def test_real_isolation(self):
+        import os,shutil
+        from app.foundation_python import IsolatedPython
+        r=IsolatedPython(shutil.which("docker"),os.environ["CHAPPY_DOCKER_TEST_IMAGE"])
+        source="""import os,socket
+assert os.getuid()==65534
+assert not os.path.exists('/var/run/docker.sock')
+assert not os.path.exists('/run/desktop/mnt/host')
+try:
+    open('/probe','w')
+except OSError:
+    pass
+else:
+    raise AssertionError('root writable')
+try:
+    socket.create_connection(('192.0.2.1',80),0.2)
+except OSError:
+    pass
+else:
+    raise AssertionError('network available')
+print('isolated fixture OK')
+"""
+        result=r.run(source,approve=lambda *_:True,stopped=lambda:False)
+        self.assertEqual(result["exit_code"],0,result)
+        self.assertIn("isolated fixture OK",result["stdout"])
+        result=r.run("raise ValueError('fixture')",approve=lambda *_:True,stopped=lambda:False)
+        self.assertNotEqual(result["exit_code"],0)
+        self.assertIn("ValueError: fixture",result["stderr"])
+        result=r.run("while True: pass",approve=lambda *_:True,stopped=lambda:False,timeout=2)
+        self.assertEqual(result["reason"],"timeout")

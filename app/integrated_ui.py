@@ -72,6 +72,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="DeepSeek接続設定",command=self.deepseek_settings).pack(side="left",padx=3)
         ttk.Button(bar,text="旧Lab・履歴",command=lambda:self.safe(self.open_lab)).pack(side="left",padx=3)
         ttk.Button(bar,text="利用量（分離表示）",command=lambda:self.safe(self.usage_window)).pack(side="left",padx=3)
+        ttk.Button(bar,text="隔離Python・デバッグ",command=lambda:self.safe(self.sandbox_dialog)).pack(side="left",padx=3)
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
@@ -542,6 +543,64 @@ class IntegratedApp(FoundationApp):
     def close(self):
         if self.lab_open:return
         return super().close()
+
+    def sandbox_dialog(self):
+        from pathlib import Path
+        from tkinter import filedialog
+        import shutil
+        from app.foundation_python import IsolatedPython
+        if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
+        d=tk.Toplevel(self.root);d.title("隔離Python・デバッグ候補");d.geometry("850x700")
+        d.transient(self.root);d.grab_set()
+        cfg=self.store.read().get("sandbox_settings",{})
+        docker=tk.StringVar(value=cfg.get("docker",shutil.which("docker") or ""))
+        image=tk.StringVar(value=cfg.get("image",""))
+        for label,var in (("信頼済みDocker CLI（絶対パス）",docker),("信頼済みローカルLinux PythonイメージID（sha256:...）",image)):
+            ttk.Label(d,text=label).pack(anchor="w");ttk.Entry(d,textvariable=var).pack(fill="x")
+        ttk.Label(d,text="単体Python・ネットなし・ホスト共有なし。Docker導入とイメージ準備は別途必要。").pack(anchor="w")
+        source=tk.Text(d,height=12);source.pack(fill="both",expand=True);source.insert("1.0","print(sum([1,2,3]))")
+        def load():
+            path=filedialog.askopenfilename(parent=d,filetypes=[("Python","*.py")])
+            if path:
+                p=Path(path)
+                if p.stat().st_size>IsolatedPython.MAX_SOURCE:raise ProtocolError("64KiB上限です")
+                source.delete("1.0","end");source.insert("1.0",p.read_text(encoding="utf-8"))
+        ttk.Button(d,text="Pythonファイルを読み込む",command=lambda:self.safe(load)).pack(anchor="w")
+        output=tk.Text(d,height=13,wrap="word");output.pack(fill="both",expand=True)
+        active=threading.Event();stop=threading.Event();results=[]
+        def render():
+            if not d.winfo_exists():return
+            if results:
+                result=results.pop(0);active.clear()
+                output.delete("1.0","end");output.insert("1.0",json.dumps(result,ensure_ascii=False,indent=2))
+                runbutton.configure(state="normal")
+            d.after(100,render)
+        def run():
+            if active.is_set() or self.busy or self.scheduler.jobs:return
+            runner=IsolatedPython(docker.get(),image.get());code=source.get("1.0","end-1c")
+            if not self.approve_dialog("隔離Python（候補・Docker信頼境界）",
+                {"source":code,"image":image.get(),"docker":docker.get(),"timeout":20}):return
+            self.store.change(lambda s:s.__setitem__("sandbox_settings",{"docker":docker.get(),"image":image.get()}))
+            stop.clear();active.set();runbutton.configure(state="disabled")
+            def work():
+                try:
+                    result=runner.run(code,approve=lambda *_:True,stopped=stop.is_set)
+                    self.store.change(lambda s:s.__setitem__("sandbox_last_result",result))
+                    results.append(result)
+                except Exception as e:results.append({"error":str(e) if isinstance(e,ProtocolError) else "隔離実行のローカル処理エラー"})
+            threading.Thread(target=work,daemon=True).start()
+        def copy():
+            if active.is_set():return
+            self.root.clipboard_clear();self.root.clipboard_append(output.get("1.0","end-1c"))
+        def close():
+            if active.is_set():stop.set();return
+            d.destroy()
+        bar=ttk.Frame(d);bar.pack(fill="x")
+        runbutton=ttk.Button(bar,text="承認して隔離実行",command=lambda:self.safe(run));runbutton.pack(side="left")
+        ttk.Button(bar,text="停止",command=stop.set).pack(side="left")
+        ttk.Button(bar,text="ログをコピー（AIへの貼付用）",command=copy).pack(side="left")
+        ttk.Button(bar,text="閉じる",command=close).pack(side="right")
+        d.protocol("WM_DELETE_WINDOW",close);render()
 
     def update_idle(self):
         return (not self.busy and not self.scheduler.jobs and not self.lab_open and

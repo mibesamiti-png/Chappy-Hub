@@ -1148,3 +1148,30 @@ def local_memory_projection(state, run):
             "measurements":{"status":"RECEIPT_BOUND" if measurements else "NO_MEASUREMENT_RECEIPT",
                 "source":"EXISTING_HLT_JOURNAL","fixed_computation_receipts":compute,
                 "results":measurements,"scientific_evaluation":"NOT_PERFORMED"}}
+
+
+def local_knowledge_facts(state, project, run_id):
+    """Trusted M2 adapter: only typed fixed artificial receipt facts, no AI prose."""
+    from app.foundation_store import LocalKnowledge
+    r=state.get("runs",{}).get(run_id)
+    require(type(r) is dict and r.get("id")==run_id and r.get("project")==project
+        and type(r.get("conversation")) is str and r["conversation"].startswith("hlt:"),
+        "KNOWLEDGE_HLT_SCOPE")
+    view=local_memory_projection(state,r)
+    units={"separate_complete_bars":"bars","separate_tail_minutes":"minutes",
+        "separate_volume":"synthetic_volume_units","joined_complete_bars":"bars",
+        "joined_tail_minutes":"minutes","joined_volume":"synthetic_volume_units",
+        "joined_cross_boundary_bars":"bars"}
+    facts={}
+    for receipt in view["measurements"]["results"]:
+        require(set(receipt["observed"])==set(units),"KNOWLEDGE_HLT_FIELDS")
+        for field,value in receipt["observed"].items():
+            fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":run_id,
+                "result_sha256":receipt["result_sha256"],"field":field,"value":value,"unit":units[field]}
+            facts[(receipt["result_sha256"],field)]=fact
+    return list(facts.values())
+
+
+def capture_local_knowledge(store, project, run_id):
+    from app.foundation_store import LocalKnowledge
+    return LocalKnowledge(store,project).capture(lambda state,p:local_knowledge_facts(state,p,run_id))

@@ -520,8 +520,8 @@ def preview_memory_context(store, source_adapter, *, account, project, conversat
             "unknown_failures":unknown_failures,"claim_comparisons":comparisons}
 
 
-def owner_policy_packet(store, *, account, project, conversation, revisions):
-    """Minimal GPT candidate data; never a grant. No legacy evidence egress.
+def owner_policy_packet(store, *, account, project, conversation, revisions, provider="GPT"):
+    """Minimal provider candidate data; never a grant. No legacy evidence egress.
 
     Only explicit owner-selected enum values at exact revisions; no inferred
     preferences, histories, IDs, facts, failures, free text or credentials
@@ -530,6 +530,7 @@ def owner_policy_packet(store, *, account, project, conversation, revisions):
     from app.siwc_protocol import ProtocolError
     import json
     if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
+            or provider not in ("GPT","DeepSeek")
             or type(revisions) is not dict or not 1<=len(revisions)<=len(LocalPolicy.OPTIONS)
             or any(key not in LocalPolicy.OPTIONS or not LocalKnowledge._hex(rev)
                    for key,rev in revisions.items())):
@@ -540,7 +541,7 @@ def owner_policy_packet(store, *, account, project, conversation, revisions):
     chat=chats.get(conversation) if type(chats) is dict else None
     settings=chat.get("settings") if type(chat) is dict else None
     if (type(settings) is not dict or chat.get("deleted") or settings.get("project")!=project
-            or settings.get("provider","GPT")!="GPT" or project not in state.get("projects",{})):
+            or settings.get("provider","GPT")!=provider or project not in state.get("projects",{})):
         raise ProtocolError("MEMORY_POLICY_SCOPE")
     policy=LocalPolicy(store,account,project);rows=policy._rows(state)
     values={}

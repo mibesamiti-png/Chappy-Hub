@@ -1220,7 +1220,12 @@ def integrated_target_config(repo,branch,base):
     if any(len(x)>240 for x in (repo,branch,base)):raise ValueError("GITHUB_TARGET")
     return {"repository":repo,"branch":branch,"base":base}
 
-def record_update_intent(store,old,manifest,automatic,now):
+def _update_installation_id(root):
+    # Stored only in the private local vault; never include a local path in
+    # diagnostics or use this as a proof of exclusive process ownership.
+    return hashlib.sha256(os.path.normcase(str(Path(root).resolve())).encode("utf-8")).hexdigest()
+
+def record_update_intent(store,root,old,manifest,automatic,now):
     from app import integrated_update as update
     import uuid
     update.validate(manifest)
@@ -1230,7 +1235,8 @@ def record_update_intent(store,old,manifest,automatic,now):
         if s.get("integrated_update_intent"):raise ValueError("UPDATE_INTENT_PENDING")
         s["integrated_update_intent"]={"id":uuid.uuid4().hex,"from":old,"to":manifest["revision"],
             "commit":manifest["commit"],"manifest_hash":manifest["manifest_hash"],"files":dict(manifest["files"]),
-            "automatic":automatic,"started":now,"continuity":update_continuity(s)}
+            "automatic":automatic,"started":now,"installation":_update_installation_id(root),
+            "continuity":update_continuity(s)}
     store.change(record)
 
 def measure_update_launch(store,root,now):
@@ -1238,6 +1244,10 @@ def measure_update_launch(store,root,now):
     root=Path(root).resolve()
     state=store.read();intent=state.get("integrated_update_intent")
     if intent is None:return None
+    if intent.get("installation")!=_update_installation_id(root):
+        # A different installation using the same history must not consume
+        # or certify the pending record.
+        return None
     # Do not infer successful helper restart or external AI access from a
     # subsequent GUI initialization, even when the installed bytes match.
     expected=update.validate({"channel":update.CHANNEL,"commit":intent["commit"],"revision":intent["to"],"files":intent["files"]})

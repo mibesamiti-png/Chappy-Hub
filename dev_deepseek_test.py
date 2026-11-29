@@ -1513,7 +1513,7 @@ class IntegratedLaunchEvidenceTests(unittest.TestCase):
         store=Store(Vault())
         store.change(lambda s:s.update(books={"fixture":{}},drafts={"fixture":{"id":"draft"}},usage_daily={"day":{"requests":2}}))
         old,m=self.update.check(self.root,self.reader)
-        record_update_intent(store,old,m,True,100)
+        record_update_intent(store,self.root,old,m,True,100)
         self.assertFalse(update_retry_allowed(store.read(),m))
         self.update.apply(self.root,m["manifest_hash"],self.reader)
         receipt=measure_update_launch(store,self.root,101)
@@ -1527,7 +1527,7 @@ class IntegratedLaunchEvidenceTests(unittest.TestCase):
         from app.foundation_store import Store
         from dev_foundation_test import Vault
         store=Store(Vault());old,m=self.update.check(self.root,self.reader)
-        record_update_intent(store,old,m,True,100)
+        record_update_intent(store,self.root,old,m,True,100)
         store.change(lambda s:s.update(usage_daily={"changed":1}))
         receipt=measure_update_launch(store,self.root,101)
         self.assertEqual(receipt["state"],"NEEDS_REVIEW")
@@ -1540,3 +1540,15 @@ class IntegratedLaunchEvidenceTests(unittest.TestCase):
         self.assertEqual(integrated_target_config("example/repo","chappy-work/dev","main"),
             {"repository":"example/repo","branch":"chappy-work/dev","base":"main"})
         with self.assertRaises(ProtocolError):integrated_target_config("example/repo","../escape","main")
+
+
+    def test_other_installation_cannot_consume_update_intent(self):
+        from app.foundation_interfaces import record_update_intent,measure_update_launch
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        store=Store(Vault());old,m=self.update.check(self.root,self.reader)
+        record_update_intent(store,self.root,old,m,True,100)
+        other=self.root/"other";other.mkdir()
+        self.assertIsNone(measure_update_launch(store,other,101))
+        self.assertIsNotNone(store.read().get("integrated_update_intent"))
+        self.assertEqual(measure_update_launch(store,self.root,102)["state"],"NEEDS_REVIEW")

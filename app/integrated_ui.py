@@ -1772,8 +1772,11 @@ class IntegratedApp(FoundationApp):
         self.scheduler.updating=True
         try:
             self.save_draft()
-            self.save_github_target()
-            record_update_intent(self.store,old,m,automatic,int(time.time()))
+            # Incomplete endpoint input should not prevent an unrelated
+            # software update; retain the previous valid preference.
+            try:self.save_github_target()
+            except (ProtocolError,ValueError,TypeError,KeyError):pass
+            record_update_intent(self.store,ROOT,old,m,automatic,int(time.time()))
             flags={"creationflags":subprocess.CREATE_NO_WINDOW} if os.name=="nt" else {}
             subprocess.Popen([sys.executable,str(ROOT/"integrated_update_helper.py"),
                              "--manifest-hash",m["manifest_hash"]],cwd=ROOT,**flags)

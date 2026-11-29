@@ -25,3 +25,158 @@ class Store:
             result = action(state)
             self.vault.save(state)
             return deepcopy(result)
+
+
+class LocalKnowledge:
+    """Versioned, local-only knowledge in the existing Store.
+
+    Scope is an explicitly registered local project, not an authorization.
+    A trusted installed source adapter supplies typed facts, never AI text.
+    No provider-facing read path or cross-project search.
+    """
+    def __init__(self, store, project):
+        from app.siwc_protocol import ProtocolError
+        if type(project) is not str or not project:
+            raise ProtocolError("KNOWLEDGE_SCOPE")
+        self.store=store
+        self.project=project
+
+    def _rows(self, state, create=False):
+        from app.siwc_protocol import ProtocolError
+        if self.project not in state.get("projects",{}):
+            raise ProtocolError("KNOWLEDGE_SCOPE")
+        root=state.setdefault("local_knowledge_v1",{}) if create else state.get("local_knowledge_v1",{})
+        if type(root) is not dict:raise ProtocolError("KNOWLEDGE_FORMAT")
+        rows=root.setdefault(self.project,{}) if create else root.get(self.project,{})
+        if type(rows) is not dict:raise ProtocolError("KNOWLEDGE_FORMAT")
+        return rows
+
+    @staticmethod
+    def _digest(value):
+        import hashlib,json
+        return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=True,
+            allow_nan=False,separators=(",",":")).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _hex(value):
+        import re
+        return type(value) is str and re.fullmatch("[0-9a-f]{64}",value) is not None
+
+    def _validate_fact(self,fact):
+        from app.siwc_protocol import ProtocolError
+        import re
+        if (type(fact) is not dict or set(fact)!={"source","run_id","result_sha256","field","value","unit"}
+                or fact["source"]!="HLT_FIXED_SYNTHETIC_RECEIPT"
+                or type(fact["run_id"]) is not str or re.fullmatch("[0-9a-f]{32}",fact["run_id"]) is None
+                or not self._hex(fact["result_sha256"])
+                or type(fact["field"]) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",fact["field"]) is None
+                or type(fact["value"]) is not int or not 0<=fact["value"]<=2**63-1
+                or fact["unit"] not in ("bars","minutes","synthetic_volume_units")):
+            raise ProtocolError("KNOWLEDGE_FACT")
+
+    def _id(self,fact):
+        return self._digest({"project":self.project,**{k:fact[k] for k in
+            ("source","run_id","result_sha256","field")}})
+
+    def _history(self, rows, key):
+        from app.siwc_protocol import ProtocolError
+        history=rows.get(key)
+        if type(history) is not list or not 1<=len(history)<=64:
+            raise ProtocolError("KNOWLEDGE_HISTORY")
+        previous=None
+        for index,row in enumerate(history,1):
+            if (type(row) is not dict or set(row)!={"revision","previous","status","fact","sha256"}
+                    or type(row["revision"]) is not int or row["revision"]!=index
+                    or row["previous"]!=previous or row["status"] not in ("ACTIVE","DISABLED")
+                    or row["sha256"]!=self._digest({k:v for k,v in row.items() if k!="sha256"})):
+                raise ProtocolError("KNOWLEDGE_HISTORY")
+            self._validate_fact(row["fact"])
+            if self._id(row["fact"])!=key or row["fact"]!=history[0]["fact"]:
+                raise ProtocolError("KNOWLEDGE_HISTORY")
+            if row["status"]!=("ACTIVE" if index==1 else "DISABLED") or index>2:
+                raise ProtocolError("KNOWLEDGE_HISTORY")
+            previous=row["sha256"]
+        return history
+
+    def capture(self, source_adapter):
+        """Trusted local code only. Adapter reads the same transaction snapshot.
+
+        Append exact evidence facts once; never resurrect a disabled entry.
+        The adapter must validate actual source evidence; no model-supplied adapter.
+        """
+        from app.siwc_protocol import ProtocolError
+        def action(state):
+            rows=self._rows(state,create=True)
+            facts=source_adapter(state,self.project)
+            if type(facts) is not list or len(facts)>128:
+                raise ProtocolError("KNOWLEDGE_BATCH")
+            ids=[]
+            for fact in facts:
+                self._validate_fact(fact);key=self._id(fact)
+                if key in rows:
+                    if self._history(rows,key)[-1]["fact"]!=fact:
+                        raise ProtocolError("KNOWLEDGE_CONFLICT")
+                else:
+                    if len(rows)>=2048:raise ProtocolError("KNOWLEDGE_CAPACITY")
+                    row={"revision":1,"previous":None,"status":"ACTIVE","fact":deepcopy(fact)}
+                    row["sha256"]=self._digest(row);rows[key]=[row]
+                if key not in ids:ids.append(key)
+            return ids
+        return self.store.change(action)
+
+    def disable(self,key,expected_sha256):
+        """Explicit local correction-by-invalidation; old evidence retained."""
+        from app.siwc_protocol import ProtocolError
+        def action(state):
+            history=self._history(self._rows(state),key);last=history[-1]
+            if last["sha256"]!=expected_sha256 or last["status"]!="ACTIVE":
+                raise ProtocolError("KNOWLEDGE_STALE")
+            row={"revision":2,"previous":last["sha256"],"status":"DISABLED","fact":deepcopy(last["fact"])}
+            row["sha256"]=self._digest(row);history.append(row)
+            return row["sha256"]
+        return self.store.change(action)
+
+    def inspect(self, source_adapter):
+        """Read-only revalidation against saved evidence; fail closed if unavailable.
+
+        A digest is an identity/integrity check, not independent scientific proof.
+        No automatic egress, authority, or assumption that an old fact is current.
+        """
+        state=self.store.read();rows=self._rows(state)
+        out=[];sources={}
+        for key in sorted(rows):
+            h=self._history(rows,key);last=h[-1];fact=last["fact"]
+            status="DISABLED"
+            if last["status"]=="ACTIVE":
+                try:
+                    rid=fact["run_id"]
+                    if rid not in sources:sources[rid]=source_adapter(state,self.project,rid)
+                    source=sources[rid]
+                    status="RECEIPT_BOUND" if fact in source else "EVIDENCE_UNAVAILABLE_OR_CHANGED"
+                except (ValueError,KeyError,TypeError):
+                    status="EVIDENCE_UNAVAILABLE_OR_CHANGED"
+                except Exception as exc:
+                    from app.siwc_protocol import ProtocolError
+                    if not isinstance(exc,ProtocolError):raise
+                    status="EVIDENCE_UNAVAILABLE_OR_CHANGED"
+            out.append({"id":key,"project":self.project,"history":h,"verification":status,
+                        "classification":"LOCAL_ONLY","authority":"NOT_ESTABLISHED",
+                        "external_egress":"NOT_AUTHORIZED"})
+        return out
+
+
+    def find(self, source_adapter, *, field=None, limit=32):
+        """Local bounded exact-field retrieval, only currently receipt-bound facts."""
+        from app.siwc_protocol import ProtocolError
+        import re
+        if (field is not None and (type(field) is not str or
+                re.fullmatch("[a-z][a-z0-9_]{0,63}",field) is None)) or type(limit) is not int or not 1<=limit<=128:
+            raise ProtocolError("KNOWLEDGE_QUERY")
+        matches=[]
+        for row in self.inspect(source_adapter):
+            fact=row["history"][-1]["fact"]
+            if row["verification"]=="RECEIPT_BOUND" and (field is None or fact["field"]==field):
+                matches.append({"id":row["id"],"fact":fact,"verification":row["verification"],
+                    "classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
+                    "authority":"NOT_ESTABLISHED"})
+        return {"items":matches[:limit],"total":len(matches),"truncated":len(matches)>limit}

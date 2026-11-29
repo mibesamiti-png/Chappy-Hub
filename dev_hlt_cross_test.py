@@ -295,6 +295,51 @@ class CrossRepositoryTests(unittest.TestCase):
         with self.assertRaisesRegex(HLTError,"MEMORY_HLT_RECEIPT"):
             local_memory_projection(changed,changed["runs"][rid])
         self.assertEqual(store.read(),current)
+        from app.foundation_store import LocalKnowledge
+        from app.hlt_local import capture_local_knowledge,local_knowledge_facts
+        from app.siwc_protocol import ProtocolError
+        ids=capture_local_knowledge(store,"fixture",rid)
+        self.assertEqual(len(ids),7)
+        first=store.read()
+        self.assertEqual(capture_local_knowledge(store,"fixture",rid),ids)
+        self.assertEqual(store.read(),first)
+        for k,v in current.items():self.assertEqual(first[k],v)
+        kb=LocalKnowledge(Store(store.vault),"fixture")
+        rows=kb.inspect(local_knowledge_facts)
+        self.assertEqual(len(rows),7)
+        self.assertTrue(all(x["verification"]=="RECEIPT_BOUND" and x["external_egress"]=="NOT_AUTHORIZED" for x in rows))
+        item=next(x for x in rows if x["history"][0]["fact"]["field"]=="joined_tail_minutes")
+        self.assertEqual(item["history"][0]["fact"]["value"],0)
+        self.assertEqual(item["history"][0]["fact"]["unit"],"minutes")
+        self.assertEqual(kb.find(local_knowledge_facts,field="joined_tail_minutes")["items"][0]["fact"]["value"],0)
+        self.assertEqual(kb.find(local_knowledge_facts,limit=2)["total"],7)
+        self.assertTrue(kb.find(local_knowledge_facts,limit=2)["truncated"])
+        with self.assertRaises(ProtocolError):kb.disable(item["id"],"0"*64)
+        self.assertEqual(store.read(),first)
+        kb.disable(item["id"],item["history"][0]["sha256"])
+        disabled=store.read()
+        capture_local_knowledge(store,"fixture",rid)
+        self.assertEqual(store.read(),disabled)
+        item2=next(x for x in kb.inspect(local_knowledge_facts) if x["id"]==item["id"])
+        self.assertEqual(item2["verification"],"DISABLED")
+        self.assertEqual(len(item2["history"]),2)
+        self.assertEqual(kb.find(local_knowledge_facts,field="joined_tail_minutes")["items"],[])
+        store.change(lambda s:s["projects"].update(other={"root":"synthetic-other"}))
+        self.assertEqual(LocalKnowledge(store,"other").inspect(local_knowledge_facts),[])
+        with self.assertRaises(ProtocolError):capture_local_knowledge(store,"other",rid)
+        self.assertNotIn(freshp.key.hex(),json.dumps(kb.inspect(local_knowledge_facts)))
+        # A changed underlying source cannot be returned as current evidence.
+        bad=Vault();bad.save(store.read())
+        bad.state["hlt_sessions"][freshp.session_id]=changed["hlt_sessions"][freshp.session_id]
+        stale=LocalKnowledge(Store(bad),"fixture").inspect(local_knowledge_facts)
+        self.assertTrue(all(x["verification"] in ("DISABLED","EVIDENCE_UNAVAILABLE_OR_CHANGED") for x in stale))
+        self.assertTrue(any(x["verification"]=="EVIDENCE_UNAVAILABLE_OR_CHANGED" for x in stale))
+        self.assertEqual(LocalKnowledge(Store(bad),"fixture").find(local_knowledge_facts)["items"],[])
+        before=store.read()
+        with self.assertRaisesRegex(ProtocolError,"KNOWLEDGE_HLT_NOT_TERMINAL"):
+            capture_local_knowledge(store,"fixture",rt.id)
+        self.assertEqual(store.read(),before)
+
 
 
     def test_invalid_provider_response_kept_locally_and_peer_revoked_without_mutation(self):

@@ -13,7 +13,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from dev_siwc_desktop import App as BaseApp
 from app.foundation_conversations import ConversationBook, display_text, readable_details, readable_message
-from app.foundation_store import Store, vault_lock
+from app.foundation_store import Store, vault_lock, LocalKnowledge
 from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs, local_run_memory
 from app.foundation_projects import Workspace, LocalTools, register_project
 from app.foundation_python import detect_python, trusted_smoke, inspect_libraries, create_venv
@@ -364,6 +364,51 @@ class FoundationApp(BaseApp):
             view.insert('1.0',json.dumps(value,ensure_ascii=False,indent=2))
             view.configure(state='disabled')
         ttk.Button(d,text='短期メモリ',command=lambda:self.safe(memory_view)).pack(side='left')
+        def knowledge_view():
+            link=getattr(self,"hlt_link",None)
+            if not link:raise ProtocolError('知識の取得元がありません')
+            snapshot=self.store.read()
+            projects=snapshot.get('projects',{})
+            if not projects:raise ProtocolError('登録済みプロジェクトがありません')
+            w=tk.Toplevel(d);w.title('長期メモリ・ローカルのみ');w.geometry('900x620')
+            bar=ttk.Frame(w);bar.pack(fill='x')
+            ttk.Label(bar,text='対象プロジェクト').pack(side='left')
+            ids=list(projects)
+            picker=ttk.Combobox(bar,state='readonly',values=[projects[p].get('name',p)+' / '+p for p in ids],width=44)
+            picker.pack(side='left',fill='x',expand=True);picker.current(0)
+            text=tk.Text(w,wrap='word');text.pack(fill='both',expand=True)
+            def selected():
+                i=picker.current()
+                if i<0:raise ProtocolError('プロジェクトを選択してください')
+                return ids[i]
+            def refresh():
+                rows=LocalKnowledge(self.store,selected()).inspect(link.hlt.local_knowledge_facts)
+                text.configure(state='normal');text.delete('1.0','end')
+                text.insert('1.0',json.dumps(rows,ensure_ascii=False,indent=2))
+                text.configure(state='disabled')
+            def capture():
+                p=selected()
+                rid=simpledialog.askstring('保存済み人工結果を記憶','完了したHLT実行ID（外部送信なし）',parent=w)
+                if not rid:return
+                if not messagebox.askyesno('ローカル保存','固定人工実測値7項目を選択したプロジェクトに記憶します。AI送信・再実行・許可付与は行いません。',parent=w):return
+                link.hlt.capture_local_knowledge(self.store,p,rid)
+                refresh()
+            def disable():
+                p=selected();kb=LocalKnowledge(self.store,p)
+                key=simpledialog.askstring('知識の無効化','知識ID（元の証拠と履歴は保持）',parent=w)
+                if not key:return
+                row=next((x for x in kb.inspect(link.hlt.local_knowledge_facts) if x['id']==key),None)
+                if not row or row['history'][-1]['status']!='ACTIVE':
+                    raise ProtocolError('有効な知識が見つかりません')
+                if messagebox.askyesno('無効化','この知識を無効化しますか？',parent=w):
+                    kb.disable(key,row['history'][-1]['sha256']);refresh()
+            ttk.Button(bar,text='表示更新',command=lambda:self.safe(refresh)).pack(side='left')
+            footer=ttk.Frame(w);footer.pack(fill='x')
+            ttk.Button(footer,text='人工結果を記憶',command=lambda:self.safe(capture)).pack(side='left')
+            ttk.Button(footer,text='無効化',command=lambda:self.safe(disable)).pack(side='left')
+            picker.bind('<<ComboboxSelected>>',lambda _:self.safe(refresh))
+            refresh()
+        ttk.Button(d,text='長期メモリ',command=lambda:self.safe(knowledge_view)).pack(side='left')
 
     def refresh_runs(self):
         runs=self.store.read().get('runs',{})

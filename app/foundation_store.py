@@ -707,3 +707,60 @@ def review_typed_candidate(store, source_adapter, *, scope, claims, reconsider=N
     status=("REVISED_TYPED_VALUES_MATCH" if final["typed_value_gate"]=="ALL_TYPED_VALUES_MATCH"
             else "HOLD_MISMATCH")
     return held(status,initial,final,1,request)
+
+
+# Only these fixed artificial measurement field names may enter an explicit
+# structured-answer request. Source IDs, hashes and values stay local.
+MODEL_REVIEW_FIELDS=("separate_complete_bars","separate_tail_minutes","separate_volume",
+    "joined_complete_bars","joined_tail_minutes","joined_volume","joined_cross_boundary_bars")
+
+
+def model_review_prompt(task, fields):
+    from app.siwc_protocol import ProtocolError
+    import json
+    if (type(task) is not str or not task.strip() or type(fields) is not list
+            or not 1<=len(fields)<=len(MODEL_REVIEW_FIELDS)
+            or any(type(x) is not str or x not in MODEL_REVIEW_FIELDS for x in fields)
+            or len(set(fields))!=len(fields)):
+        raise ProtocolError("MEMORY_MODEL_REVIEW_SCOPE")
+    out=task+"\nReturn only one JSON object, no Markdown or explanation: "+json.dumps(
+        {"schema":"typed_claims_v1","claims":[{"field":x,"value":"nonnegative integer",
+            "unit":"bars|minutes|synthetic_volume_units"} for x in fields]},ensure_ascii=True)
+    if len(out)>30000:raise ProtocolError("MEMORY_MODEL_REVIEW_SIZE")
+    return out
+
+
+def review_model_text(store, source_adapter, *, scope, answer, stopped=lambda:False):
+    """Strict untrusted model text parsing followed by the existing local gate.
+    No extraction from prose, executable content, correction or provider call.
+    """
+    from app.siwc_protocol import ProtocolError
+    import json
+    def unique(pairs):
+        d=dict(pairs)
+        if len(d)!=len(pairs):raise ValueError("duplicate")
+        return d
+    def invalid(_):
+        raise ValueError("nonfinite")
+    def held(status):
+        return {"status":status,"repair_attempts":0,"authority":"NOT_ESTABLISHED",
+                "external_egress":"NOT_AUTHORIZED","interpretation":"NOT_VERIFIED"}
+    if stopped():return held("STOPPED")
+    if type(answer) is not str or len(answer)>16384:return held("HOLD_MODEL_FORMAT")
+    try:
+        data=json.loads(answer,object_pairs_hook=unique,parse_constant=invalid)
+        if type(data) is not dict or set(data)!={"schema","claims"} or data["schema"]!="typed_claims_v1":
+            return held("HOLD_MODEL_FORMAT")
+        # Validate the model format independently before invoking trusted
+        # source checks; corruption or scope errors are not model-format errors.
+        fields=scope["fields"];claims=data["claims"]
+        if (type(claims) is not list or len(claims)!=len(fields)
+                or any(type(c) is not dict or set(c)!={"field","value","unit"}
+                    or type(c["field"]) is not str or c["field"] not in fields
+                    or type(c["value"]) is not int or not 0<=c["value"]<=2**63-1
+                    or c["unit"] not in ("bars","minutes","synthetic_volume_units") for c in claims)
+                or len({c["field"] for c in claims})!=len(fields)):
+            return held("HOLD_MODEL_FORMAT")
+    except (ValueError,TypeError,RecursionError):
+        return held("HOLD_MODEL_FORMAT")
+    return review_typed_candidate(store,source_adapter,scope=scope,claims=claims,stopped=stopped)

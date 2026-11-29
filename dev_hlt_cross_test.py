@@ -268,6 +268,33 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(current["runs"][rt.id],old_state["runs"][rt.id])
         self.assertTrue(current["hlt_project_bindings"][oldp.session_id]["revoked"])
         self.assertEqual(current["hlt_sessions"][oldp.session_id]["ticks"][1]["result"],None)
+        from app.foundation_runtime import local_run_memory
+        from app.hlt_local import local_memory_projection,HLTError
+        view=local_run_memory(store,rid,project="fixture",conversation="hlt:"+freshp.session_id,
+            evidence_projector=local_memory_projection)
+        self.assertEqual(view["measurements"]["status"],"RECEIPT_BOUND")
+        self.assertEqual(view["measurements"]["fixed_computation_receipts"],1)
+        rows=view["measurements"]["results"]
+        self.assertEqual([x["cycle"] for x in rows],[1,2])
+        self.assertEqual(rows[0]["result_sha256"],rows[1]["result_sha256"])
+        self.assertEqual(rows[0]["observed"]["joined_tail_minutes"],0)
+        self.assertEqual(view["last_judgment"]["provenance"],"SAVED_DECISION_UNVERIFIED_CLAIM")
+        self.assertEqual(view["last_judgment"]["stage"],"ANALYSIS")
+        self.assertEqual(view["authority"],"NOT_ESTABLISHED")
+        self.assertNotIn(freshp.key.hex(),json.dumps(view))
+        self.assertEqual(store.read(),current)
+        # A tampered stored receipt is rejected even if its outer tick digest
+        # and request-context digest have been recomputed.
+        from copy import deepcopy
+        changed=deepcopy(current)
+        tick=next(t for t in changed["hlt_sessions"][freshp.session_id]["ticks"]
+            if (t["result"] or {}).get("request",{}).get("stage")=="ANALYSIS")
+        q=tick["result"]["request"]
+        q["context"]["receipt"]["result"]["joined_tail_minutes"]=4
+        q["request_sha256"]=digest(q["context"]);tick["result_sha256"]=digest(tick["result"])
+        with self.assertRaisesRegex(HLTError,"MEMORY_HLT_RECEIPT"):
+            local_memory_projection(changed,changed["runs"][rid])
+        self.assertEqual(store.read(),current)
 
 
     def test_invalid_provider_response_kept_locally_and_peer_revoked_without_mutation(self):

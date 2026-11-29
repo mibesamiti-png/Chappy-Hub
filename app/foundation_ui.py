@@ -14,7 +14,7 @@ from tkinter import ttk, messagebox, simpledialog, filedialog
 from dev_siwc_desktop import App as BaseApp
 from app.foundation_conversations import ConversationBook, display_text, readable_details, readable_message
 from app.foundation_store import Store, vault_lock
-from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs
+from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs, local_run_memory
 from app.foundation_projects import Workspace, LocalTools, register_project
 from app.foundation_python import detect_python, trusted_smoke, inspect_libraries, create_venv
 from app.siwc_desktop_core import account_key, live_turn, ensure_session
@@ -351,6 +351,19 @@ class FoundationApp(BaseApp):
                 if set(new)!=set(old) or not all(type(v)is int and 0<=v<=100000000 for v in new.values()):raise ProtocolError('上限の設定値が不正です')
                 self.store.change(lambda s:s.__setitem__('usage_limits',new))
         ttk.Button(d,text='共有利用上限',command=lambda:self.safe(limits)).pack(side='left')
+        def memory_view():
+            rid=simpledialog.askstring('短期メモリ（閲覧のみ）','実行IDを指定してください',parent=d)
+            if not rid:return
+            r=self.store.read().get('runs',{}).get(rid)
+            if not r:raise ProtocolError('実行が見つかりません')
+            link=getattr(self,"hlt_link",None)
+            value=local_run_memory(self.store,rid,project=r['project'],conversation=r['conversation'],
+                evidence_projector=link.hlt.local_memory_projection if link else None)
+            w=tk.Toplevel(d);w.title('保存済み短期メモリ・外部送信なし');w.geometry('780x560')
+            view=tk.Text(w,wrap='word');view.pack(fill='both',expand=True)
+            view.insert('1.0',json.dumps(value,ensure_ascii=False,indent=2))
+            view.configure(state='disabled')
+        ttk.Button(d,text='短期メモリ',command=lambda:self.safe(memory_view)).pack(side='left')
 
     def refresh_runs(self):
         runs=self.store.read().get('runs',{})

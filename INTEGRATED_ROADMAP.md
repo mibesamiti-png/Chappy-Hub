@@ -1,4 +1,7 @@
 # Chappy Hub 統合版 v1.0 開発ロードマップ
+
+## 最新方針：知能基盤と並行開発
+2026-11-29: [MEMORY_ROADMAP.md](MEMORY_ROADMAP.md) と [MEMORY_SPEC.md](MEMORY_SPEC.md) を追加。H/HLT/D/Mは独立管理。HLT-04の実AI限定人工2サイクルは合格済み（実機証拠の限界は報告書参照）。H08/H09の主要実機動作の証拠として再利用し、未確認条件まで閉じない。HLT05/06/07、UX-01と本体残条件を維持。Lab側の研究環境はLab担当。M0監査からM1のローカル短期メモリ候補へ移行。既存Store/Runtime/会話/台帳/権限を再利用。互換性破壊・新規API・研究解禁なし。候補CI待ち。
 Revision 1 | 2026-11-29 JST | 統合開発ブランチ限定
 旧ブラウザ版 ROADMAP.md は保存する。本書は統合版の進捗・引き継ぎの正本候補。
 既存 INTEGRATED_GUIDE.md、FOUNDATION_GUIDE.md、SIWC_DIRECT.md、Trading Lab UX-01 を継承し、権限を拡大しない。

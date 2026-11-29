@@ -1231,6 +1231,95 @@ class GuiTests(unittest.TestCase):
             try:root.destroy()
             except tk.TclError:pass
 
+
+    def test_memory_structured_gui_actual_gpt_adapter_mock_transport(self):
+        import tkinter as tk
+        from types import SimpleNamespace
+        from app.foundation_ui import FoundationApp
+        from app.foundation_store import LocalPolicy,LocalKnowledge
+        from app.siwc_desktop_core import account_key
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            session=SimpleNamespace(client_id='fixture',subject='synthetic')
+            account=account_key(session)
+            app.book=ConversationBook(h,account);cid=app.book.create('構造化照合試験')
+            with tempfile.TemporaryDirectory() as temp:
+                pid=register_project(app.store,Path(temp).resolve(),'fixture')
+                app.book.update(cid,settings={'project':pid})
+                app.book.commit(cid,'private previous input','private previous output')
+                app.catalog=[{'slug':'fixture','display_name':'Synthetic model'}]
+                app.model['values']=['Synthetic model'];app.model.current(0)
+                app.reload_sessions()
+                rev=LocalPolicy(app.store,account,pid).record_owner_selection(
+                    'development_priority','COMPLETE_FIRST',expected_revision=None)
+                scope={'account':account,'project':pid,'conversation':cid,
+                       'revisions':{'development_priority':rev}}
+                fact={'source':'HLT_FIXED_SYNTHETIC_RECEIPT','run_id':'a'*32,
+                      'result_sha256':'b'*64,'field':'separate_tail_minutes','value':4,'unit':'minutes'}
+                kb=LocalKnowledge(app.store,pid)
+                ident=kb.capture(lambda *a:[deepcopy(fact)])[0]
+                available=[True]
+                adapter=lambda *a:[deepcopy(fact)] if available[0] else []
+                app.hlt_link=SimpleNamespace(hlt=SimpleNamespace(local_knowledge_facts=adapter))
+                source={'run_id':fact['run_id'],'result_sha256':fact['result_sha256'],'fields':[fact['field']]}
+                history=app.book.history(cid);calls=[];approvals=[]
+                def response(value):
+                    return json.dumps({'schema':'typed_claims_v1','claims':[{'field':fact['field'],'value':value,'unit':'minutes'}]})
+                cases=[(response(4),'TYPED_VALUES_MATCH','completed',False),
+                       (response(0),'RECONSIDERATION_REQUIRED','needs_review',False),
+                       ('[DONE]','HOLD_MODEL_FORMAT','needs_review',False),
+                       (response(4),'HOLD_UNKNOWN','needs_review',True)]
+                for answer,status,state,drop in cases:
+                    available[0]=True
+                    def transport(session_arg,req,**kw):
+                        calls.append(deepcopy(req))
+                        if drop:available[0]=False
+                        return {'status':'completed','output':[{'type':'message','role':'assistant',
+                            'content':[{'type':'output_text','text':answer}]}],
+                            'usage':{'input_tokens':3,'output_tokens':2}}
+                    with patch('app.siwc_desktop_core.ensure_session',return_value=session), \
+                            patch('app.siwc_desktop_core.infer_once',side_effect=transport), \
+                            patch.object(app,'approve_dialog',side_effect=lambda n,a:approvals.append(a) or True):
+                        rid=app.submit_policy_memory_request(scope=scope,prompt='explicit synthetic task',review_source=source)
+                        deadline=time.monotonic()+5
+                        while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                        root.update()
+                    run=app.store.read()['runs'][rid]
+                    self.assertEqual(run['state'],state)
+                    self.assertEqual(run['memory_review']['status'],status)
+                    self.assertEqual(run['requests'],1)
+                    self.assertEqual(run['last_answer'],answer)
+                    self.assertEqual(app.book.history(cid),history)
+                    body=json.dumps(calls[-1])
+                    for excluded in (fact['run_id'],fact['result_sha256'],ident,pid,'private previous input',
+                                     'private previous output','end the final answer with [DONE]'):
+                        self.assertNotIn(excluded,body)
+                    self.assertNotIn('tools',calls[-1])
+                    self.assertIn('do not append completion markers',body)
+                    self.assertEqual(approvals[-1]['request'],calls[-1])
+                self.assertEqual(len(calls),4)
+                self.assertEqual(len(approvals),4)
+                available[0]=True
+                def revoke(n,a):
+                    available[0]=False;return True
+                with patch('app.siwc_desktop_core.ensure_session',return_value=session), \
+                        patch('app.siwc_desktop_core.infer_once') as infer, \
+                        patch.object(app,'approve_dialog',side_effect=revoke), \
+                        patch('app.foundation_ui.messagebox.showerror'):
+                    rid=app.submit_policy_memory_request(scope=scope,prompt='explicit synthetic task',review_source=source)
+                    deadline=time.monotonic()+5
+                    while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                    root.update()
+                    infer.assert_not_called()
+                    run=app.store.read()['runs'][rid]
+                    self.assertEqual(run['requests'],0)
+                    self.assertEqual(run['state'],'needs_review')
+                app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
     def test_gui_send_stream_save_and_finite_completion(self):
         import tkinter as tk
         from app.foundation_ui import FoundationApp

@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "revision": 16,
-  "commit": "565c9008c857b584ce8fc14dfd016d0e605c5a10",
-  "notes": "Rev.16：CTL-001起動時報告・残存阻害要因を読取専用で表示。Windows125件成功・1件スキップ、Linux CI成功。実GUI未確認、研究ロック維持。",
+  "revision": 17,
+  "commit": "b266453b688844b3d63462a6c4fea9d377276548",
+  "notes": "Rev.17：GitHub対象保存・復元、更新時の21ファイルと私有保存状態のローカル照合、同一インストールへの結合、異常時自動再試行防止。Windows129件成功・1件スキップ、Linux成功。実機再起動・認証は未確認。",
   "files": {
-    "app/integrated_ui.py": "7b04c12e7c6fbfd01863b757b3deb643047a7a0651d24457a23481390f3184d7",
+    "app/integrated_ui.py": "1556556fe65068bb092b57c33566e4da52232eed6d69a20080791f43af461ff0",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "6cdba2c7e4ce798ffe9d8ba04161bbaa16df2f1df1a8c40d9be1dfc6bbbb0689",
@@ -21,7 +21,7 @@
     "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
     "app/foundation_python.py": "8ba1f1de6ec69060b6f88492286271d7ef8ce569e3477d1129454f36e9c04757",
     "app/foundation_runtime.py": "525560403bf55108e13617b1a76e84b45bc8138965f22df27ee83a317d98d8e8",
-    "app/foundation_interfaces.py": "1ad536b2e75baa82142522bfd965d20eb042eacfa39ab52e553e1f026d4531a7",
+    "app/foundation_interfaces.py": "612c717009aefd4e4b43b1312a092c613f567df234cffadb590c306e6ae89234",
     "app/foundation_ui.py": "0edc79492933e1e00b402e8dbd64e701becb7293c9eebe55b15f9ddef00c2be8",
     "dev_siwc_desktop.py": "dbadc9b866e2003d1e4007737d3214a535bcc128f73f09c2b6f94eb268e53e80",
     "dev_ai_collaboration_lab.py": "ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d"

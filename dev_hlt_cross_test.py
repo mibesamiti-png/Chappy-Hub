@@ -165,3 +165,95 @@ class CrossRepositoryTests(unittest.TestCase):
         # A duplicate submit cannot create a new run or a new model attempt.
         with self.assertRaises(ValueError):service.submit()
         self.assertEqual(len(calls),8)
+
+
+    def test_new_trial_after_uncertain_revoked_legacy_preserves_both_histories(self):
+        import time
+        from unittest.mock import patch
+        from app.hlt_local import BoundRun,digest,send_signed_stop,import_pairing_record
+        from app.foundation_runtime import Scheduler
+        from app import gpt_collaboration_provider as gpt
+        root=Path(os.environ["CHAPPY_HLT_LAB"]).resolve()
+        sys.path[:0]=[str(root/"operations"),str(root/"tests")]
+        import runner_hlt_desktop as ld
+        import runner_hlt_pairing as lp
+        import runner_synthetic_cycles as lc
+        import runner_hlt_journal as lj
+        import test_runner_zip_synthetic_cycles as labtest
+        f=labtest.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp();self.addCleanup(f.doCleanups)
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        base=Path(tmp.name).resolve()
+        payloads={}
+        class PairVault:
+            def __init__(self,path):self.path=path
+            def save(self,raw):self.path.write_bytes(b"protected artificial fixture");payloads[self.path]=raw
+            def load(self):return payloads[self.path]
+        def port():
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0));return sock.getsockname()[1]
+        now=lambda:101
+        queue=f.session["queue_record"]
+        def provision(first):
+            fn=ld.provision if first else ld.provision_next
+            return fn(base,f.s,queue,"artificial-token",now=100,approved=True,port=port(),vault_factory=PairVault)
+        def connect(path):
+            p=import_pairing_record(PairVault(path).load())
+            host,_=lp.restore_host(path.parent,PairVault,f.s,now=now,
+                execution_allowed=lambda _:True,context_allowed=lambda _:True,execution_lock=threading.Lock(),
+                cancel=threading.Event(),app_version="0.8.51")
+            return p,host
+        store=Store(Vault());store.change(lambda s:s.update(projects={"fixture":{"root":str(base)}}))
+        roles={stage:dict(provider="GPT",model="fixture-model") for stage in STAGES}
+        identity={"GPT":"d"*64}
+        def bind(p):
+            return SavedProjectBinding.provision(store,"fixture",p,issued=101,deadline=600,max_ticks=40,
+                max_decisions=10,tokens=30000,roles=roles,approved=True,provider_identity=identity)
+        oldpath=provision(True);oldp,oldhost=connect(oldpath);old=bind(oldp)
+        j,rt,dj=old.prepare(Control(),now=101)
+        with oldhost.listener(oldp.port) as server:
+            th=threading.Thread(target=server.serve_forever,daemon=True);th.start()
+            try:
+                c=Client(oldp,allowed=lambda _:True,record_intent=j.record_intent,record_receipt=j.record_receipt,now=now)
+                q=c.call("tick",{"response":None},seq=1)["request"]
+                # Reproduce previous release's malformed abstention without any provider call.
+                value=trading_lab_template(q);value["stop_condition"]="invalid explanation in abstention"
+                rejected=c.call("tick",{"response":dict(cycle=1,stage="PLAN",request_sha256=q["request_sha256"],payload=value)},seq=2)
+                self.assertEqual(rejected["state"],"NEEDS_REVIEW")
+                self.assertIsNotNone(j.pending());self.assertEqual(j.pending()["seq"],2)
+                old.revoke();self.assertEqual(send_signed_stop(old,now=now),"STOPPED")
+            finally:server.shutdown();th.join(timeout=5)
+        old_state=store.read()
+        old_bytes={p:p.read_bytes() for p in base.iterdir() if p.is_file()}
+        freshpath=provision(False);freshp,host=connect(freshpath);fresh=bind(freshp)
+        self.assertNotEqual(oldp.session_id,freshp.session_id)
+        self.assertEqual(ld.current_root(base),freshpath.parent)
+        scheduler=Scheduler();ledger=Ledger(Vault());calls=[]
+        def infer(_session,prompt,**kw):
+            self.assertIn("KNOWN engineering test",prompt)
+            context=json.loads(prompt.split("\n")[-1]);q={k:context[k] for k in ("cycle","stage","context")}
+            q["request_sha256"]=digest(q["context"]);calls.append(q["stage"])
+            return {"output":[{"type":"message","role":"assistant","content":[{"type":"output_text",
+                "text":json.dumps(f.answer({"request":q})["payload"])}]}],
+                "usage":{"input_tokens":7,"output_tokens":3}}
+        with host.listener(freshp.port) as server:
+            th=threading.Thread(target=server.serve_forever,daemon=True);th.start()
+            try:
+                svc=BoundRun(fresh,scheduler,ledger,threading.RLock(),vault=Vault(),
+                    catalog=[{"slug":"fixture-model"}],deepseek_key=None,current_identity=lambda _:identity,now=now)
+                with patch.object(gpt,"ensure_session",return_value=object()),\
+                     patch.object(gpt,"text_request",side_effect=lambda model,messages,catalog:messages[-1]["content"]),\
+                     patch.object(gpt,"infer_once",side_effect=infer):
+                    rid=svc.submit();end=time.monotonic()+15
+                    while rid in scheduler.jobs and time.monotonic()<end:time.sleep(.01)
+                self.assertNotIn(rid,scheduler.jobs)
+                self.assertEqual(store.read()["runs"][rid]["hlt_terminal"]["completed_cycles"],2)
+                self.assertEqual(len(calls),8);self.assertEqual(f.computations,1)
+            finally:server.shutdown();th.join(timeout=5)
+        self.assertEqual(old_bytes,{p:p.read_bytes() for p in old_bytes})
+        current=store.read()
+        for key in ("hlt_project_bindings","hlt_sessions","hlt_decisions","hlt_stop_observations"):
+            self.assertEqual(current[key][oldp.session_id],old_state[key][oldp.session_id])
+        self.assertEqual(current["runs"][rt.id],old_state["runs"][rt.id])
+        self.assertTrue(current["hlt_project_bindings"][oldp.session_id]["revoked"])
+        self.assertEqual(current["hlt_sessions"][oldp.session_id]["ticks"][1]["result"],None)

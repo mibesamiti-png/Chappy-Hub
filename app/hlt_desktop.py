@@ -159,7 +159,7 @@ class DesktopLink:
         rows=self.snapshot()
         if not rows:return '接続未設定。初回だけLab側で有限実行を承認し、暗号化された接続情報を選択してください。'
         return '\n\n'.join('状態: {state}\n通信: {ticks}/{max_ticks}  AI: {requests}/{max_decisions}'
-            '  トークン: {tokens}/{token_limit}\n人工サイクル: {cycles}/2  理由: {reason}'
+            '  API報告トークン: {tokens}/{token_limit}（Work総利用量ではありません）\n人工サイクル: {cycles}/2  理由: {reason}'
             '\n相手側の永続停止: {remote_stop}\n研究・2026: ロック中'.format(**r) for r in rows)
 
     def stop_all(self):
@@ -249,8 +249,9 @@ class DesktopLink:
                         and remote['max_ticks']==40,'HLT_REMOTE_AUTHORITY')
                     msg=('プロジェクト: '+state['projects'][project].get('name',project)+
                         '\n計画・改訂・評価: GPT '+gm+'\n批評・再評価: DeepSeek '+dm+
+                        '\n既知の人工課題（4分・6分セッションの5分足境界比較）を計画・批評・計算・評価します。新規研究テーマ探索ではありません。'
                         '\n固定人工contextのみを上記AIへ送信します。過去の会話・私有成果・市場・2026は送信しません。'
-                        '\n相手側期限まで最大30分、40通信、AI判断10回、報告トークン30,000。DeepSeekは有料APIです。'
+                        '\n相手側期限まで最大30分、40変異要求、AI判断10回、API報告トークン30,000。Work総利用量・実請求額の上限ではありません。DeepSeekは有料APIです。'
                         '\n途中の個別操作なし。停止で永続取消します。この範囲を許可しますか？')
                     if not messagebox.askyesno('初回のAI送信・有限予算の承認',msg,parent=d):return
                     h.require(self._identity(roles)==identity,'HLT_PROVIDER_IDENTITY')

@@ -18,8 +18,8 @@ from app.collaboration_chats import LabChats
 from app.siwc_desktop_core import account_key
 from app.siwc_login import Session
 
-def run(vault,keyvault,ledger,archive,chats,oldvault):
-    root=tk.Tk();root.title("Chappy Hub - AI共同開発 Lab");root.geometry("1180x760");root.minsize(880,600)
+def run(vault,keyvault,ledger,archive,chats,oldvault,*,parent=None):
+    root=tk.Toplevel(parent) if parent is not None else tk.Tk();root.title("Chappy Hub - AI共同開発 Lab");root.geometry("1180x760");root.minsize(880,600)
     style=ttk.Style(root);style.configure('Title.TLabel',font=('Yu Gothic UI',14,'bold'));style.configure('TButton',padding=(8,4))
     events=queue.Queue();stop=threading.Event();busy=False;catalog=[];cid=None;ids=[]
     top=ttk.Frame(root,padding=(12,8));top.pack(fill='x')
@@ -312,7 +312,7 @@ def run(vault,keyvault,ledger,archive,chats,oldvault):
     controls=[sessions,newbutton,renamebutton,importbutton,copybutton,rounds,gptrole,dsrole,archivecheck,usagebutton,archivebutton,key,pastebutton,savebutton,forgetbutton,loadbutton,dsmodel,effort,gptmodel,mode,prompt,sendbutton,balbutton]
     combos=(dsmodel,effort,gptmodel,mode,rounds)
     def poll():
-        nonlocal busy,catalog
+        nonlocal busy,catalog,timer
         try:
             while True:
                 kind,value=events.get_nowait()
@@ -340,14 +340,16 @@ def run(vault,keyvault,ledger,archive,chats,oldvault):
                     if not status.get().startswith("エラー"):status.set("待機中")
                     for w in controls:w.configure(state="readonly" if w in combos else "normal")
         except queue.Empty:pass
-        root.after(100,poll)
+        timer=root.after(100,poll)
     def close():
         if busy:stop.set();messagebox.showinfo("停止","通信終了後に閉じてください")
         else:
             try:save_draft()
             except Exception as e:messagebox.showerror("保存",type(e).__name__);return
-            root.destroy()
-    root.protocol("WM_DELETE_WINDOW",close);root.after(100,poll);root.mainloop()
+            root.after_cancel(timer);root.destroy()
+    root.protocol("WM_DELETE_WINDOW",close);timer=root.after(100,poll)
+    if parent is None:root.mainloop()
+    else:parent.wait_window(root)
 
 def main():
     import msvcrt

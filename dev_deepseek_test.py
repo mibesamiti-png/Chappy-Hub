@@ -158,3 +158,16 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(b.list()[cid]["messages"]),3)
         b.rename(cid,"renamed")
         self.assertEqual(LabChats(v).list()[cid]["name"],"renamed")
+
+
+    def test_integrated_package(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from zipfile import ZipFile
+        from build_integrated_package import build
+        with TemporaryDirectory() as d:
+            p=Path(d)/"candidate.zip";build(p)
+            with ZipFile(p) as z:
+                self.assertIn("hub_integrated.py",z.namelist())
+                self.assertIn("app/integrated_ui.py",z.namelist())
+                self.assertFalse(any(n.endswith(".dpapi") for n in z.namelist()))

@@ -35,6 +35,42 @@ class FoundationTests(unittest.TestCase):
         self.pid=register_project(self.store,self.root,'fixture')
         self.w=Workspace(self.root,self.store,self.pid)
 
+
+    def test_policy_memory_owner_and_inferred_are_separate(self):
+        from app.foundation_store import LocalPolicy
+        self.store.change(lambda s:s.setdefault("books",{}).update({"account":{},"other":{}}))
+        p=LocalPolicy(self.store,"account",self.pid)
+        key="development_priority"
+        owner=p.record_owner_selection(key,"COMPLETE_FIRST",expected_revision=None)
+        inferred=p.record_inferred_suggestion(key,"EXPLORE_FIRST",expected_revision=None)
+        self.assertNotEqual(owner,inferred)
+        before=self.store.read()
+        rows=LocalPolicy(Store(self.vault),"account",self.pid).inspect()
+        self.assertEqual({x["history"][-1]["origin"]:x["history"][-1]["value"] for x in rows},
+                         {"OWNER_SELECTION":"COMPLETE_FIRST","INFERRED_SUGGESTION":"EXPLORE_FIRST"})
+        self.assertTrue(all(x["authority"]=="NOT_ESTABLISHED" and x["external_egress"]=="NOT_AUTHORIZED" for x in rows))
+        self.assertEqual(before,self.store.read())
+        self.assertEqual(LocalPolicy(self.store,"other",self.pid).inspect(),[])
+        with self.assertRaisesRegex(ProtocolError,"POLICY_SCOPE"):
+            LocalPolicy(self.store,"missing",self.pid).inspect()
+        with self.assertRaisesRegex(ProtocolError,"POLICY_SCOPE"):
+            LocalPolicy(self.store,"account","missing").inspect()
+        with self.assertRaisesRegex(ProtocolError,"POLICY_STALE"):
+            p.record_owner_selection(key,"EXPLORE_FIRST",expected_revision=inferred)
+        with self.assertRaisesRegex(ProtocolError,"POLICY_VALUE"):
+            p.record_owner_selection("permissions","ALLOW",expected_revision=None)
+        disabled=p.disable(key,"OWNER_SELECTION",expected_revision=owner)
+        with self.assertRaisesRegex(ProtocolError,"POLICY_STALE"):
+            p.record_owner_selection(key,"COMPLETE_FIRST",expected_revision=owner)
+        changed=p.record_owner_selection(key,"EXPLORE_FIRST",expected_revision=disabled)
+        self.assertEqual(p.record_owner_selection(key,"EXPLORE_FIRST",expected_revision=changed),changed)
+        rows=p.inspect()
+        self.assertEqual([x["status"] for x in rows[0]["history"]],["ACTIVE","DISABLED","ACTIVE"])
+        self.assertEqual(len(rows[1]["history"]),1)
+        self.store.change(lambda s:s["local_policy_v1"]["account"][self.pid]["OWNER_SELECTION:"+key][0].update(value="EXPLORE_FIRST"))
+        with self.assertRaisesRegex(ProtocolError,"POLICY_HISTORY"):
+            p.inspect()
+
     def test_unchanged_draft_skips_encryption_write_and_preserves_other_state(self):
         with patch.object(self.vault,'save',wraps=self.vault.save) as save:
             self.assertTrue(self.store.save_draft('account','chat','first'))

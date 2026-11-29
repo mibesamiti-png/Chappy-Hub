@@ -50,6 +50,7 @@ class Runtime:
                    'phase':'checkpoint','last_answer':'','error':'','log':[], 'day':datetime.now(timezone.utc).astimezone().date().isoformat()}
         if run_id:
             self.data=store.read()['runs'][run_id]
+            if self.data.get('memory_policy_only'):raise ProtocolError('MEMORY_POLICY_NO_RESUME')
             if self.data['state'] not in ('stopped','paused','interrupted'):raise ProtocolError('この実行は再開できません')
             if self.data['phase']!='checkpoint':raise ProtocolError('処理結果が不確定です。ファイルと履歴を確認し、新規実行してください')
             self.budget=Budget(**self.data['budget'])

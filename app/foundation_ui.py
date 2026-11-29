@@ -337,7 +337,7 @@ class FoundationApp(BaseApp):
             rid=simpledialog.askstring('再開','再開する実行ID。未確定の通信・ツール操作は再送しません。',parent=d)
             runs=self.store.read().get('runs',{})
             if rid in runs:
-                if runs[rid].get('provider') in ('Debug','Joint','DeepSeek','Batch'):
+                if runs[rid].get('memory_policy_only') or runs[rid].get('provider') in ('Debug','Joint','DeepSeek','Batch'):
                     raise ProtocolError('この実行の自動再開は未対応です。保存済み成果を確認してください')
                 self.cid=runs[rid]['conversation'];self.book.select(self.cid);self.reload_sessions()
                 self.prompt.delete('1.0','end');self.prompt.insert('1.0',runs[rid].get('prompt','続けてください'))
@@ -411,6 +411,71 @@ class FoundationApp(BaseApp):
         ttk.Button(d,text='長期メモリ',command=lambda:self.safe(knowledge_view)).pack(side='left')
         ttk.Button(d,text='記憶管理',command=lambda:self.safe(self.memory_manager_dialog)).pack(side='left')
 
+
+
+    def submit_policy_memory_request(self, *, scope, prompt):
+        """Explicit one-shot text request; answer stays in local run history."""
+        from copy import deepcopy
+        from app.foundation_store import owner_policy_packet
+        from app.foundation_projects import validate_root
+        if (self.busy or self.scheduler.jobs or self.scheduler.updating or getattr(self,'lab_open',False)
+                or not self.book or self.book.key!=scope['account'] or self.cid!=scope['conversation']):
+            raise ProtocolError('実行中または会話が変更されました')
+        if type(prompt) is not str or not prompt.strip() or len(prompt)>30000:
+            raise ProtocolError('作業指示を入力してください')
+        scope=deepcopy(scope);cid=scope['conversation'];pid=scope['project']
+        state=self.store.read()
+        settings=state['books'][scope['account']][cid]['settings']
+        provider=settings.get('provider','GPT')
+        if provider not in ('GPT','DeepSeek'):raise ProtocolError('GPTまたはDeepSeekの会話を選択してください')
+        owner_policy_packet(self.store,provider=provider,**scope)
+        root=str(validate_root(state['projects'][pid]['root']))
+        catalog=list(self.catalog)
+        client=None
+        if provider=='GPT':
+            index=self.model.current()
+            if not 0<=index<len(catalog):raise ProtocolError('GPTモデルを選択してください')
+            model=catalog[index]['slug']
+        else:
+            from app.deepseek_provider import DeepSeekClient,MODELS
+            if not getattr(self,'deepseek_key',None) or not getattr(self,'ledger',None):
+                raise ProtocolError('DeepSeek接続設定を確認してください')
+            model=self.dsmodel.get()
+            if model not in MODELS:raise ProtocolError('DeepSeekモデルを選択してください')
+            client=DeepSeekClient(self.deepseek_key)
+        budget=Budget(**settings.get('budget',{}));budget.validate()
+        budget.turns=1;budget.requests=1;budget.early_done=False
+        budget.objective_path='';budget.objective_sha256='';budget.end_text=''
+        control=Control()
+        runtime=Runtime(self.store,cid,pid,budget,control,lambda k,v:self.events.put((k,v)))
+        runtime.data.update(provider=provider,model=model,prompt=prompt,memory_policy_only=True,
+                            memory_policy_scope=scope)
+        runtime.save()
+        def approved(detail):
+            event=threading.Event();answer=[]
+            self.events.put(('approval',('方針記憶 / '+provider,{'provider':provider,'model':model,
+                'paid':provider=='DeepSeek','maximum_requests':1,'budget':asdict(budget),
+                'request':detail},event,answer,control)))
+            while not event.wait(.1):
+                if control.stop.is_set():return False
+            return bool(answer and answer[0]) and not control.stop.is_set()
+        def execute(current,r):
+            # Do not include conversation history, project instructions, files
+            # or local evidence. Both adapters validate scope again at dispatch.
+            if provider=='GPT':
+                return asyncio.run(live_turn(self.vault,[],current,model,catalog,None,
+                    lambda *_:False,control.stop.is_set,before_request=r.before_request,
+                    on_response=r.on_response,approve_request=approved,
+                    memory_scope=scope,memory_runtime=r))
+            from app.deepseek_provider import owner_policy_turn
+            return asyncio.run(owner_policy_turn(client,self.vault,r,self.ledger,self.ledger_lock,
+                scope=scope,current_key=lambda:self.deepseek_key,history=[],prompt=current,model=model,
+                approve_request=approved,stopped=control.stop.is_set))
+        # No commit into ordinary chat history: subsequent requests cannot
+        # silently retransmit the memory-assisted answer.
+        self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,lambda *_:None,
+                                                           objective=lambda:True),root)
+        return runtime.id
 
     def memory_manager_dialog(self):
         """Optional local management. No polling, egress or execution control."""
@@ -489,6 +554,23 @@ class FoundationApp(BaseApp):
         bar=ttk.Frame(pf);bar.pack(fill='x')
         for label,cmd in [('ユーザー方針を保存',set_owner),('選択を無効化',disable_policy),('表示更新',refresh_policy)]:
             ttk.Button(bar,text=label,command=lambda cmd=cmd:self.safe(cmd)).pack(side='left')
+        def send_selected_policy():
+            editable();selection=table.selection()
+            if not selection:raise ProtocolError('送信候補のユーザー方針を選択してください')
+            revisions={}
+            for iid in selection:
+                row=prows[iid]['history'][-1]
+                if row['origin']!='OWNER_SELECTION' or row['status']!='ACTIVE':
+                    raise ProtocolError('有効なユーザー方針のみ選択できます')
+                revisions[row['key']]=row['sha256']
+            prompt=simpledialog.askstring('方針を使う単発AI回答',
+                '新しい作業指示を入力してください。会話履歴・ファイル・失敗記録は送信しません。\n回答は実行状況に保存します。',parent=w)
+            if not prompt:return
+            editable()
+            rid=self.submit_policy_memory_request(scope={'account':account,'project':project,
+                'conversation':cid,'revisions':revisions},prompt=prompt)
+            messagebox.showinfo('実行登録','送信内容の確認後、最大1回実行します。実行ID：'+rid,parent=w)
+        ttk.Button(bar,text='選択方針で単発AI回答',command=lambda:self.safe(send_selected_policy)).pack(side='left')
         flist=ttk.Treeview(ff,columns=('field','wrong','actual','unit','verification'),show='headings',height=8)
         for col,label,width in [('field','項目',180),('wrong','誤答',70),('actual','実測',70),('unit','単位',110),('verification','証拠状態',240)]:
             flist.heading(col,text=label);flist.column(col,width=width)

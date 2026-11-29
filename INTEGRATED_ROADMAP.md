@@ -103,3 +103,16 @@ Rev.22配信：固定実装 f72d0f03808511eee2607c9bf6e4ddfcf105b9da / CI 462392
 
 ## HLT本体組込候補（2026-11-29 JST）
 H01〜H12は実装/CI 9/12（75%）、限定実機2/12のまま。HLT_DESKTOP_ACCEPTANCE.mdとHLT_ROADMAP.mdで連携の設計・組込・CI・配信・実機を別管理する。既存Store/Scheduler/Runtime/認証/モデル/利用量とGUIへ結線し、旧Rev.22更新器の対象一覧を維持した同梱方式を採用。新規実行許可・AI送信承認は付与していない。D3/CTL-001は独立して未解決、実機受入をCIで代用しない。
+
+## Final integration delivery gate (2026-11-29 JST)
+This section supersedes candidate/pending descriptions below.
+- Hub PR11 merged to the existing integrated channel. Payload source d90922177b4e71e23bf1c95cef3ba75f6832f52e has exactly the tested 64dd9f6c24367d69f25a7931654849d78a627800 tree. HLT CI46246249825 and foundation CI46246254311 succeeded.
+- Lab PR79 merged and signed at 175fee5d6e79379161147549e573a7634eccbabe, author mibesamiti-png, verified signature, tree exactly equal to tested 02118e9bfb8342202477559edf1b043312613ae6. v0.8.50 is in the existing signed source channel. CI46246245452 succeeded on Windows/Linux.
+- Windows CI: Hub integrated validation 139 PASS / 1 Docker skip; HLT unit/desktop 25 tests (24 PASS plus DPAPI separately exercised); two cross-repository scenarios PASS, including actual BoundRun/Scheduler, 2 cycles/18 ticks/8 fixture decisions/1 fixed calculation. Real DPAPI primitive -> Hub unprotect/strict pairing test PASS. Linux integrated 135 PASS / 5 platform/isolation skips; HLT and both cross scenarios PASS.
+- Lab CI: 301 runner ZIP tests, 6 artificial Parquet tests, 11 selection/OHLCV tests and 3 real Tk layout/full packaged startup tests per OS, all successful. This is CI acceptance, not an installed user-PC run.
+- Hub Rev.23 publication retains the deployed 21-file update contract, pins the above immutable payload and SHA256 values, and includes reviewed HLT code in existing delivered integrated_ui.py. No old channel or authentication settings changed.
+- Existing PC evidence refreshed read-only: saved v0.8.49 startup reports have selected DB / pilot receipts / 4 completed IDs PASS, original registry / exact protocol revisions / independent agent UNVERIFIED. Base SQLite/NumPy/pandas PASS and PyArrow/exchange_calendars NOT_INSTALLED; dedicated Parquet/calendar/artificial pipeline remain RECORDED_PASS. These are saved evidence, not new scientific execution or proof of original Work identity.
+- Installed initial grant/pairing/egress setup, latest update/restart restoration, actual GPT/DeepSeek decisions, installed 2-cycle execution and UX-01 acceptance remain OPEN. Routine user requests in this Work: 0. No new grant, real AI request, private research disclosure, PR47 command/plan, market/2026 access or schedule.
+- Three roadmap states remain separate: Hub 9/12 implementation/CI (75%) and 2/12 limited PC evidence; HLT 2/8 design acceptance, 0/8 installed acceptance (implementation reference 62.5%); Lab D0 closed and other required D gates partial, D3/CTL-001 BLOCKED, D6 locked.
+Next: verify automatic installed application update without owner relay; initial finite execution and exact AI/egress consent must be explicitly approved before live acceptance. Do not rerun completed scientific work or treat CI as installed proof.
+

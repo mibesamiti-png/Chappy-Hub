@@ -962,3 +962,67 @@ class ReadableDetailsTests(unittest.TestCase):
         self.assertIn(code,readable_details({"content":code}))
         self.assertIn('{"x":1,"x":2}',readable_details({"details":'{"x":1,"x":2}'}))
         self.assertIn("実行状態：completed",readable_message('{"run_id":"a","state":"completed","results":[]}'))
+
+
+class DevelopmentBatchTests(unittest.TestCase):
+    def test_v2_edit_and_independent_objective(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.ai_collaboration import validate_batch_plan,validate_development_inputs,DevelopmentBatchTools,measure_development_objective
+        from app.siwc_protocol import ProtocolError
+        sha=lambda s:hashlib.sha256(s.encode()).hexdigest()
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();ws=Workspace(root,Store(Vault()),"p")
+            (root/"out.py").write_bytes(b"print(0)");(root/"input.txt").write_bytes(b"hello")
+            j={"id":"one","task":"edit","objective_path":"out.py","read_files":[{"path":"input.txt","sha256":sha("hello")}],
+                "before_sha256":sha("print(0)"),"objective":{"kind":"python_stdout","stdout":"6\n"}}
+            plan={"schema":"chappy-jobs-v2","id":"v2","jobs":[j]}
+            self.assertEqual(validate_batch_plan(json.dumps(plan)),plan);validate_development_inputs(ws,j)
+            events=[];tools=DevelopmentBatchTools(LocalTools(ws,{"send_files":True,"write":True}),j,1,[],lambda:None,events)
+            def call(name,args):return tools.execute({"name":name,"call_id":"x","arguments":json.dumps(args)},lambda *_:False)
+            call("local_read",{"path":"input.txt"})
+            with self.assertRaises(ProtocolError):call("local_write",{"path":"input.txt","content":"bad"})
+            call("local_write",{"path":"out.py","content":"print(6)"})
+            with self.assertRaises(ProtocolError):call("local_write",{"path":"out.py","content":"print(7)"})
+            self.assertFalse(measure_development_objective(ws,j)["passed"])
+            result=measure_development_objective(ws,j,execute_python=lambda s:{"source_sha256":sha(s),"reason":"exit","exit_code":0,"stdout":"6\n"})
+            self.assertTrue(result["passed"]);self.assertTrue(result["code_executed"])
+            self.assertFalse(measure_development_objective(ws,j,execute_python=lambda s:{"source_sha256":sha(s),"reason":"exit","exit_code":1,"stdout":"6\n"})["passed"])
+            j=dict(j,objective={"kind":"python_syntax"})
+            result=measure_development_objective(ws,j);self.assertTrue(result["passed"]);self.assertFalse(result["code_executed"])
+            (root/"out.py").write_bytes(b"def (")
+            self.assertFalse(measure_development_objective(ws,j)["passed"])
+    def test_boundary_resume_does_not_repeat_completed_job(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace
+        from app.foundation_runtime import Runtime,Budget,Control
+        from app.ai_collaboration import Participant,run_job_batch,measure_development_objective,validate_batch_resume
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();store=Store(Vault());ws=Workspace(root,store,"p")
+            jobs=[{"id":x,"task":x,"objective_path":x+".json","read_files":[],"before_sha256":None,"objective":{"kind":"json_equals","value":{"result":x}}} for x in ("one","two")]
+            plan={"schema":"chappy-jobs-v2","id":"test","jobs":jobs};budget=Budget(turns=6,requests=24,tools=20,early_done=False,interval=0)
+            rt=Runtime(store,"batch","p",budget,Control());seen=[]
+            async def agent(history,prompt,model,**kw):
+                job=rt.data["batch_job"];stage=rt.data["batch_stage"];seen.append((job,stage))
+                rt.before_request();rt.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+                if stage==1:ws.write(job+".json",json.dumps({"result":job}),lambda *_:True)
+                return "fixture"
+            agents=[Participant("GPT","g",agent),Participant("DeepSeek","d",agent)]
+            def run(**kw):return run_job_batch(rt,plan,ws,agents,approve=lambda *_:True,measure=lambda j:measure_development_objective(ws,j),**kw)
+            self.assertEqual(run(stop_at_boundary=lambda:True)["completed"],1)
+            self.assertEqual(rt.data["state"],"stopped");self.assertEqual(validate_batch_resume(rt.data,plan,ws),1)
+            old=rt;rt=Runtime(store,"batch","p",budget,Control(),run_id=old.id)
+            self.assertEqual(run(resume=True)["completed"],2)
+            self.assertEqual(seen,[(x,i) for x in ("one","two") for i in range(3)])
+            self.assertEqual(rt.data["requests"],6)
+            (root/"one.json").write_text("changed")
+            with self.assertRaises(ProtocolError):validate_batch_resume(old.data,plan,ws)

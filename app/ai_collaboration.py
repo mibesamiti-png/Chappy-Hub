@@ -177,23 +177,55 @@ def validate_batch_plan(text):
     try:
         if not isinstance(text,str) or len(text.encode("utf-8"))>16384:raise ValueError()
         d=json.loads(text,object_pairs_hook=unique)
-        if not isinstance(d,dict) or set(d)!={"schema","id","jobs"} or d["schema"]!="chappy-jobs-v1":raise ValueError()
+        if not isinstance(d,dict) or set(d)!={"schema","id","jobs"} or d["schema"] not in ("chappy-jobs-v1","chappy-jobs-v2"):raise ValueError()
+        v2=d["schema"]=="chappy-jobs-v2"
         if not isinstance(d["id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",d["id"]):raise ValueError()
         jobs=d["jobs"]
         if not isinstance(jobs,list) or not 1<=len(jobs)<=5:raise ValueError()
         ids=set()
         for j in jobs:
-            if not isinstance(j,dict) or set(j)!={"id","task","objective_path","objective_sha256"}:raise ValueError()
+            keys={"id","task","objective_path"}|({"read_files","before_sha256","objective"} if v2 else {"objective_sha256"})
+            if not isinstance(j,dict) or set(j)!=keys:raise ValueError()
             if not isinstance(j["id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",j["id"]) or j["id"] in ids:raise ValueError()
             ids.add(j["id"])
             if not isinstance(j["task"],str) or not j["task"].strip() or len(j["task"])>8000:raise ValueError()
             path=j["objective_path"]
             if (not isinstance(path,str) or not path or len(path)>240 or "\\" in path or ":" in path or
                 any(x in ("",".","..") for x in path.split("/"))):raise ValueError()
-            if not isinstance(j["objective_sha256"],str) or not re.fullmatch(r"[0-9a-f]{64}",j["objective_sha256"]):raise ValueError()
+            if not v2:
+                if not isinstance(j["objective_sha256"],str) or not re.fullmatch(r"[0-9a-f]{64}",j["objective_sha256"]):raise ValueError()
+            else:
+                def digest(x):return isinstance(x,str) and bool(re.fullmatch(r"[0-9a-f]{64}",x))
+                def valid_path(p):
+                    return isinstance(p,str) and 0<len(p)<=240 and not any(x in ("",".","..") or x.startswith(".") for x in p.split("/")) and not any(x in p for x in ("\\",":","\x00"))
+                if not valid_path(path) or j["before_sha256"] is not None and not digest(j["before_sha256"]):raise ValueError()
+                reads=j["read_files"]
+                if not isinstance(reads,list) or len(reads)>8:raise ValueError()
+                for entry in reads:
+                    if not isinstance(entry,dict) or set(entry)!={"path","sha256"} or not valid_path(entry["path"]) or not digest(entry["sha256"]):raise ValueError()
+                if len({x["path"].casefold() for x in reads})!=len(reads):raise ValueError()
+                obj=j["objective"]
+                if not isinstance(obj,dict):raise ValueError()
+                kind=obj.get("kind")
+                if kind=="sha256":
+                    if set(obj)!={"kind","sha256"} or not digest(obj["sha256"]):raise ValueError()
+                elif kind=="json_equals":
+                    if set(obj)!={"kind","value"} or not isinstance(obj["value"],(dict,list)) or len(json.dumps(obj["value"],ensure_ascii=False))>4000:raise ValueError()
+                elif kind=="python_syntax":
+                    if set(obj)!={"kind"} or not path.endswith(".py"):raise ValueError()
+                elif kind=="python_stdout":
+                    if set(obj)!={"kind","stdout"} or not path.endswith(".py") or not isinstance(obj["stdout"],str) or len(obj["stdout"])>4000:raise ValueError()
+                else:raise ValueError()
+        if v2:
+            targets=[j["objective_path"].casefold() for j in jobs]
+            if len(set(targets))!=len(targets):raise ValueError()
+            # Inputs are immutable pre-existing files; earlier generated outputs
+            # are separately granted through measured result hashes.
+            if any(x["path"].casefold() in targets and x["path"]!=j["objective_path"]
+                   for j in jobs for x in j["read_files"]):raise ValueError()
         return d
     except (ValueError,TypeError,KeyError,UnicodeError):
-        raise ProtocolError("chappy-jobs-v1 指示書の形式が不正です") from None
+        raise ProtocolError("chappy-jobs-v1/v2 指示書の形式が不正です") from None
 
 def batch_objective(workspace,job):
     import hashlib
@@ -205,7 +237,7 @@ def batch_objective(workspace,job):
             return hashlib.sha256(path.read_bytes()).hexdigest()==job["objective_sha256"]
     except (OSError,ProtocolError):return False
 
-def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:None):
+def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:None,measure=None,stop_at_boundary=lambda:False,resume=False):
     """One finite shared budget, three roles per job, stop on unverified objective.
     Existing files and model claims cannot establish success by themselves."""
     import asyncio
@@ -213,22 +245,32 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
     plan=validate_batch_plan(json.dumps(plan,ensure_ascii=False))
     jobs=plan["jobs"]
     if (runtime.budget.turns!=3*len(jobs) or runtime.budget.early_done or runtime.budget.end_text or
-        runtime.budget.objective_path or runtime.data["turns"] or runtime.data.get("batch_records") or
-        [p.name for p in participants]!=["GPT","DeepSeek"]):
+        runtime.budget.objective_path or [p.name for p in participants]!=["GPT","DeepSeek"]):
         raise ProtocolError("ジョブ列設定が不正です")
+    v2=plan["schema"]=="chappy-jobs-v2"
+    if v2 and measure is None:raise ProtocolError("v2測定器が必要です")
+    if resume:
+        validate_batch_resume(runtime.data,plan,workspace)
+        records=list(runtime.data["batch_records"]);results=list(runtime.data["batch_results"])
+    else:
+        if runtime.data["turns"] or runtime.data.get("batch_records"):raise ProtocolError("新規ジョブの状態が不正です")
+        records=[];results=[]
     for j in jobs:workspace.path(j["objective_path"])
-    records=[];results=[];pending=[]
-    runtime.data.update(provider="Batch",batch_plan=plan,batch_records=[],batch_results=[],batch_stage=0)
+    pending=[]
+    runtime.data.update(provider="Batch",batch_plan=plan,batch_records=records,batch_results=results,batch_stage=0)
     runtime.save()
     def execute(_prompt,r):
         i=r.data["turns"];idx,stage=divmod(i,3);job=jobs[idx]
         if stage==0:
-            if batch_objective(workspace,job):
+            if v2:validate_development_inputs(workspace,job)
+            elif batch_objective(workspace,job):
                 raise ProtocolError("開始前に完了条件が成立しています。既存成果の自動成功扱いはしません: "+job["id"])
         r.data["batch_stage"]=stage;r.data["batch_job"]=job["id"];r.save()
         agent=participants[stage%2]
         prior=[x for x in records if x["job"]==job["id"]]
-        task=job["task"]+"\n完了条件: "+job["objective_path"]+" の生バイトSHA256が "+job["objective_sha256"]+" と一致。"
+        task=job["task"]+"\n完了条件: "+job["objective_path"]+" / "+(json.dumps(job["objective"],ensure_ascii=False) if v2 else "生バイトSHA256 "+job["objective_sha256"])
+        if v2:
+            task+="\n許可された入力ファイル："+json.dumps([x["path"] for x in job["read_files"]]+[x["objective_path"] for x in results],ensure_ascii=False)+"。実装担当は指定成果ファイルだけを変更。構文・内容・実行の判定はホスト側が行います。"
         role,prompt=collaboration_prompt(task,prior,agent,stage,3,"development",{})
         if len(prompt)>30000:raise ProtocolError("ジョブのコンテキスト上限です")
         r.check()
@@ -244,11 +286,18 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
         runtime.data["batch_records"]=[dict(x) for x in records]
         if record["stage"]==2:
             job=jobs[len(results)]
-            ok=batch_objective(workspace,job)
-            results.append({"id":job["id"],"status":"PASS" if ok else "NOT_VERIFIED",
-                            "objective_path":job["objective_path"],"objective_sha256":job["objective_sha256"]})
+            if v2:
+                runtime.check()
+                evidence=measure(job)
+                ok=evidence.get("passed") is True and not runtime.data["usage_missing"]
+                results.append({"id":job["id"],"status":"PASS" if ok else "NOT_VERIFIED",
+                                "objective_path":job["objective_path"],"measured_sha256":evidence.get("sha256"),"evidence":evidence})
+            else:
+                ok=batch_objective(workspace,job)
+                results.append({"id":job["id"],"status":"PASS" if ok else "NOT_VERIFIED",
+                                "objective_path":job["objective_path"],"objective_sha256":job["objective_sha256"]})
             runtime.data["batch_results"]=[dict(x) for x in results]
-            if not ok:runtime.control.stop.set()
+            if not ok or (len(results)<len(jobs) and stop_at_boundary()):runtime.control.stop.set()
         runtime.save();notify(dict(record))
     runtime.run(plan["id"],execute,commit,objective=lambda:len(results)==len(jobs) and all(x["status"]=="PASS" for x in results))
     return {"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],"results":results,
@@ -303,4 +352,134 @@ class ScopedBatchTools:
                         and not w.path(path).exists())
             result=self.local.execute(call,allowed)
             self.events.append({"job":self.job["id"],"stage":self.stage,"tool":name,"path":path})
+            return result
+
+
+def batch_file_digest(workspace,path):
+    import hashlib
+    from app.siwc_protocol import ProtocolError
+    with workspace.lock:
+        p=workspace.path(path)
+        if not p.exists():return None
+        if not p.is_file() or p.stat().st_size>65536:raise ProtocolError("v2ファイルは64KiB以下の通常ファイルに限定します")
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+def validate_development_inputs(workspace,job):
+    from app.siwc_protocol import ProtocolError
+    target=workspace.path(job["objective_path"])
+    if not target.parent.is_dir() or batch_file_digest(workspace,job["objective_path"])!=job["before_sha256"]:
+        raise ProtocolError("編集前のファイル状態が指示書と異なります: "+job["objective_path"])
+    for row in job["read_files"]:
+        if batch_file_digest(workspace,row["path"])!=row["sha256"]:
+            raise ProtocolError("入力ファイルのSHA256が異なります: "+row["path"])
+
+def validate_batch_resume(data,plan,workspace):
+    from app.siwc_protocol import ProtocolError
+    n=data.get("turns",0);results=data.get("batch_results",[]);records=data.get("batch_records",[])
+    jobs=plan["jobs"]
+    if (plan["schema"]!="chappy-jobs-v2" or data.get("batch_plan")!=plan or
+        data.get("state") not in ("stopped","interrupted") or data.get("phase")!="checkpoint" or
+        type(n)is not int or n<=0 or n%3 or n>=3*len(jobs) or len(results)!=n//3 or len(records)!=n or data.get("usage_missing")):
+        raise ProtocolError("安全なジョブ境界ではないため再開できません")
+    for index,result in enumerate(results):
+        job=jobs[index]
+        if (result.get("id")!=job["id"] or result.get("status")!="PASS" or result.get("objective_path")!=job["objective_path"] or
+            not result.get("measured_sha256") or batch_file_digest(workspace,job["objective_path"])!=result["measured_sha256"]):
+            raise ProtocolError("完了済み成果が変更されています")
+        if [(x.get("job"),x.get("stage"),x.get("participant")) for x in records[3*index:3*index+3]]!=[(job["id"],0,"GPT"),(job["id"],1,"DeepSeek"),(job["id"],2,"GPT")]:
+            raise ProtocolError("保存済み工程が一致しません")
+    for job in jobs[n//3:]:validate_development_inputs(workspace,job)
+    return n//3
+
+def measure_development_objective(workspace,job,*,execute_python=None):
+    """Independent observation of actual bytes. Syntax is not a functional test.
+    Only the explicitly supplied qualified isolation runner may execute Python."""
+    import hashlib
+    from app.siwc_protocol import ProtocolError
+    path=job["objective_path"];obj=job["objective"];kind=obj["kind"]
+    out={"kind":kind,"passed":False,"sha256":None,"code_executed":False}
+    try:
+        with workspace.lock:
+            p=workspace.path(path)
+            digest=batch_file_digest(workspace,path)
+            if digest is None:return out
+            raw=p.read_bytes()
+            if len(raw)>65536 or hashlib.sha256(raw).hexdigest()!=digest:return out
+        out["sha256"]=digest
+        if digest==job["before_sha256"]:return out
+        if kind=="sha256":out["passed"]=digest==obj["sha256"]
+        elif kind=="json_equals":
+            def unique(pairs):
+                d=dict(pairs)
+                if len(d)!=len(pairs):raise ValueError()
+                return d
+            def reject_constant(_):raise ValueError()
+            actual=json.loads(raw.decode("utf-8"),object_pairs_hook=unique,parse_constant=reject_constant)
+            out["passed"]=json.dumps(actual,sort_keys=True,ensure_ascii=False,allow_nan=False)==json.dumps(obj["value"],sort_keys=True,ensure_ascii=False,allow_nan=False)
+        elif kind=="python_syntax":
+            # Compile without executing the code object.
+            compile(raw.decode("utf-8"),"<batch-source>","exec",dont_inherit=True)
+            out["passed"]=True
+        elif kind=="python_stdout":
+            if execute_python is None:raise ProtocolError("隔離実行が未承認です")
+            result=execute_python(raw.decode("utf-8"))
+            out.update(code_executed=True,exit_code=result.get("exit_code"),reason=result.get("reason"))
+            out["passed"]=(result.get("source_sha256")==digest and result.get("reason")=="exit" and
+                           type(result.get("exit_code")) is int and result["exit_code"]==0 and result.get("stdout")==obj["stdout"])
+        # Never certify a changed-on-disk file.
+        out["passed"]=bool(out["passed"] and batch_file_digest(workspace,path)==digest)
+    except (OSError,ValueError,UnicodeError,SyntaxError,RecursionError,ProtocolError) as e:
+        out["passed"]=False;out["error"]=type(e).__name__
+    return out
+
+class DevelopmentBatchTools:
+    """v2 explicit per-file grant; no arbitrary reads, shell, mkdir or GitHub."""
+    def __init__(self,local,job,stage,results,check,events):
+        self.local=local;self.job=job;self.stage=stage;self.check=check;self.events=events
+        self.names={"local_read"}|({"local_write"} if stage==1 else set())
+        self.reads={x["path"]:x["sha256"] for x in job["read_files"]}
+        self.reads.update({x["objective_path"]:x["measured_sha256"] for x in results if x.get("status")=="PASS"})
+    def definition(self):
+        d=self.local.definition();d["tools"]=[x for x in d["tools"] if x["name"] in self.names];return d
+    def execute(self,call,approve):
+        import hashlib
+        from app.siwc_protocol import ProtocolError
+        def unique(pairs):
+            d=dict(pairs)
+            if len(d)!=len(pairs):raise ValueError()
+            return d
+        self.check()
+        try:args=json.loads(call.get("arguments",""),object_pairs_hook=unique)
+        except (ValueError,TypeError):raise ProtocolError("v2操作引数が不正です") from None
+        name=call.get("name");w=self.local.workspace
+        if not isinstance(args,dict) or name not in self.names or not isinstance(args.get("path"),str):
+            raise ProtocolError("v2承認範囲外の操作")
+        path=args["path"];target=self.job["objective_path"]
+        with w.lock:
+            if name=="local_read":
+                expected=self.reads.get(path)
+                if path==target and self.stage in (1,2):
+                    writes=[x for x in self.events if x.get("job")==self.job["id"] and x.get("tool")=="local_write"]
+                    if writes:expected=writes[-1]["sha256"]
+                if set(args)!={"path"} or not expected or batch_file_digest(w,path)!=expected:
+                    raise ProtocolError("v2未承認・変更済みファイルの読み取り")
+                def allowed(action,detail):
+                    self.check()
+                    return action=="LOCAL READ / SEND TO AI" and detail==args and batch_file_digest(w,path)==expected
+            else:
+                if (set(args)!={"path","content"} or path!=target or not isinstance(args["content"],str) or
+                    len(args["content"].encode("utf-8"))>65536 or
+                    batch_file_digest(w,path)!=self.job["before_sha256"] or
+                    any(x.get("job")==self.job["id"] and x.get("tool")=="local_write" for x in self.events)):
+                    raise ProtocolError("v2書込範囲・編集前状態・回数が不正です")
+                digest=hashlib.sha256(args["content"].encode("utf-8")).hexdigest()
+                def allowed(action,detail):
+                    self.check()
+                    return action=="LOCAL WRITE" and detail.get("path")==path and detail.get("content")==args["content"] and batch_file_digest(w,path)==self.job["before_sha256"]
+            result=self.local.execute(call,allowed)
+            event={"job":self.job["id"],"stage":self.stage,"tool":name,"path":path}
+            if name=="local_write":
+                if batch_file_digest(w,path)!=digest:raise ProtocolError("v2書込読戻しが不一致です")
+                event["sha256"]=digest
+            self.events.append(event)
             return result

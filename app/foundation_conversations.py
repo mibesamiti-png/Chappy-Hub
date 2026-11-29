@@ -109,6 +109,9 @@ DETAIL_LABELS={
     "models":"使用モデル一覧","type":"種類","name":"名前","parameters":"引数定義",
     "untrusted_local_data":"ローカル操作結果","message":"メッセージ",
     "properties":"プロパティ","required":"必須項目","description":"説明",
+    "read_files":"承認済み入力ファイル","before_sha256":"変更前SHA256","objective":"独立判定条件",
+    "measured_sha256":"測定SHA256","evidence":"測定証拠","passed":"合格","code_executed":"コード実行",
+    "kind":"判定方式","resume_id":"再開する実行","completed_jobs":"完了済みジョブ","isolation":"隔離実行設定",
 }
 def _detail_json(text):
     import json

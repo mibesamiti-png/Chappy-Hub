@@ -259,7 +259,19 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
     pending=[]
     runtime.data.update(provider="Batch",batch_plan=plan,batch_records=records,batch_results=results,batch_stage=0)
     runtime.save()
+    def verify_completed():
+        # Preserve historical measurements but never treat a modified prior
+        # output as current evidence or repeat a previously completed job.
+        for index,result in enumerate(results):
+            if result.get("status")!="PASS":continue
+            job=jobs[index]
+            expected=result.get("measured_sha256") if v2 else job["objective_sha256"]
+            if not expected or batch_file_digest(workspace,job["objective_path"])!=expected:
+                runtime.data["batch_integrity"]={"state":"CHANGED","job":job["id"]}
+                runtime.save()
+                raise ProtocolError("完了済み成果が変更されました: "+job["id"])
     def execute(_prompt,r):
+        verify_completed()
         i=r.data["turns"];idx,stage=divmod(i,3);job=jobs[idx]
         if stage==0:
             if v2:validate_development_inputs(workspace,job)
@@ -299,7 +311,14 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
             runtime.data["batch_results"]=[dict(x) for x in results]
             if not ok or (len(results)<len(jobs) and stop_at_boundary()):runtime.control.stop.set()
         runtime.save();notify(dict(record))
-    runtime.run(plan["id"],execute,commit,objective=lambda:len(results)==len(jobs) and all(x["status"]=="PASS" for x in results))
+    def objective():
+        verify_completed()
+        if len(results)==len(jobs) and all(x["status"]=="PASS" for x in results):
+            runtime.data["batch_integrity"]={"state":"MATCHED","jobs":len(jobs)}
+            runtime.save()
+            return True
+        return False
+    runtime.run(plan["id"],execute,commit,objective=objective)
     return {"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],"results":results,
             "completed":sum(x["status"]=="PASS" for x in results),"total":len(jobs),
             "requests":runtime.data["requests"],"usage_missing":runtime.data["usage_missing"]}
@@ -547,3 +566,27 @@ def discovery_result_current(watcher,path,project,repository,branch,token_matche
     return bool(watcher.get("enabled") and token_matches and
                 watcher.get("path")==path and watcher.get("project")==project and
                 watcher.get("repository")==repository and watcher.get("branch")==branch)
+
+
+def batch_public_measurement(snapshot,result):
+    """Deliberately small report: never export logs, paths, source, AI text,
+    tool payloads, errors, expected values or private workspace identifiers."""
+    import re
+    from app.siwc_protocol import ProtocolError
+    plan=snapshot["plan"]
+    if not re.fullmatch(r"[0-9a-f]{40}",snapshot["commit"]) or not re.fullmatch(r"[0-9a-f]{40}",snapshot["blob_sha"]):
+        raise ProtocolError("報告元の固定SHAが不正です")
+    rows=result["results"]
+    if type(rows)is not list or len(rows)>len(plan["jobs"]):raise ProtocolError("測定結果が不正です")
+    measured=[]
+    for index,row in enumerate(rows):
+        job=plan["jobs"][index]
+        if row.get("id")!=job["id"] or row.get("status") not in ("PASS","NOT_VERIFIED"):raise ProtocolError("測定結果が不正です")
+        measured.append({"job_number":index+1,"status":row["status"]})
+    state=result["state"]
+    if state not in ("completed","stopped","budget_reached","needs_review","interrupted","queued"):
+        raise ProtocolError("報告状態が不正です")
+    return {"schema":"chappy-batch-public-measurement-v1","source_commit":snapshot["commit"],
+            "source_blob":snapshot["blob_sha"],"state":state,"total":len(plan["jobs"]),
+            "measurements":measured,"historical_passes":sum(x["status"]=="PASS" for x in measured),
+            "final_integrity":"MATCHED" if state=="completed" and len(measured)==len(plan["jobs"]) and all(x["status"]=="PASS" for x in measured) else "NOT_CERTIFIED"}

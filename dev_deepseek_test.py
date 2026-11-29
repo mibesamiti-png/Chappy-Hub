@@ -1552,3 +1552,42 @@ class IntegratedLaunchEvidenceTests(unittest.TestCase):
         self.assertIsNone(measure_update_launch(store,other,101))
         self.assertIsNotNone(store.read().get("integrated_update_intent"))
         self.assertEqual(measure_update_launch(store,self.root,102)["state"],"NEEDS_REVIEW")
+
+
+class BatchFinalIntegrityTests(unittest.TestCase):
+    def test_prior_output_changed_during_later_job_is_not_completion(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace
+        from app.foundation_runtime import Runtime,Budget,Control
+        from app.ai_collaboration import Participant,run_job_batch,measure_development_objective
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();store=Store(Vault());ws=Workspace(root,store,"p")
+            jobs=[{"id":x,"task":x,"objective_path":x+".json","read_files":[],"before_sha256":None,"objective":{"kind":"json_equals","value":{"result":x}}} for x in ("one","two")]
+            plan={"schema":"chappy-jobs-v2","id":"test","jobs":jobs}
+            rt=Runtime(store,"batch","p",Budget(turns=6,requests=24,tools=20,early_done=False,interval=0),Control())
+            async def agent(history,prompt,model,**kw):
+                job=rt.data["batch_job"];stage=rt.data["batch_stage"]
+                rt.before_request();rt.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+                if stage==1:ws.write(job+".json",json.dumps({"result":job}),lambda *_:True)
+                if job=="two" and stage==2:(root/"one.json").write_text("changed")
+                return "fixture"
+            with self.assertRaises(ProtocolError):
+                run_job_batch(rt,plan,ws,[Participant("GPT","g",agent),Participant("DeepSeek","d",agent)],
+                    approve=lambda *_:True,measure=lambda j:measure_development_objective(ws,j))
+            self.assertEqual(rt.data["state"],"needs_review")
+            self.assertEqual(rt.data["batch_integrity"],{"state":"CHANGED","job":"one"})
+            self.assertEqual(rt.data["requests"],6)
+
+    def test_public_measurement_excludes_private_payloads(self):
+        from app.ai_collaboration import batch_public_measurement
+        snapshot={"commit":"a"*40,"blob_sha":"b"*40,"plan":{"jobs":[{"id":"j","task":"private task"}]}}
+        result={"state":"needs_review","results":[{"id":"j","status":"PASS","objective_path":"private/path","evidence":{"stdout":"secret"}}],
+                "observed_operations":[{"path":"private/path"}],"error":"secret"}
+        report=batch_public_measurement(snapshot,result)
+        self.assertEqual(report["measurements"],[{"job_number":1,"status":"PASS"}])
+        self.assertEqual(report["final_integrity"],"NOT_CERTIFIED")
+        self.assertNotIn("private",json.dumps(report));self.assertNotIn("secret",json.dumps(report))

@@ -860,7 +860,7 @@ class IntegratedApp(FoundationApp):
         ttk.Entry(isolation,textvariable=docker).pack(fill="x")
         ttk.Entry(isolation,textvariable=image).pack(fill="x")
         publish=tk.BooleanVar(value=False)
-        ttk.Checkbutton(d,text="終了後にGitHubへ測定結果JSONを報告（別途承認・workブランチのみ）",variable=publish).pack(anchor="w")
+        ttk.Checkbutton(d,text="終了後にGitHubへ最小測定結果を報告（私有ログなし・別途承認）",variable=publish).pack(anchor="w")
         tabs=ttk.Notebook(d);tabs.pack(fill="both",expand=True,pady=4)
         def pane(label,font):
             frame=ttk.Frame(tabs);tabs.add(frame,text=label)
@@ -1161,13 +1161,19 @@ class IntegratedApp(FoundationApp):
                 return Participant(name,model,complete)
             async def publish_result(result):
                 report_path="chappy-reports/"+plan["id"]+"-"+runtime.id+".json"
-                content=json.dumps({"source_commit":snap["commit"],"source_blob":snap["blob_sha"],**result},ensure_ascii=False,indent=2)
+                from app.ai_collaboration import batch_public_measurement
+                content=json.dumps(batch_public_measurement(snap,result),ensure_ascii=False,indent=2)
                 async with open_project_write_tools(*report_config) as (bridge,invoke):
                     if await invoke("read_before",{"path":report_path}) is not None:raise ProtocolError("報告先が既に存在します")
                     call={"type":"function_call","namespace":"github","name":"write_project_file","status":"completed","call_id":"batch_report",
                           "arguments":json.dumps({"path":report_path,"content":content,"message":"Chappy Hub measured job report"})}
-                    out=await bridge.execute(call,invoke,lambda name,args:approve("GitHub報告 / "+name,"Chappy Hub",args))
-                    return json.loads(out["output"])
+                    def approve_new(name,args):
+                        if "sha" in args:raise ProtocolError("報告先が既に存在します。上書きしません")
+                        return approve("GitHub報告 / "+name,"Chappy Hub",args)
+                    out=await bridge.execute(call,invoke,approve_new)
+                    receipt=json.loads(out["output"])
+                    if receipt.get("verified") is not True or receipt.get("path")!=report_path:raise ProtocolError("報告の読戻しが不一致")
+                    return receipt
             def measure(job):
                 from app.ai_collaboration import observed_development_write
                 digest=observed_development_write(workspace,job,scoped_events)

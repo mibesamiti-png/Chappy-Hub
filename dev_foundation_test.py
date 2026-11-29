@@ -160,6 +160,48 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(v["evidence"],[])
         self.assertEqual(v["unknown"][0]["reason"],"DISABLED")
 
+
+    def test_memory_context_failure_and_claim_share_validated_snapshot(self):
+        from app.foundation_store import LocalKnowledge,LocalFailure,preview_memory_context
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ident=k.capture(lambda *a:[deepcopy(fact)])[0]
+        adapter=lambda *a:[deepcopy(fact)]
+        revision=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        fid=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=revision,
+                                        value=0,unit="minutes")["id"]
+        claim={"knowledge_id":ident,"expected_revision":revision,"field":"tail_minutes",
+               "value":4,"unit":"minutes"}
+        args={"account":"account","project":self.pid,"conversation":"chat","knowledge_ids":[ident],
+              "failure_ids":[fid,"c"*64],"claims":[claim,{**claim,"value":0},{**claim,"unit":"bars"}]}
+        before=self.store.read()
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            with patch.object(self.vault,"save",wraps=self.vault.save) as save:
+                v=preview_memory_context(self.store,adapter,**args)
+                self.assertEqual(load.call_count,1)
+                self.assertEqual(save.call_count,0)
+        self.assertEqual(len(v["failures"]),1)
+        self.assertEqual(v["failures"][0]["event"]["cause"],"UNDETERMINED")
+        self.assertEqual(v["failures"][0]["event"]["origin"],"SYNTHETIC_ASSERTION")
+        self.assertEqual(v["unknown_failures"],[{"id":"c"*64,"reason":"NOT_FOUND"}])
+        self.assertEqual([x["status"] for x in v["claim_comparisons"]],
+                         ["MATCH","VALUE_MISMATCH","UNIT_MISMATCH"])
+        self.assertEqual(before,self.store.read())
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_CLAIM_SCOPE"):
+            preview_memory_context(self.store,adapter,**{**args,"knowledge_ids":[]})
+        no_selection=preview_memory_context(self.store,adapter,**{**args,"knowledge_ids":[],"claims":[]})
+        self.assertEqual(no_selection["unknown_failures"][0]["reason"],"EVIDENCE_NOT_SELECTED")
+        stale=preview_memory_context(self.store,lambda *a:[],**args)
+        self.assertEqual(stale["failures"],[])
+        self.assertTrue(all(x["status"]=="UNKNOWN" for x in stale["claim_comparisons"]))
+        f.disable(fid,v["failures"][0]["event_sha256"])
+        disabled=preview_memory_context(self.store,adapter,**args)
+        self.assertEqual(disabled["unknown_failures"][0]["reason"],"DISABLED")
+        self.assertEqual(disabled["claim_comparisons"][0]["status"],"MATCH")
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

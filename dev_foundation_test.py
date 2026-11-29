@@ -737,6 +737,76 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
         self.assertEqual(out["claim_comparisons"][0]["reason"],"DISABLED")
 
+
+    def test_memory_review_bounded_reconsideration_and_changed_evidence(self):
+        from app.foundation_store import LocalKnowledge,review_typed_candidate
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        bar={**fact,"field":"complete_bars","value":2,"unit":"bars"}
+        ident,bar_id=k.capture(lambda *a:[deepcopy(fact),deepcopy(bar)])
+        adapter=lambda *a:[deepcopy(fact),deepcopy(bar)]
+        scope={"account":"account","project":self.pid,"conversation":"chat","run_id":"a"*32,
+               "result_sha256":"b"*64,"fields":["tail_minutes","complete_bars"]}
+        good=[{"field":"tail_minutes","value":4,"unit":"minutes"},
+              {"field":"complete_bars","value":2,"unit":"bars"}]
+        wrong=[{**good[0],"value":0},good[1]]
+        def review(claims,**kw):
+            return review_typed_candidate(self.store,adapter,scope=scope,claims=claims,**kw)
+        before=self.store.read()
+        calls=[]
+        def repair(request):
+            calls.append(request)
+            return deepcopy(good)
+        out=review(good,reconsider=repair)
+        self.assertEqual(out["status"],"TYPED_VALUES_MATCH")
+        self.assertEqual(out["repair_attempts"],0)
+        self.assertEqual(calls,[])
+        out=review(wrong)
+        self.assertEqual(out["status"],"RECONSIDERATION_REQUIRED")
+        self.assertEqual(out["local_reconsideration"]["issues"],[{
+            "field":"tail_minutes","status":"VALUE_MISMATCH",
+            "submitted":{"value":0,"unit":"minutes"},"observed":{"value":4,"unit":"minutes"}}])
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            with patch.object(self.vault,"save",wraps=self.vault.save) as save:
+                out=review(wrong,reconsider=repair)
+                self.assertEqual(load.call_count,2)
+                self.assertEqual(save.call_count,0)
+        self.assertEqual(out["status"],"REVISED_TYPED_VALUES_MATCH")
+        self.assertEqual(out["repair_attempts"],1)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(out["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(out["interpretation"],"NOT_VERIFIED")
+        failures=[]
+        def fail(request):
+            failures.append(request)
+            return wrong
+        out=review(wrong,reconsider=fail)
+        self.assertEqual(out["status"],"HOLD_MISMATCH")
+        self.assertEqual(len(failures),1)
+        self.assertEqual(review(wrong,reconsider=lambda _:[])["status"],"HOLD_REVISION_FAILED")
+        self.assertEqual(review(wrong,reconsider=lambda _:None)["status"],"HOLD_REVISION_FAILED")
+        unknown=review_typed_candidate(self.store,lambda *a:[bar],scope=scope,
+                                      claims=wrong,reconsider=repair)
+        self.assertEqual(unknown["status"],"HOLD_UNKNOWN")
+        self.assertEqual(len(calls),1)
+        self.assertEqual(review(wrong,reconsider=repair,stopped=lambda:True)["status"],"STOPPED")
+        stop=threading.Event()
+        def stop_during_revision(_):
+            stop.set();return good
+        self.assertEqual(review(wrong,reconsider=stop_during_revision,stopped=stop.is_set)["status"],"STOPPED")
+        self.assertEqual(self.store.read(),before)
+        rev=next(x["history"][-1]["sha256"] for x in k.inspect(adapter) if x["id"]==ident)
+        def stale(_):
+            k.disable(ident,rev)
+            return good
+        out=review(wrong,reconsider=stale)
+        self.assertEqual(out["status"],"HOLD_EVIDENCE_CHANGED")
+        self.assertEqual(out["repair_attempts"],1)
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

@@ -514,9 +514,10 @@ class ProviderDecision:
     egress must check the exact provider/model/request against saved consent.
     This adapter does not create permission or select a model from wire data.
     """
-    def __init__(self,ledger,ledger_lock,*,select,template,egress,vault=None,catalog=(),deepseek_client=None):
+    def __init__(self,ledger,ledger_lock,*,select,template,egress,vault=None,catalog=(),deepseek_client=None,typed_analysis=False):
         self.ledger=ledger;self.lock=ledger_lock;self.select=select;self.template=template
         self.egress=egress;self.vault=vault;self.catalog=list(catalog);self.deepseek_client=deepseek_client
+        require(type(typed_analysis) is bool,"HLT_TYPED_ANALYSIS_MODE");self.typed_analysis=typed_analysis
 
     def __call__(self,request,runtime):
         import asyncio
@@ -534,7 +535,8 @@ class ProviderDecision:
         guard()
         template=self.template(request)
         require(type(template) is dict and bool(template),"HLT_TEMPLATE")
-        prompt=acceptance_prompt(request,template)
+        typed=self.typed_analysis and request["stage"]=="ANALYSIS"
+        prompt=acceptance_prompt(request,template,typed_analysis=typed)
         require(len(prompt)<=30000,"HLT_PROMPT_LIMIT")
         rid=None
         def before():
@@ -572,7 +574,14 @@ class ProviderDecision:
             try:
                 require(type(raw) is str and len(raw)<=8192,"HLT_PROVIDER_OUTPUT")
                 original=strict_json(raw.encode("utf-8"))
-                value=assemble_provider_payload(original,template,request)
+                candidate=original
+                if typed:
+                    require(type(original) is dict and "numeric_claims" in original,"HLT_TYPED_CLAIMS_REQUIRED")
+                    candidate={k:v for k,v in original.items() if k!="numeric_claims"}
+                    review=verify_hlt_analysis_claims(runtime.store.read(),runtime.id,request,original["numeric_claims"])
+                    attempt["numeric_review"]=review
+                    require(review["status"]=="ALL_TYPED_VALUES_MATCH","HLT_TYPED_CLAIM_MISMATCH")
+                value=assemble_provider_payload(candidate,template,request)
                 validate_provider_payload(value,template)
                 validate_acceptance_payload(value,template,request)
             except Exception as exc:
@@ -669,7 +678,7 @@ def assemble_provider_payload(value,template,request=None):
     return out
 
 
-def acceptance_prompt(request,template):
+def acceptance_prompt(request,template,*,typed_analysis=False):
     stage=request["stage"];cycle=request["cycle"]
     objective=(
         "Purpose: verify this software's end-to-end planning, independent critique, fixed computation and "
@@ -727,8 +736,17 @@ def acceptance_prompt(request,template):
                 "Do not invent a new dataset or calculation. If evidence warrants stopping, decision stop is valid. ")
         else:instruction+="Cycle 2 is the last cycle: finish with decision stop. "
         instruction+="For stop, all four next fields must be empty and both budget values zero."
+    model_template=model_response_template(template,request)
+    if typed_analysis:
+        require(stage=="ANALYSIS" and set(template["observed"])==set(HLT_MEASUREMENT_UNITS),"HLT_TYPED_ANALYSIS_SCOPE")
+        instruction+=(" In numeric_claims, independently state your reading of every observed metric exactly once "
+            "as a field/value/unit object. Use integers and the specified units, not null. Hub checks these "
+            "local claims against the current saved receipt; they are not part of the Lab response. "
+            "Do not claim that this verifies free-text interpretation.")
+        model_template["numeric_claims"]=[{"field":k,"value":None,"unit":HLT_MEASUREMENT_UNITS[k]}
+                                          for k in sorted(HLT_MEASUREMENT_UNITS)]
     return objective+instruction+"\n"+canonical({"stage":stage,"cycle":cycle,
-        "context":request["context"],"response_template":model_response_template(template,request)}).decode("ascii")
+        "context":request["context"],"response_template":model_template}).decode("ascii")
 
 def validate_acceptance_payload(value,template,request):
     """Preflight the existing Lab semantic contract; Lab remains authoritative.
@@ -1026,7 +1044,7 @@ class BoundRun:
             provider=ProviderDecision(self.ledger,self.ledger_lock,select=self.binding.select,
                 template=trading_lab_template,egress=lambda n,m,q:self.authorized() and
                     self.binding.egress(n,m,q,self.now()),vault=self.vault,catalog=self.catalog,
-                deepseek_client=DeepSeekClient(self.deepseek_key) if self.deepseek_key else None)
+                deepseek_client=DeepSeekClient(self.deepseek_key) if self.deepseek_key else None,typed_analysis=True)
             def work():
                 try:
                     with project_lock(root):
@@ -1150,6 +1168,53 @@ def local_memory_projection(state, run):
                 "results":measurements,"scientific_evaluation":"NOT_PERFORMED"}}
 
 
+HLT_MEASUREMENT_UNITS={"separate_complete_bars":"bars","separate_tail_minutes":"minutes",
+    "separate_volume":"synthetic_volume_units","joined_complete_bars":"bars",
+    "joined_tail_minutes":"minutes","joined_volume":"synthetic_volume_units","joined_cross_boundary_bars":"bars"}
+
+
+def verify_hlt_analysis_claims(state,run_id,request,claims):
+    """Compare model-supplied typed claims to current validated HLT receipt.
+
+    One local snapshot, reuse the knowledge comparator. No memory write,
+    model retry, source egress or change to the Lab wire contract. Not a
+    proof of prose interpretation or scientific result.
+    """
+    from app.foundation_store import LocalKnowledge
+    r=state.get("runs",{}).get(run_id)
+    require(type(r) is dict and r.get("id")==run_id and request["stage"]=="ANALYSIS","HLT_TYPED_ANALYSIS_SCOPE")
+    view=local_memory_projection(state,r)
+    matches=[x for x in view["measurements"]["results"]
+             if x["cycle"]==request["cycle"] and x["request_sha256"]==request["request_sha256"]]
+    require(len(matches)==1,"HLT_TYPED_ANALYSIS_EVIDENCE")
+    measured=matches[0]
+    require(set(measured["observed"])==set(HLT_MEASUREMENT_UNITS),"HLT_TYPED_ANALYSIS_FIELDS")
+    require(type(claims) is list and len(claims)==len(HLT_MEASUREMENT_UNITS)
+        and all(type(c) is dict and set(c)=={"field","value","unit"}
+                and type(c["field"]) is str and c["field"] in HLT_MEASUREMENT_UNITS
+                and type(c["value"]) is int and 0<=c["value"]<=2**63-1
+                and type(c["unit"]) is str and c["unit"] in ("bars","minutes","synthetic_volume_units")
+                for c in claims)
+        and len({c["field"] for c in claims})==len(HLT_MEASUREMENT_UNITS),"HLT_TYPED_CLAIMS_FORMAT")
+    k=LocalKnowledge(None,r["project"]);comparisons=[]
+    for claim in claims:
+        field=claim["field"]
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":run_id,
+              "result_sha256":measured["result_sha256"],"field":field,
+              "value":measured["observed"][field],"unit":HLT_MEASUREMENT_UNITS[field]}
+        k._validate_fact(fact);ident=k._id(fact)
+        row={"revision":1,"previous":None,"status":"ACTIVE","fact":fact}
+        revision=k._digest(row);row["sha256"]=revision
+        comparison=k._compare_claim({ident:{"history":[row],"verification":"RECEIPT_BOUND"}},
+                                     knowledge_id=ident,expected_revision=revision,**claim)
+        comparisons.append({"field":field,"status":comparison["status"],
+                            "claim":comparison["claim"],"observed":{"value":fact["value"],"unit":fact["unit"]}})
+    status="ALL_TYPED_VALUES_MATCH" if all(x["status"]=="MATCH" for x in comparisons) else "HOLD_MISMATCH"
+    return {"status":status,"receipt_sha256":measured["receipt_sha256"],
+            "result_sha256":measured["result_sha256"],"comparisons":comparisons,
+            "interpretation":"NOT_VERIFIED","authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED"}
+
+
 def local_knowledge_facts(state, project, run_id):
     """Trusted M2 adapter: only typed fixed artificial receipt facts, no AI prose."""
     from app.foundation_store import LocalKnowledge
@@ -1158,10 +1223,7 @@ def local_knowledge_facts(state, project, run_id):
         and type(r.get("conversation")) is str and r["conversation"].startswith("hlt:"),
         "KNOWLEDGE_HLT_SCOPE")
     view=local_memory_projection(state,r)
-    units={"separate_complete_bars":"bars","separate_tail_minutes":"minutes",
-        "separate_volume":"synthetic_volume_units","joined_complete_bars":"bars",
-        "joined_tail_minutes":"minutes","joined_volume":"synthetic_volume_units",
-        "joined_cross_boundary_bars":"bars"}
+    units=HLT_MEASUREMENT_UNITS
     facts={}
     for receipt in view["measurements"]["results"]:
         require(set(receipt["observed"])==set(units),"KNOWLEDGE_HLT_FIELDS")

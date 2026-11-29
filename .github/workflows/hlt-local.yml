@@ -18,3 +18,14 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m unittest -v dev_hlt_local_test
+
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Trading-Lab
+          ref: 'fca8ac8574601185e3c8f89150479519c1d435a8'
+          path: .hlt-lab-fixture
+          persist-credentials: false
+      - name: Cross-repository synthetic kernel and provider adapters
+        env:
+          CHAPPY_HLT_LAB: ${{ github.workspace }}/.hlt-lab-fixture
+        run: python -m unittest -v dev_hlt_cross_test

@@ -1152,3 +1152,41 @@ class TradingLabReadOnlyProgressTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):trading_lab_mailbox_progress(wrong)
         wrong=deepcopy(rows);wrong.append(comment(4,"COMMAND",dict(cmd,sequence=2,previous_result_sha256="0"*64)))
         with self.assertRaises(ProtocolError):trading_lab_mailbox_progress(wrong)
+
+
+class TradingLabPreflightTests(unittest.TestCase):
+    def test_readiness_never_grants_execution(self):
+        from app.foundation_interfaces import trading_lab_mailbox_progress,trading_lab_preflight
+        account={"id":290672948};pr={"number":47,"state":"open","base":{"repo":{"full_name":"mibesamiti-png/Chappy-Trading-Lab"}}}
+        queue={"schema_version":1,"revision":2,"holdout":{"year":2026,"status":"locked"},"tasks":[{"id":"CTL-001","status":"blocked"},{"id":"CTL-006","status":"approval_required"}]}
+        lease={"schema_version":1,"status":"idle","owner":None,"expires_utc":None,"task_ids":[]}
+        m=trading_lab_mailbox_progress([],include_state=True)
+        self.assertEqual(m["mailbox_state"],"WAIT_READY")
+        out=trading_lab_preflight(account,pr,queue,lease,m)
+        states={i["id"]:i["state"] for i in out["items"]}
+        self.assertEqual(states["owner"],"completed");self.assertEqual(states["lease"],"completed")
+        self.assertEqual(states["grant"],"blocked");self.assertEqual(states["mailbox"],"blocked")
+        self.assertEqual({i["id"]:i["state"] for i in trading_lab_preflight(account,pr,queue,dict(lease,status="active",owner="someone"),m)["items"]}["lease"],"blocked")
+        self.assertEqual({i["id"]:i["state"] for i in trading_lab_preflight({"id":1},pr,queue,lease,m)["items"]}["owner"],"blocked")
+    def test_preflight_fixed_reads_and_blob_validation(self):
+        import base64
+        from app.github_project_write_tools import fetch_trading_lab_preflight,blob_sha
+        from app.siwc_protocol import ProtocolError
+        base="https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab";calls=[]
+        queue={"schema_version":1,"revision":2,"holdout":{"year":2026,"status":"locked"},"tasks":[{"id":"CTL-001","status":"blocked"},{"id":"CTL-006","status":"approval_required"}]}
+        lease={"schema_version":1,"status":"idle","owner":None,"expires_utc":None,"task_ids":[]}
+        def file(path,obj):
+            s=json.dumps(obj)
+            return {"type":"file","path":path,"encoding":"base64","size":len(s.encode()),"content":base64.b64encode(s.encode()).decode(),"sha":blob_sha(s)}
+        fixtures={"https://api.github.com/user":{"id":290672948},base+"/pulls/47":{"number":47,"state":"open","base":{"repo":{"full_name":"mibesamiti-png/Chappy-Trading-Lab"}}},
+            base+"/branches/main":{"name":"main","commit":{"sha":"a"*40}},
+            base+"/branches/coordination%2Flease":{"name":"coordination/lease","commit":{"sha":"b"*40}},
+            base+"/contents/TASK_QUEUE.json?ref="+"a"*40:file("TASK_QUEUE.json",queue),
+            base+"/contents/coordination/lease.json?ref="+"b"*40:file("coordination/lease.json",lease),
+            base+"/issues/47/comments?per_page=100":[]}
+        def get(token,url):calls.append(url);return fixtures[url]
+        data=fetch_trading_lab_preflight("fixture",reader=get)
+        self.assertEqual(set(calls),set(fixtures));self.assertEqual(len(calls),7)
+        self.assertEqual(next(i for i in data["items"] if i["id"]=="grant")["state"],"blocked")
+        fixtures[base+"/contents/TASK_QUEUE.json?ref="+"a"*40]["sha"]="0"*40
+        with self.assertRaises(ProtocolError):fetch_trading_lab_preflight("fixture",reader=get)

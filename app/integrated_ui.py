@@ -494,17 +494,17 @@ class IntegratedApp(FoundationApp):
                 " / "+str(len(data["items"]))+"件（外部報告・未独立検証）")
             show_external();tabs.select(ext)
         ctl_messages=[];ctl_active=threading.Event()
-        def fetch_ctl():
-            from app.github_project_write_tools import fetch_trading_lab_progress
+        def fetch_ctl(preflight=False):
+            from app.github_project_write_tools import fetch_trading_lab_progress,fetch_trading_lab_preflight
             if ctl_active.is_set():return
             if self.repo.get().strip()!="mibesamiti-png/Chappy-Trading-Lab" or not self.enabled.get() or not self.token:
                 raise ProtocolError("GitHub連携で Chappy-Trading-Lab を選択し、読取トークンを設定してください")
             token=self.token
-            if not self.approve_dialog("Trading Labの人工試験履歴を読む",{"repository":"mibesamiti-png/Chappy-Trading-Lab","pull_request":47,
-                "note":"固定PRのコメントを1回取得して表示。命令投稿・研究実行・AI送信なし。"}):return
-            ctl_active.set();ext_summary.configure(text="PR #47 読み取り中")
+            if not self.approve_dialog("Trading Lab接続準備確認" if preflight else "Trading Labの人工試験履歴を読む",{"repository":"mibesamiti-png/Chappy-Trading-Lab","pull_request":47,
+                "note":"認証・固定PR・キュー・リース・人工通信を読み取り確認。実行許可とは別。命令投稿・研究実行・AI送信なし。" if preflight else "固定PRのコメントを1回取得して表示。命令投稿・研究実行・AI送信なし。"}):return
+            ctl_active.set();ext_summary.configure(text="Trading Lab 接続準備確認中" if preflight else "PR #47 読み取り中")
             def work():
-                try:ctl_messages.append(("ok",fetch_trading_lab_progress(token)))
+                try:ctl_messages.append(("ok",(fetch_trading_lab_preflight if preflight else fetch_trading_lab_progress)(token)))
                 except Exception as e:ctl_messages.append(("error",str(e) if isinstance(e,ProtocolError) else "Trading Lab読取エラー"))
             threading.Thread(target=work,daemon=True).start()
         def poll_ctl():
@@ -513,7 +513,7 @@ class IntegratedApp(FoundationApp):
                 kind,data=ctl_messages.pop(0);ctl_active.clear()
                 if kind=="ok":display_external(data)
                 else:ext_summary.configure(text=data+"（以前の表示は最新ではありません）")
-            ctl_button.configure(state="disabled" if ctl_active.is_set() else "normal")
+            for button in (ctl_button,ctl_preflight_button):button.configure(state="disabled" if ctl_active.is_set() else "normal")
             d.after(150,poll_ctl)
         def load_external():
             filename=filedialog.askopenfilename(parent=d,filetypes=[("進捗JSON","*.json")])
@@ -531,6 +531,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="Hub進捗JSONコピー",command=copy_snapshot).pack(side="left")
         ttk.Button(ext,text="外部進捗JSONを開く",command=lambda:self.safe(load_external)).pack(anchor="w",padx=8,pady=4)
         ctl_button=ttk.Button(ext,text="Trading Lab人工試験履歴（PR #47）を取得",command=lambda:self.safe(fetch_ctl));ctl_button.pack(anchor="w",padx=8,pady=4)
+        ctl_preflight_button=ttk.Button(ext,text="Trading Lab接続準備・停止条件を確認",command=lambda:self.safe(lambda:fetch_ctl(True)));ctl_preflight_button.pack(anchor="w",padx=8,pady=4)
         chooser.bind("<<ComboboxSelected>>",lambda _:self.safe(refresh))
         runs.bind("<<TreeviewSelect>>",show_detail);ext_tree.bind("<<TreeviewSelect>>",show_external)
         refresh();poll_ctl()

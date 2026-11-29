@@ -108,3 +108,8 @@ v2のGUI実行では、実装工程の実際の書込イベントが1件あり�
 ### Trading Lab固定PR読み取り接続（候補）
 
 Trading Lab PR #69 の controller contract、PR #68 の仕様、release V2 contract および PR #47 の実履歴を確認し、既存のプロトコルを利用する読み取り専用接続を追加。Hubの研究進捗画面から固定PR #47を明示承認で一度GETする。OWNERと固定アカウントID、セッション、連番、queue/command/previous-result digest、人工スコープ、封印・市場読取禁止の報告を照合し、外部進捗タブに報告状態だけ表示する。数値の独立検証・最新の実行権限・キューやリースの検証ではない。新しい命令投稿機能はなく、既存Trading Labのリポジトリ・実データ・研究状態は変更しない。実機通信は未検証。D4の投稿には専用の既存controllerと実際の許可・queue・lease検証の接続が別途必要。
+
+
+### Trading Lab接続準備（読み取り専用）
+
+Rev.9の通信履歴表示に、認証OWNER確認、固定PRのopen・リポジトリ確認、現在のTASK_QUEUE.jsonと共有leaseの固定コミット・blob照合、人工セッションの上限/待機状態表示を追加。固定7 GETのみ。idleは取得権限ではない。READYのqueue digestの意味と実際のRunner許可・永続送信意図・live_record callbackはまだ接続されていないためgrantは常にblocked。D4の実装済みrunner_job_controller.pyを再実装せず将来の正式接続に利用する。PR #69のa5b2d3a7a3a8957b8abc993d96c0870788962c7dを確認。現時点のPR #47は4件完了の旧セッションのみで新READYなし。外部研究・市場・封印データ・命令投稿・リース変更なし。

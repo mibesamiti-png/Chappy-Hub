@@ -89,7 +89,7 @@ def parse_external_progress(raw):
         raise ProtocolError("外部進捗JSONの形式が不正です") from None
 
 
-def trading_lab_mailbox_progress(comments):
+def trading_lab_mailbox_progress(comments,*,include_state=False):
     """Read-only projection of the fixed CTL V2 mailbox. Validate sender and
     chain binding, not the scientific or numerical correctness of observations.
     Never derive authority to post a command from a READY or result."""
@@ -141,6 +141,57 @@ def trading_lab_mailbox_progress(comments):
                     evidence="外部報告 "+obj["status"]+" / 結果コメント "+str(last)+" / 命令SHA照合済み / 数値未独立検証")
         items=[row for s in sessions for row in s["items"]]
         if not items:items=[{"id":"mailbox","label":"人工試験の通信履歴","state":"unknown","evidence":"結果報告なし。新しい実行権限は付与されません。"}]
-        return parse_external_progress(json.dumps({"schema":"chappy-external-progress-v1","source":"Chappy-Trading-Lab","project":"PR47-synthetic","revision":"V2-"+str(last),"items":items},ensure_ascii=False))
+        progress=parse_external_progress(json.dumps({"schema":"chappy-external-progress-v1","source":"Chappy-Trading-Lab","project":"PR47-synthetic","revision":"V2-"+str(last),"items":items},ensure_ascii=False))
+        if not include_state:return progress
+        latest=sessions[-1] if sessions else None
+        count=len(latest["items"]) if latest else 0
+        if not latest:state="WAIT_READY"
+        elif pending is not None:state="WAIT_RESULT"
+        elif any(x["state"]=="failed" for x in latest["items"]):state="RESULT_FAILED"
+        elif count==4:state="PROTOCOL_LIMIT" if len(sessions)==3 else "WAIT_NEW_READY"
+        elif count:state="PRIOR_COMMANDS_REQUIRE_INTENTS"
+        else:state="FRESH_READY_REPORTED"
+        return {"progress":progress,"mailbox_state":state,"sessions":len(sessions),
+                "latest_commands":count,"reported_results":sum(x["state"] in ("completed","failed") for x in items),
+                "session_limit":3,"command_limit":12,
+                "ready_queue_sha256":latest["queue_sha256"] if latest else None,
+                "last_comment_id":last}
     except (ValueError,TypeError,KeyError,AttributeError,UnicodeError,RecursionError):
         raise ProtocolError("Trading Lab V2履歴が不整合です。読み取り停止（実行許可なし）") from None
+
+
+def trading_lab_preflight(account,pr,queue,lease,mailbox):
+    """Observations only. A successful read is not a grant, lease acquisition
+    or verified live_record callback for the upstream controller."""
+    from app.siwc_protocol import ProtocolError
+    try:
+        owner_ok=type(account.get("id"))is int and account["id"]==290672948
+        pr_ok=(type(pr.get("number"))is int and pr["number"]==47 and pr.get("state")=="open" and
+               pr.get("base",{}).get("repo",{}).get("full_name")=="mibesamiti-png/Chappy-Trading-Lab")
+        holdout=queue["holdout"]
+        queue_ok=type(queue.get("schema_version"))is int and queue["schema_version"]==1 and type(queue.get("revision"))is int
+        locked=type(holdout.get("year"))is int and holdout["year"]==2026 and holdout.get("status")=="locked"
+        tasks=queue["tasks"]
+        if type(tasks)is not list or len(tasks)>100:raise ValueError()
+        states={}
+        for task in tasks:
+            if type(task)is not dict or not isinstance(task.get("id"),str) or task["id"] in states or not isinstance(task.get("status"),str):raise ValueError()
+            states[task["id"]]=task["status"]
+        research_blocked=states.get("CTL-001")=="blocked" and states.get("CTL-006")=="approval_required"
+        lease_idle=(type(lease.get("schema_version"))is int and lease["schema_version"]==1 and
+                    lease.get("status")=="idle" and "owner" in lease and lease["owner"] is None and
+                    "expires_utc" in lease and lease["expires_utc"] is None and lease.get("task_ids")==[])
+        rows=[
+            ("owner","GitHub認証アカウント","completed" if owner_ok else "blocked","固定OWNERのアカウントID照合。読取権限と書込権限は別。"),
+            ("pr","固定PR #47","completed" if pr_ok else "blocked","対象リポジトリとopen状態を照合。"),
+            ("queue","研究キューの封印状態","completed" if queue_ok and locked and research_blocked else "blocked",
+             "現在のTASK_QUEUE.jsonの観測。READYとキューの正規化digestの同一性は未検証。"),
+            ("lease","共有リースの観測","completed" if lease_idle else "blocked","idleの観測のみ。取得・更新・所有権の付与なし。"),
+            ("mailbox","人工通信セッション","completed" if mailbox["mailbox_state"]=="FRESH_READY_REPORTED" else "blocked",
+             mailbox["mailbox_state"]+" / セッション "+str(mailbox["sessions"])+"/3 / 結果報告 "+str(mailbox["reported_results"])+"/12"),
+            ("grant","実行者の現在の許可と永続送信意図","blocked","Runnerの実許可・共通私有台帳・live_record接続が未確認。命令は送信しません。")]
+        return parse_external_progress(__import__("json").dumps({"schema":"chappy-external-progress-v1","source":"Chappy-Trading-Lab",
+            "project":"PR47-preflight","revision":"queue-"+str(queue["revision"])+"-mail-"+str(mailbox["last_comment_id"]),
+            "items":[{"id":i,"label":label,"state":state,"evidence":evidence} for i,label,state,evidence in rows]+mailbox["progress"]["items"]},ensure_ascii=False))
+    except (ValueError,KeyError,TypeError,AttributeError,OverflowError):
+        raise ProtocolError("Trading Labの接続準備情報が不正です。命令送信不可") from None

@@ -208,3 +208,35 @@ def fetch_trading_lab_progress(token,*,reader=rest_json):
     if not valid_github_token(token):raise ProtocolError("Trading Lab用のGitHubトークンが必要です")
     comments=reader(token,"https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab/issues/47/comments?per_page=100")
     return trading_lab_mailbox_progress(comments)
+
+
+def fetch_trading_lab_preflight(token,*,reader=rest_json):
+    """Read only, fixed endpoint allowlist. Queue/lease content is read at an
+    immutable resolved commit, verified against its Git blob, never written."""
+    from app.foundation_interfaces import trading_lab_mailbox_progress,trading_lab_preflight
+    if not valid_github_token(token):raise ProtocolError("Trading Lab用のGitHubトークンが必要です")
+    api="https://api.github.com/repos/mibesamiti-png/Chappy-Trading-Lab"
+    def pinned_json(branch,path):
+        ref=reader(token,api+"/branches/"+quote(branch,safe=""))
+        try:
+            commit=ref["commit"]["sha"]
+            if ref["name"]!=branch or not re.fullmatch(r"[0-9a-f]{40}",commit):raise ValueError()
+            obj=reader(token,api+"/contents/"+quote(path,safe="/")+"?"+urlencode({"ref":commit}))
+            if obj["type"]!="file" or obj["path"]!=path or obj["encoding"]!="base64":raise ValueError()
+            raw=base64.b64decode("".join(obj["content"].split()),validate=True)
+            if len(raw)>16384 or len(raw)!=obj["size"]:raise ValueError()
+            text=raw.decode("utf-8")
+            if blob_sha(text)!=obj["sha"]:raise ValueError()
+            def unique(pairs):
+                d=dict(pairs)
+                if len(d)!=len(pairs):raise ValueError()
+                return d
+            return json.loads(text,object_pairs_hook=unique)
+        except (ValueError,KeyError,TypeError,AttributeError,UnicodeError,RecursionError):
+            raise ProtocolError("Trading Lab固定ファイルの内容照合に失敗しました") from None
+    account=reader(token,"https://api.github.com/user")
+    pr=reader(token,api+"/pulls/47")
+    queue=pinned_json("main","TASK_QUEUE.json")
+    lease=pinned_json("coordination/lease","coordination/lease.json")
+    mailbox=trading_lab_mailbox_progress(reader(token,api+"/issues/47/comments?per_page=100"),include_state=True)
+    return trading_lab_preflight(account,pr,queue,lease,mailbox)

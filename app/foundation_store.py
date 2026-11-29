@@ -298,3 +298,99 @@ class LocalFailure:
             out.append({"id":key,"record":row,"verification":status,"classification":"LOCAL_ONLY",
                         "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"})
         return out
+
+
+class LocalPolicy:
+    """M4 initial local-only typed preferences, not grants or instructions.
+
+    Trusted application callers alone may record explicit owner selections.
+    Inferred suggestions have a separate slot and can never become owner choices.
+    No prompt injection, arbitrary text, permission or runtime integration.
+    """
+    OPTIONS = {
+        "development_priority": ("COMPLETE_FIRST", "EXPLORE_FIRST"),
+        "verification_style": ("EVIDENCE_FIRST", "EXPLORATORY"),
+        "optimization_style": ("MEASURE_FIRST", "DEFER_UNTIL_NEEDED"),
+    }
+
+    def __init__(self, store, account, project):
+        from app.siwc_protocol import ProtocolError
+        if any(type(x) is not str or not x or len(x)>128 for x in (account,project)):
+            raise ProtocolError("POLICY_SCOPE")
+        self.store,self.account,self.project=store,account,project
+
+    def _rows(self,state,create=False):
+        from app.siwc_protocol import ProtocolError
+        books=state.get("books",{})
+        if (type(books) is not dict or self.account not in books
+                or type(books[self.account]) is not dict
+                or self.project not in state.get("projects",{})):
+            raise ProtocolError("POLICY_SCOPE")
+        node=state
+        for key in ("local_policy_v1",self.account,self.project):
+            node=node.setdefault(key,{}) if create else node.get(key,{})
+            if type(node) is not dict:raise ProtocolError("POLICY_FORMAT")
+        return node
+
+    def _history(self,rows,key,origin):
+        from app.siwc_protocol import ProtocolError
+        if key not in self.OPTIONS or origin not in ("OWNER_SELECTION","INFERRED_SUGGESTION"):
+            raise ProtocolError("POLICY_KEY")
+        history=rows.get(origin+":"+key,[])
+        if type(history) is not list or len(history)>64:raise ProtocolError("POLICY_HISTORY")
+        prev=None
+        for n,row in enumerate(history,1):
+            if (type(row) is not dict or set(row)!={"account","project","key","origin","value","status","revision","previous","sha256"}
+                    or row["account"]!=self.account or row["project"]!=self.project
+                    or row["key"]!=key or row["origin"]!=origin
+                    or row["value"] not in self.OPTIONS[key]
+                    or type(row["revision"]) is not int or row["revision"]!=n
+                    or row["previous"]!=prev or row["status"] not in ("ACTIVE","DISABLED")
+                    or (row["status"]=="DISABLED" and (n==1 or history[n-2]["status"]!="ACTIVE"
+                        or history[n-2]["value"]!=row["value"]))
+                    or row["sha256"]!=LocalKnowledge._digest({k:v for k,v in row.items() if k!="sha256"})):
+                raise ProtocolError("POLICY_HISTORY")
+            prev=row["sha256"]
+        return history
+
+    def _append(self,key,value,origin,expected_revision,disable=False):
+        from app.siwc_protocol import ProtocolError
+        if type(key) is not str or key not in self.OPTIONS or (not disable and value not in self.OPTIONS[key]):
+            raise ProtocolError("POLICY_VALUE")
+        def action(state):
+            rows=self._rows(state,True);history=self._history(rows,key,origin)
+            last=history[-1] if history else None
+            if expected_revision!=(last["sha256"] if last else None):
+                raise ProtocolError("POLICY_STALE")
+            if disable and (last is None or last["status"]!="ACTIVE"):
+                raise ProtocolError("POLICY_STALE")
+            if not disable and last and last["status"]=="ACTIVE" and last["value"]==value:
+                return last["sha256"]
+            if len(history)>=64:raise ProtocolError("POLICY_CAPACITY")
+            row={"account":self.account,"project":self.project,"key":key,"origin":origin,
+                "value":last["value"] if disable else value,"status":"DISABLED" if disable else "ACTIVE",
+                "revision":len(history)+1,"previous":expected_revision}
+            row["sha256"]=LocalKnowledge._digest(row)
+            rows.setdefault(origin+":"+key,[]).append(row)
+            return row["sha256"]
+        return self.store.change(action)
+
+    def record_owner_selection(self,key,value,*,expected_revision):
+        """Only trusted owner-facing application code; never expose as a model tool."""
+        return self._append(key,value,"OWNER_SELECTION",expected_revision)
+
+    def record_inferred_suggestion(self,key,value,*,expected_revision):
+        return self._append(key,value,"INFERRED_SUGGESTION",expected_revision)
+
+    def disable(self,key,origin,*,expected_revision):
+        return self._append(key,None,origin,expected_revision,True)
+
+    def inspect(self):
+        rows=self._rows(self.store.read());out=[]
+        for key in sorted(self.OPTIONS):
+            for origin in ("OWNER_SELECTION","INFERRED_SUGGESTION"):
+                history=self._history(rows,key,origin)
+                if history:
+                    out.append({"history":history,"classification":"LOCAL_ONLY",
+                        "authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED"})
+        return out

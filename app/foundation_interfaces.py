@@ -1200,3 +1200,72 @@ def ctl_startup_status_history(comments):
                 "note":"Runner側の報告。現PCの再測定、Work環境の同一性、科学研究権限は証明しない。"}
     except (ValueError,TypeError,KeyError,AttributeError,UnicodeError,RecursionError):
         raise ProtocolError("CTL-001起動時報告の形式または範囲が不正です") from None
+
+
+# H07/H10: local, non-authorizing update/launch evidence. No network.
+UPDATE_CONTINUITY_KEYS=("books","selected_conversations","drafts","projects","runs",
+                        "usage_daily","usage_project_daily","usage_limits",
+                        "ctl_cycle_history","ctl_last_cycle","ctl_runner_folder",
+                        "integrated_github_target","integrated_update_settings")
+def update_continuity(state):
+    return {k:hashlib.sha256(json.dumps(state.get(k),sort_keys=True,ensure_ascii=True,
+              separators=(",",":"),allow_nan=False).encode()).hexdigest() for k in UPDATE_CONTINUITY_KEYS}
+
+def integrated_target_config(repo,branch,base):
+    from app.github_mcp_bridge import GitHubReadBridge
+    parts=repo.split("/")
+    if len(parts)!=2:raise ValueError("GITHUB_TARGET")
+    GitHubReadBridge(*parts,"refs/heads/"+branch)
+    GitHubReadBridge(*parts,"refs/heads/"+base)
+    if any(len(x)>240 for x in (repo,branch,base)):raise ValueError("GITHUB_TARGET")
+    return {"repository":repo,"branch":branch,"base":base}
+
+def record_update_intent(store,old,manifest,automatic,now):
+    from app import integrated_update as update
+    import uuid
+    update.validate(manifest)
+    if type(old)is not int or old<1 or manifest["revision"]<=old or type(automatic)is not bool or not re.fullmatch(r"[0-9a-f]{64}",manifest["manifest_hash"]):
+        raise ValueError("UPDATE_INTENT")
+    def record(s):
+        if s.get("integrated_update_intent"):raise ValueError("UPDATE_INTENT_PENDING")
+        s["integrated_update_intent"]={"id":uuid.uuid4().hex,"from":old,"to":manifest["revision"],
+            "commit":manifest["commit"],"manifest_hash":manifest["manifest_hash"],"files":dict(manifest["files"]),
+            "automatic":automatic,"started":now,"continuity":update_continuity(s)}
+    store.change(record)
+
+def measure_update_launch(store,root,now):
+    from app import integrated_update as update
+    root=Path(root).resolve()
+    state=store.read();intent=state.get("integrated_update_intent")
+    if intent is None:return None
+    # Do not infer successful helper restart or external AI access from a
+    # subsequent GUI initialization, even when the installed bytes match.
+    expected=update.validate({"channel":update.CHANNEL,"commit":intent["commit"],"revision":intent["to"],"files":intent["files"]})
+    actual=int(update.safe(root,update.VERSION).read_text().strip())
+    checks={}
+    for name,digest in expected["files"].items():
+        p=update.safe(root,name)
+        checks[name]=p.is_file() and p.stat().st_size<=update.MAX_FILE and hashlib.sha256(p.read_bytes()).hexdigest()==digest
+    current=update_continuity(state)
+    continuity={k:current[k]==intent["continuity"].get(k) for k in UPDATE_CONTINUITY_KEYS}
+    matched=actual==intent["to"] and all(checks.values()) and all(continuity.values()) and not update.journal(root,update.PENDING).exists()
+    receipt={"schema":"chappy-update-launch-v1","id":intent["id"],"from":intent["from"],"target":intent["to"],
+             "observed_revision":actual,"commit":intent["commit"],"manifest_hash":intent["manifest_hash"],
+             "automatic_requested":intent["automatic"],"observed_at":now,
+             "state":"MATCHED_AT_GUI_LAUNCH" if matched else "NEEDS_REVIEW",
+             "files_matched":sum(checks.values()),"files_total":len(checks),
+             "mismatched_files":[k for k,v in checks.items() if not v],
+             "continuity":continuity,"helper_restart_verified":False,
+             "note":"GUI初期化後のローカル照合。自動再起動の主体・API認証・無人運転は未証明。"}
+    def record(s):
+        if s.get("integrated_update_intent")!=intent:raise ValueError("UPDATE_INTENT_CHANGED")
+        s.pop("integrated_update_intent")
+        s["integrated_update_receipts"]=(s.get("integrated_update_receipts",[])+[receipt])[-20:]
+    store.change(record)
+    return receipt
+
+def update_retry_allowed(state,manifest):
+    # A mismatch is not resolved by repeatedly applying the same release.
+    if state.get("integrated_update_intent"):return False
+    rows=state.get("integrated_update_receipts",[])
+    return not any(x.get("manifest_hash")==manifest.get("manifest_hash") and x.get("state")!="MATCHED_AT_GUI_LAUNCH" for x in rows[-20:])

@@ -56,6 +56,7 @@ class IntegratedApp(FoundationApp):
         ttk.Label(self.branchentry.master,text="ブランチ：").pack(side="left",before=self.branchentry)
         self.repo.trace_add("write",self.restore_github_token)
         self.restore_github_token()
+        self.restore_github_target()
         self.usagevault=self._vault("collaboration-usage.dpapi")
         self.reviewvault=self._vault("collaboration-reviews.dpapi")
         self.chatvault=self._vault("collaboration-chats.dpapi")
@@ -94,6 +95,35 @@ class IntegratedApp(FoundationApp):
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
         self.restore_model()
+        self.update_launch_check_failed=False
+        root.after_idle(self.record_launch_evidence)
+
+    def restore_github_target(self):
+        from app.foundation_interfaces import integrated_target_config
+        cfg=self.store.read().get("integrated_github_target")
+        if cfg is None:return
+        try:
+            target=integrated_target_config(cfg["repository"],cfg["branch"],cfg["base"])
+            self.repo.set(target["repository"]);self.branch.set(target["branch"]);self.writebase.set(target["base"])
+            # Target is a preference, never an authorization to send or write.
+            self.enabled.set(False);self.write_enabled.set(False)
+        except (ProtocolError,ValueError,TypeError,KeyError,AttributeError):
+            self.status.set("保存済みGitHub対象を復元できませんでした")
+
+    def save_github_target(self):
+        from app.foundation_interfaces import integrated_target_config
+        target=integrated_target_config(self.repo.get().strip(),self.branch.get().strip(),self.writebase.get().strip())
+        self.store.change(lambda s:s.update(integrated_github_target=target))
+
+    def record_launch_evidence(self):
+        from app.foundation_interfaces import measure_update_launch
+        try:
+            receipt=measure_update_launch(self.store,ROOT,int(time.time()))
+            if receipt:
+                self.status.set("更新後のローカル照合："+("一致" if receipt["state"]=="MATCHED_AT_GUI_LAUNCH" else "要確認・自動再試行なし"))
+        except Exception:
+            self.update_launch_check_failed=True
+            self.status.set("更新後の照合記録を確認できません。自動更新停止")
 
     def _vault(self,name):
         v=WindowsVault();v.path=self.vault.path.parent/name;return v
@@ -1455,6 +1485,9 @@ class IntegratedApp(FoundationApp):
         if self.ctl_active.is_set():
             self.ctl_stop.set()
             messagebox.showinfo("停止中","Trading Labの通信終了後に閉じてください",parent=self.root);return
+        if not self.busy and not self.scheduler.jobs:
+            try:self.save_github_target()
+            except (ProtocolError,ValueError,TypeError,KeyError,OSError):pass
         return super().close()
 
     def sandbox_dialog(self):
@@ -1647,14 +1680,14 @@ class IntegratedApp(FoundationApp):
         d.protocol("WM_DELETE_WINDOW",close);render()
 
     def update_idle(self):
-        return (not self.busy and not self.scheduler.jobs and not self.lab_open and
+        return (not self.busy and not self.scheduler.jobs and not self.lab_open and not self.ctl_active.is_set() and
                 not self.scheduler.updating and not any(isinstance(w,tk.Toplevel) and w.winfo_exists()
                 for w in self.root.winfo_children()))
 
     def auto_check(self):
         cfg=self.store.read().get("integrated_update_settings",{})
         interval=max(1,int(cfg.get("minutes",10)))*60
-        if cfg.get("automatic",False) and self.update_idle() and not self.integrated_checking:
+        if cfg.get("automatic",False) and not self.update_launch_check_failed and self.update_idle() and not self.integrated_checking:
             if self.integrated_release and self.integrated_release[1]["revision"]>self.integrated_release[0]:
                 # Recheck if a previous confirmation is stale; helper also checks exact manifest hash.
                 self.safe(lambda:self.install_update(automatic=True))
@@ -1707,6 +1740,14 @@ class IntegratedApp(FoundationApp):
         self.integrated_update_info=tk.StringVar()
         ttk.Label(d,textvariable=self.integrated_update_info,wraplength=620,padding=12).pack(fill="both",expand=True)
         self.refresh_update_view()
+        def show_evidence():
+            report=tk.Toplevel(d);report.title("更新・再起動のローカル照合記録");report.geometry("760x520")
+            area=tk.Text(report,wrap="word");area.pack(fill="both",expand=True)
+            state=self.store.read()
+            area.insert("1.0",readable_details({"receipts":state.get("integrated_update_receipts",[]),
+                "pending":bool(state.get("integrated_update_intent")),
+                "note":"未観測の更新を成功と扱わない。外部送信なし。"}));area.configure(state="disabled")
+        ttk.Button(d,text="更新・再起動の照合記録",command=lambda:self.safe(show_evidence)).pack(anchor="w",padx=12)
         bar=ttk.Frame(d);bar.pack(fill="x",padx=12,pady=8)
         ttk.Button(bar,text="最新版を今すぐ確認",command=lambda:self.safe(self.check_updates)).pack(side="left")
         def install():
@@ -1721,14 +1762,23 @@ class IntegratedApp(FoundationApp):
         if m["revision"]<=old:
             if not automatic:messagebox.showinfo("更新","最新版です")
             return
+        from app.foundation_interfaces import record_update_intent,update_retry_allowed
+        if automatic and (self.update_launch_check_failed or not update_retry_allowed(self.store.read(),m)):
+            self.integrated_release=None
+            self.status.set("同じ更新の自動再試行を停止しました")
+            return
         if not automatic and not messagebox.askyesno("統合版更新",m.get("notes","")+
                "\n固定コミット・SHA256検証・バックアップ後に更新して再起動します。"):return
         self.scheduler.updating=True
         try:
             self.save_draft()
+            self.save_github_target()
+            record_update_intent(self.store,old,m,automatic,int(time.time()))
             flags={"creationflags":subprocess.CREATE_NO_WINDOW} if os.name=="nt" else {}
             subprocess.Popen([sys.executable,str(ROOT/"integrated_update_helper.py"),
                              "--manifest-hash",m["manifest_hash"]],cwd=ROOT,**flags)
         except Exception:
-            self.scheduler.updating=False;raise
+            self.scheduler.updating=False
+            self.update_launch_check_failed=True
+            raise
         self.token=None;self.root.destroy()

@@ -1499,3 +1499,44 @@ class TradingLabStartupStatusTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):ctl_startup_status_history([row(1,obj),row(2,obj)])
         wrong=row(1,obj);wrong["user"]["id"]=123
         with self.assertRaises(ProtocolError):ctl_startup_status_history([wrong])
+
+
+class IntegratedLaunchEvidenceTests(unittest.TestCase):
+    setUp=IntegratedUpdateTests.setUp
+    reader=IntegratedUpdateTests.reader
+    # Reuse the existing fixed updater fixture and simulate a later GUI launch
+    # without subprocesses or actual account/network access.
+    def test_measure_update_and_state_continuity(self):
+        from app.foundation_interfaces import record_update_intent,measure_update_launch,update_retry_allowed
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        store=Store(Vault())
+        store.change(lambda s:s.update(books={"fixture":{}},drafts={"fixture":{"id":"draft"}},usage_daily={"day":{"requests":2}}))
+        old,m=self.update.check(self.root,self.reader)
+        record_update_intent(store,old,m,True,100)
+        self.assertFalse(update_retry_allowed(store.read(),m))
+        self.update.apply(self.root,m["manifest_hash"],self.reader)
+        receipt=measure_update_launch(store,self.root,101)
+        self.assertEqual(receipt["state"],"MATCHED_AT_GUI_LAUNCH")
+        self.assertEqual(receipt["files_matched"],21)
+        self.assertTrue(all(receipt["continuity"].values()))
+        self.assertFalse(receipt["helper_restart_verified"])
+        self.assertIsNone(measure_update_launch(store,self.root,102))
+    def test_unapplied_or_changed_state_is_not_success_and_no_auto_retry(self):
+        from app.foundation_interfaces import record_update_intent,measure_update_launch,update_retry_allowed
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        store=Store(Vault());old,m=self.update.check(self.root,self.reader)
+        record_update_intent(store,old,m,True,100)
+        store.change(lambda s:s.update(usage_daily={"changed":1}))
+        receipt=measure_update_launch(store,self.root,101)
+        self.assertEqual(receipt["state"],"NEEDS_REVIEW")
+        self.assertFalse(receipt["continuity"]["usage_daily"])
+        self.assertEqual(receipt["observed_revision"],1)
+        self.assertFalse(update_retry_allowed(store.read(),m))
+    def test_target_restore_has_no_permission_fields(self):
+        from app.foundation_interfaces import integrated_target_config
+        from app.siwc_protocol import ProtocolError
+        self.assertEqual(integrated_target_config("example/repo","chappy-work/dev","main"),
+            {"repository":"example/repo","branch":"chappy-work/dev","base":"main"})
+        with self.assertRaises(ProtocolError):integrated_target_config("example/repo","../escape","main")

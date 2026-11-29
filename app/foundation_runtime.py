@@ -77,17 +77,45 @@ class Runtime:
 
     def before_request(self):
         self.check()
-        self.data['requests']+=1
-        self.data['phase']='request_in_flight'
-        self.save()
+        # Reserve request capacity atomically across parallel sessions.
+        def reserve(s):
+            limits=s.get('usage_limits',{})
+            day=datetime.now(timezone.utc).astimezone().date().isoformat()
+            project_key=day+' / '+self.project
+            initial=lambda:dict(requests=0,input_tokens=0,output_tokens=0,usage_missing=0)
+            daily=s.setdefault('usage_daily',{}).setdefault(day,initial())
+            project=s.setdefault('usage_project_daily',{}).setdefault(project_key,initial())
+            for prefix,total in [('daily',daily),('project',project)]:
+                requests=total['requests'];tokens=total['input_tokens']+total['output_tokens']
+                request_cap=limits.get(prefix+'_requests',0);token_cap=limits.get(prefix+'_tokens',0)
+                if request_cap and requests>=request_cap:raise ProtocolError(prefix+': 合計リクエスト上限です')
+                if token_cap and tokens>=token_cap:raise ProtocolError(prefix+': 合計トークン上限です')
+                if token_cap and total['usage_missing']:raise ProtocolError(prefix+': 利用量不明のため上限を保証できません')
+            daily['requests']+=1;project['requests']+=1
+            data=dict(self.data);data['requests']+=1;data['phase']='request_in_flight'
+            data['request_day']=day
+            s.setdefault('runs',{})[self.id]=data
+            return data
+        self.data=self.store.change(reserve)
+        self.notify('run',self.id)
 
     def on_response(self,response):
         usage=response.get('usage')
+        measured={'input_tokens':0,'output_tokens':0,'usage_missing':0}
         if not isinstance(usage,dict) or any(type(usage.get(k))is not int or usage[k]<0 for k in ('input_tokens','output_tokens')):
             self.data['usage_missing']+=1
+            measured['usage_missing']=1
         else:
             self.data['input_tokens']+=usage['input_tokens'];self.data['output_tokens']+=usage['output_tokens']
-        self.data['phase']='response_received';self.save()
+            measured.update(input_tokens=usage['input_tokens'],output_tokens=usage['output_tokens'])
+        self.data['phase']='response_received'
+        def record(s):
+            day=self.data['request_day']
+            for total in [s['usage_daily'][day],s['usage_project_daily'][day+' / '+self.project]]:
+                for k,v in measured.items():total[k]+=v
+            s['runs'][self.id]=dict(self.data)
+        self.store.change(record)
+        self.notify('run',self.id)
 
     def on_tool(self):
         if self.data['tools']>=self.budget.tools:raise ProtocolError('ツール回数の上限です')
@@ -112,6 +140,15 @@ class Runtime:
             self.state('stopped' if self.control.stop.is_set() else 'budget_reached')
         except Exception as exc:
             # Only reviewed checkpoints may resume. No automatic replay of ambiguous tool effects.
+            if self.data['phase']=='request_in_flight':
+                self.data['usage_missing']+=1
+                def missing(s):
+                    day=self.data.get('request_day')
+                    if day:
+                        s['usage_daily'][day]['usage_missing']+=1
+                        s['usage_project_daily'][day+' / '+self.project]['usage_missing']+=1
+                    s['runs'][self.id]=dict(self.data)
+                self.store.change(missing)
             self.data['error']=str(exc) if isinstance(exc,ProtocolError) else 'ローカル処理エラー'
             self.state('stopped' if self.control.stop.is_set() and self.data['phase']=='checkpoint' else 'needs_review')
             raise

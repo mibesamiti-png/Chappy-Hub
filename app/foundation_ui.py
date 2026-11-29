@@ -16,7 +16,7 @@ from app.foundation_conversations import ConversationBook, display_text
 from app.foundation_store import Store, vault_lock
 from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs
 from app.foundation_projects import Workspace, LocalTools, register_project
-from app.foundation_python import detect_python, trusted_smoke
+from app.foundation_python import detect_python, trusted_smoke, inspect_libraries, create_venv
 from app.siwc_desktop_core import account_key, live_turn, ensure_session
 from app.siwc_login import Session
 from app.siwc_protocol import ProtocolError
@@ -50,6 +50,20 @@ class FoundationApp(BaseApp):
         self.model.bind('<<ComboboxSelected>>',self.save_model)
         self.scheduler.set_limit(int(self.store.read().get('concurrency',1)))
         self.root.after(1000,self.auto_check)
+        self.root.after(5000,self.save_draft_tick)
+
+    def save_draft(self):
+        if self.book and self.cid and self.cid in self.book.chats:
+            cid=self.cid;content=self.prompt.get('1.0','end-1c')
+            self.store.change(lambda s:s.setdefault('drafts',{}).setdefault(self.book.key,{}).__setitem__(cid,content))
+
+    def save_draft_tick(self):
+        self.safe(self.save_draft)
+        self.root.after(5000,self.save_draft_tick)
+
+    def restore_draft(self):
+        self.prompt.delete('1.0','end')
+        if self.book and self.cid:self.prompt.insert('1.0',self.store.read().get('drafts',{}).get(self.book.key,{}).get(self.cid,''))
 
     def safe(self,fn):
         try:return fn()
@@ -125,18 +139,19 @@ class FoundationApp(BaseApp):
 
     def reload_sessions(self):
         if not self.book:return
+        self.save_draft()
         chats=self.book.visible(self.search.get())
         self.sessions.configure(state='normal');self.sessions.delete(0,'end');self.ids=list(chats)
         for cid,c in chats.items():self.sessions.insert('end',(c.get('group','')+' / ' if c.get('group') else '')+c['name'])
         selected=self.book.selected()
         self.cid=selected if selected in chats else next(iter(chats),None)
         if self.cid:self.sessions.selection_set(self.ids.index(self.cid))
-        self.restore_model();self.render()
+        self.restore_model();self.restore_draft();self.render()
 
     def select_session(self,event=None):
         selection=self.sessions.curselection()
         if selection:
-            self.cid=self.ids[selection[0]];self.book.select(self.cid);self.restore_model();self.render()
+            self.save_draft();self.cid=self.ids[selection[0]];self.book.select(self.cid);self.restore_model();self.restore_draft();self.render()
 
     def restore_model(self):
         if not self.book or not self.cid:return
@@ -313,6 +328,14 @@ class FoundationApp(BaseApp):
                 self.prompt.delete('1.0','end');self.prompt.insert('1.0',runs[rid].get('prompt','続けてください'))
                 self._send_prompt(rid)
         ttk.Button(d,text='保存地点から再開',command=lambda:self.safe(resume)).pack(side='left');self.refresh_runs()
+        def limits():
+            old=self.store.read().get('usage_limits',dict(daily_requests=0,daily_tokens=0,project_requests=0,project_tokens=0))
+            value=simpledialog.askstring('日別・プロジェクト別の共有上限','0は共有上限なし。実行ごとの有限予算は引き続き必要です。\nJSON:',initialvalue=json.dumps(old),parent=d)
+            if value:
+                new=json.loads(value)
+                if set(new)!=set(old) or not all(type(v)is int and 0<=v<=100000000 for v in new.values()):raise ProtocolError('上限の設定値が不正です')
+                self.store.change(lambda s:s.__setitem__('usage_limits',new))
+        ttk.Button(d,text='共有利用上限',command=lambda:self.safe(limits)).pack(side='left')
 
     def refresh_runs(self):
         runs=self.store.read().get('runs',{})
@@ -322,7 +345,10 @@ class FoundationApp(BaseApp):
             t=totals.setdefault(key,{'requests':0,'input_tokens':0,'output_tokens':0,'tools':0,'seconds':0,'usage_missing':0})
             for k in t:t[k]+=r.get(k,0)
         text='ChatGPTプランの残量：取得不可。表示はこのアプリが取得した利用量です。\n\n'
-        text+=json.dumps({'集計':totals,'実行':runs,'固定Pythonテスト':self.store.read().get('python_tests',[])},ensure_ascii=False,indent=2)
+        state=self.store.read()
+        text+=json.dumps({'実行開始日ごとの集計':totals,'日別API利用量':state.get('usage_daily',{}),
+                         '日別プロジェクトAPI利用量':state.get('usage_project_daily',{}),'実行':runs,
+                         '固定Pythonテスト':state.get('python_tests',[])},ensure_ascii=False,indent=2)
         self.runs_text.configure(state='normal');self.runs_text.delete('1.0','end');self.runs_text.insert('1.0',text);self.runs_text.configure(state='disabled')
 
     def projects_dialog(self):
@@ -383,6 +409,20 @@ class FoundationApp(BaseApp):
             self.start(work)
         ttk.Button(d,text='Python検出・固定テスト',command=lambda:self.safe(smoke)).pack(side='left')
         ttk.Button(d,text='Python候補',command=lambda:messagebox.showinfo('Python','\n'.join(detect_python()))).pack(side='left')
+        def environment(venv=False):
+            pid,p=current();python=p.get('python') or detect_python()[0]
+            label='新規.venvを作成します（pipなし）。既存環境は上書きしません。' if venv else 'ライブラリのメタデータだけを読み取ります。'
+            if not self.approve_dialog('PYTHON ENVIRONMENT',{'python':python,'project':p['root'],'action':label}):return
+            def work():
+                result=create_venv(python,p['root'],lambda *_:True,self.stop) if venv else inspect_libraries(python,lambda *_:True,self.stop)
+                self.store.change(lambda s:s.setdefault('python_tests',[]).append(result))
+                if venv and result['exit_code']==0:
+                    exe=Path(p['root'])/'.venv'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
+                    self.store.change(lambda s:s['projects'][pid].__setitem__('python',str(exe)))
+                self.events.put(('status','Python環境操作が終了しました。実行状況画面で結果を確認してください'))
+            self.start(work)
+        ttk.Button(d,text='ライブラリ確認',command=lambda:self.safe(environment)).pack(side='left')
+        ttk.Button(d,text='新規venv（pipなし）',command=lambda:self.safe(lambda:environment(True))).pack(side='left')
         reload()
 
     def auto_check(self):
@@ -426,6 +466,7 @@ class FoundationApp(BaseApp):
         if m['revision']<=old:messagebox.showinfo('更新','最新版です');return
         if not automatic and not messagebox.askyesno('更新して再起動',m.get('notes','')+'\nバックアップ・整合性検証後に更新して再起動します。'):return
         self.scheduler.updating=True
+        self.save_draft()
         try:
             flags={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
             subprocess.Popen([sys.executable,str(ROOT/'foundation_update_helper.py'),'--manifest-hash',m['manifest_hash']],cwd=ROOT,**flags)
@@ -435,4 +476,4 @@ class FoundationApp(BaseApp):
     def close(self):
         if self.scheduler.jobs or self.busy:
             self.stop_all();messagebox.showinfo('停止中','停止を要求しました。通信終了後、もう一度閉じてください');return
-        self.token=None;self.root.destroy()
+        self.safe(self.save_draft);self.token=None;self.root.destroy()

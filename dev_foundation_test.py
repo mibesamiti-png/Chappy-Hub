@@ -17,7 +17,7 @@ from app.foundation_store import Store
 from app.foundation_conversations import ConversationBook, display_text
 from app.foundation_projects import Workspace, LocalTools, register_project
 from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs
-from app.foundation_python import trusted_smoke, execute_generated
+from app.foundation_python import trusted_smoke, execute_generated, inspect_libraries, create_venv
 from app.siwc_protocol import ProtocolError
 from app.siwc_desktop_core import turn
 from app.siwc_transport import completed_response
@@ -199,6 +199,34 @@ class FoundationTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):execute_generated('print(1)',approved=True)
         with self.assertRaises(ProtocolError):trusted_smoke(sys.executable,lambda *_:False,threading.Event())
 
+    def test_shared_request_reservation_across_sessions(self):
+        self.store.change(lambda s:s.__setitem__('usage_limits',{'daily_requests':1}))
+        a=self.runtime();b=Runtime(self.store,'other',self.pid,Budget(),Control())
+        a.before_request()
+        with self.assertRaises(ProtocolError):b.before_request()
+        self.assertEqual(b.data['requests'],0)
+        a.on_response({'usage':{'input_tokens':10,'output_tokens':3}})
+        total=next(iter(self.store.read()['usage_daily'].values()))
+        self.assertEqual(total['requests'],1);self.assertEqual(total['input_tokens'],10)
+
+    def test_failed_transport_usage_is_unknown(self):
+        r=self.runtime()
+        def execute(prompt,run):run.before_request();raise ProtocolError('fixture interrupted')
+        with self.assertRaises(ProtocolError):r.run('start',execute,lambda *_:None)
+        self.assertEqual(r.data['usage_missing'],1)
+        self.assertEqual(next(iter(self.store.read()['usage_daily'].values()))['usage_missing'],1)
+
+    def test_library_inspection_reads_metadata(self):
+        result=inspect_libraries(sys.executable,lambda *_:True,threading.Event())
+        self.assertEqual(result['exit_code'],0)
+        self.assertIsInstance(json.loads(result['stdout'])['libraries'],list)
+
+    def test_create_fresh_venv_never_replaces_existing(self):
+        result=create_venv(sys.executable,self.root,lambda *_:True,threading.Event())
+        self.assertEqual(result['exit_code'],0,result['stderr'])
+        self.assertTrue((self.root/'.venv/pyvenv.cfg').is_file())
+        with self.assertRaises(ProtocolError):create_venv(sys.executable,self.root,lambda *_:True,threading.Event())
+
 class UpdateTests(unittest.TestCase):
     def setUp(self):
         t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);self.root=Path(t.name).resolve();(self.root/'app').mkdir()
@@ -249,6 +277,36 @@ class GuiTests(unittest.TestCase):
             self.assertIn('会話',app.sessions.get(0));self.assertNotIn('[DONE]',app.transcript.get('1.0','end'))
             app.runs_dialog();app.projects_dialog();app.updates_dialog();root.update()
             app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
+    def test_gui_send_stream_save_and_finite_completion(self):
+        import tkinter as tk
+        from app.foundation_ui import FoundationApp
+        root=tk.Tk();root.withdraw()
+        errors=[]
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            app.book=ConversationBook(h,'fixture');cid=app.book.create('送信試験')
+            app.catalog=[{'slug':'fixture','display_name':'Synthetic model'}]
+            app.model['values']=['Synthetic model'];app.model.current(0)
+            app.reload_sessions();app.prompt.insert('1.0','hello')
+            async def fake_turn(*args,**kwargs):
+                kwargs['before_request']();kwargs['on_delta']('保存しました')
+                kwargs['on_response']({'usage':{'input_tokens':2,'output_tokens':3}})
+                return '保存しました [DONE]'
+            with patch('app.foundation_ui.live_turn',fake_turn),patch('app.foundation_ui.messagebox.askyesno',return_value=True),patch('app.foundation_ui.messagebox.showerror',side_effect=lambda *x,**_:errors.append(x)):
+                app._send_prompt()
+                deadline=time.monotonic()+5
+                while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                app.poll();root.update()
+                self.assertFalse(errors,errors)
+                self.assertEqual(len(app.book.history(cid)),2)
+                run=next(iter(app.store.read()['runs'].values()))
+                self.assertEqual(run['state'],'completed');self.assertEqual(run['requests'],1)
+                self.assertNotIn('[DONE]',app.transcript.get('1.0','end'))
+                app.close()
         finally:
             try:root.destroy()
             except tk.TclError:pass

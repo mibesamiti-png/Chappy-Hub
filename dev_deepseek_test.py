@@ -134,3 +134,27 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         archive.finish(rid,"stopped")
         self.assertEqual(ReviewArchive(av).list()[0]["state"],"stopped")
         self.assertEqual(ReviewArchive(av).list()[0]["records"][0]["output"],"answer")
+
+
+    def test_lab_conversations_restore_and_provider_boundary(self):
+        from copy import deepcopy
+        from app.collaboration_chats import LabChats
+        class Vault:
+            def __init__(self):self.state={}
+            def load(self):return deepcopy(self.state)
+            def save(self,s):self.state=deepcopy(s)
+        v=Vault();a=LabChats(v);cid=a.create("chat")
+        a.append(cid,[{"role":"user","content":"question","provider":"GPT","model":"gpt","kind":"single"},
+                      {"role":"assistant","content":"answer","provider":"GPT","model":"gpt","kind":"single"},
+                      {"role":"assistant","content":"peer","provider":"DeepSeek","model":"deepseek-flash","kind":"joint"}])
+        a.draft(cid,"draft");b=LabChats(v)
+        self.assertEqual(b.selected(),cid)
+        self.assertEqual(b.list()[cid]["draft"],"draft")
+        self.assertEqual(len(b.history(cid,"GPT","gpt")),2)
+        self.assertEqual(b.history(cid,"DeepSeek","deepseek-flash"),[])
+        old=b.import_gpt("old",[{"role":"user","content":"old question"},{"role":"assistant","content":"old answer"}])
+        self.assertEqual(len(b.list()[old]["messages"]),2)
+        self.assertEqual(b.history(old,"GPT","gpt"),[])
+        self.assertEqual(len(b.list()[cid]["messages"]),3)
+        b.rename(cid,"renamed")
+        self.assertEqual(LabChats(v).list()[cid]["name"],"renamed")

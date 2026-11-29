@@ -359,8 +359,9 @@ class IntegratedApp(FoundationApp):
         from app.github_mcp_bridge import GitHubReadBridge
         if self.batch_window and self.batch_window.winfo_exists():self.batch_window.lift();return
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
-        if not self.enabled.get() or not self.token or not self.catalog or not self.deepseek_key:
-            raise ProtocolError("GitHub連携・トークン・GPT認証・DeepSeekキーが必要です")
+        missing=[label for label,value in (("GitHub連携の有効チェック",self.enabled.get()),("GitHubトークン",self.token),
+            ("GPTモデル取得",self.catalog),("DeepSeek APIキー",self.deepseek_key)) if not value]
+        if missing:raise ProtocolError("不足している設定："+"、".join(missing))
         parts=self.repo.get().strip().split("/")
         if len(parts)!=2:raise ProtocolError("リポジトリを指定してください")
         owner,repo=parts;branch=self.branch.get().strip();token=self.token
@@ -376,6 +377,9 @@ class IntegratedApp(FoundationApp):
         modelbar=ttk.Frame(d);modelbar.pack(fill="x")
         gm=ttk.Combobox(modelbar,values=[m["display_name"] for m in self.catalog],state="readonly");gm.pack(side="left");gm.current(0)
         dm=ttk.Combobox(modelbar,values=MODELS,state="readonly");dm.pack(side="left");dm.current(0)
+        scoped=tk.BooleanVar(value=False)
+        ttk.Checkbutton(d,text="限定自動実行：成果ファイルの新規作成・ハッシュ一致の読取だけを一括承認",variable=scoped).pack(anchor="w")
+        ttk.Label(d,text="限定モードは既存ファイル変更・任意ファイル読取・フォルダ作成を拒否。途中のAPI確認は省略。").pack(anchor="w")
         publish=tk.BooleanVar(value=False)
         ttk.Checkbutton(d,text="終了後にGitHubへ測定結果JSONを報告（別途承認・workブランチのみ）",variable=publish).pack(anchor="w")
         view=tk.Text(d,wrap="word");view.pack(fill="both",expand=True)
@@ -412,10 +416,15 @@ class IntegratedApp(FoundationApp):
             project=self.store.read()["projects"][pid];perms=project["permissions"]
             if not perms.get("send_files") or not perms.get("write"):raise ProtocolError("プロジェクト権限が変更されました")
             workspace=Workspace(project["root"],self.store,pid)
-            from app.ai_collaboration import batch_objective
+            from app.ai_collaboration import batch_objective,ScopedBatchTools
+            limited=bool(scoped.get())
+            targets=[]
             for job in plan["jobs"]:
-                workspace.path(job["objective_path"])
+                target=workspace.path(job["objective_path"])
                 if batch_objective(workspace,job):raise ProtocolError("開始時点で完了条件成立: "+job["id"])
+                if limited and (target.exists() or not target.parent.is_dir() or target in targets):
+                    raise ProtocolError("限定モードには重複しない未作成の成果ファイルが必要です: "+job["id"])
+                targets.append(target)
             gm_id=self.catalog[gm.current()]["slug"];dm_id=dm.get();catalog=list(self.catalog)
             report_config=None
             if publish.get():
@@ -426,13 +435,26 @@ class IntegratedApp(FoundationApp):
                 report_config=(str(files[0].resolve()),owner,repo,branch,base,token)
             if not self.approve_dialog("固定ジョブ列の実行",{"snapshot":snap,"project":project["root"],
                 "models":[gm_id,dm_id],"max_requests":12*len(plan["jobs"]),"max_seconds":900,
-                "report":bool(report_config),"note":"各API送信・操作は個別承認。DeepSeekは有料。最初の不一致で停止。"}):return
+                "report":bool(report_config),"limited_auto":limited,"note":(
+                    "この実行限り、固定GPT・DeepSeekモデルへの課題・許可済み成果データ送信を一括承認。指定パスへのハッシュ一致の新規書込のみ。範囲外は停止。GitHub報告は別途承認。"
+                    if limited else "各API送信・ファイル操作は個別承認。工程開始の重複確認なし。")
+                    +" DeepSeekは有料。最初の不一致で停止。トークン上限は処理中要求分を超える場合があります。"}):return
             d.grab_set();control.stop.clear();active.set();loaded.clear()
             import uuid
             budget=Budget(turns=3*len(plan["jobs"]),requests=12*len(plan["jobs"]),tools=9*len(plan["jobs"]),
                           seconds=900,tokens=100000,interval=0,early_done=False)
             runtime=Runtime(self.store,"batch:"+uuid.uuid4().hex,pid,budget,control,lambda k,v:self.events.put((k,v)))
-            runtime.github_write=bool(report_config);runtime.data.update(provider="Batch",batch_snapshot=snap);runtime.save()
+            runtime.github_write=bool(report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited);runtime.save()
+            scoped_events=[]
+            def check_scope():
+                runtime.check()
+                p=self.store.read().get("projects",{}).get(pid,{})
+                if p.get("root")!=project["root"] or not all(p.get("permissions",{}).get(k) for k in ("send_files","write")):
+                    raise ProtocolError("プロジェクトの承認範囲が変更されました")
+            def stage_approve(name,model,prompt):
+                check_scope()
+                messages.append(("progress",runtime.data["batch_job"]+" / "+name+" 実行中（工程 "+str(runtime.data["turns"]+1)+"/"+str(budget.turns)+"）"))
+                return not control.stop.is_set()
             client=DeepSeekClient(self.deepseek_key)
             def approve(name,model,prompt):
                 event=threading.Event();answer=[]
@@ -455,13 +477,19 @@ class IntegratedApp(FoundationApp):
                 def operation(action,args):
                     runtime.check()
                     return approve(name+" / "+action,model,json.dumps({"project":project["root"],"operation":args},ensure_ascii=False))
-                def body(req):return operation("API送信",req)
+                def body(req):
+                    if not limited:return operation("API送信",req)
+                    check_scope()
+                    if req.get("model")!=model:raise ProtocolError("承認済みモデルと異なります")
+                    return not control.stop.is_set()
                 def send(req):
                     if not body(req):raise ProtocolError("送信拒否")
                     before();response=client._call("/responses",req,stopped=control.stop.is_set);report(response);return response
                 async def complete(history,prompt,model,**kwargs):
                     nonlocal rid
                     local=LocalTools(workspace,{"send_files":True,"write":runtime.data["batch_stage"]==1})
+                    if limited:
+                        local=ScopedBatchTools(local,plan,runtime.data["batch_job"],runtime.data["batch_stage"],check_scope,scoped_events)
                     try:
                         if name=="GPT":
                             return await live_turn(self.vault,history,prompt,model,catalog,None,operation,control.stop.is_set,
@@ -486,10 +514,11 @@ class IntegratedApp(FoundationApp):
             def work():
                 try:
                     result=run_job_batch(runtime,plan,workspace,[participant("GPT",gm_id),participant("DeepSeek",dm_id)],
-                        approve=approve,notify=lambda rec:messages.append(("progress",rec["job"]+" / "+rec["role"]+" 完了")))
+                        approve=stage_approve,notify=lambda rec:messages.append(("progress",rec["job"]+" / "+rec["role"]+" 完了")))
                 except Exception as e:
                     result={"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],
                             "results":runtime.data.get("batch_results",[]),"error":str(e) if isinstance(e,ProtocolError) else "ジョブ処理エラー"}
+                result["limited_auto"]=limited;result["observed_operations"]=list(scoped_events)
                 result["report_status"]="NOT_REQUESTED"
                 if report_config:
                     if control.stop.is_set():result["report_status"]="STOPPED"

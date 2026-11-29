@@ -254,3 +254,53 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
     return {"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],"results":results,
             "completed":sum(x["status"]=="PASS" for x in results),"total":len(jobs),
             "requests":runtime.data["requests"],"usage_missing":runtime.data["usage_missing"]}
+
+
+class ScopedBatchTools:
+    """Opt-in, bounded grant for *new*, hash-pinned outputs only.
+    No arbitrary workspace access, overwrite, mkdir, or GitHub operations."""
+    def __init__(self,local,plan,job_id,stage,check,events):
+        from app.siwc_protocol import ProtocolError
+        self.local=local;self.check=check;self.events=events;self.stage=stage
+        jobs=validate_batch_plan(json.dumps(plan,ensure_ascii=False))["jobs"]
+        matches=[i for i,j in enumerate(jobs) if j["id"]==job_id]
+        if len(matches)!=1 or stage not in (0,1,2):raise ProtocolError("限定ジョブ工程が不正です")
+        i=matches[0];self.job=jobs[i];self.paths={j["objective_path"]:j for j in jobs[:i+(stage==2)]}
+        self.names={"local_read"}|({"local_write"} if stage==1 else set())
+    def definition(self):
+        d=self.local.definition()
+        d["tools"]=[x for x in d["tools"] if x["name"] in self.names]
+        return d
+    def execute(self,call,approve):
+        import hashlib
+        from app.siwc_protocol import ProtocolError
+        def unique(pairs):
+            d=dict(pairs)
+            if len(d)!=len(pairs):raise ValueError()
+            return d
+        self.check()
+        try:args=json.loads(call.get("arguments",""),object_pairs_hook=unique)
+        except (ValueError,TypeError):raise ProtocolError("限定操作引数が不正です") from None
+        name=call.get("name")
+        if not isinstance(args,dict) or name not in self.names or not isinstance(args.get("path"),str):
+            raise ProtocolError("限定範囲外の操作を拒否しました")
+        path=args["path"];w=self.local.workspace
+        with w.lock:
+            if name=="local_read":
+                if set(args)!={"path"} or path not in self.paths or not batch_objective(w,self.paths[path]):
+                    raise ProtocolError("限定範囲外または未検証のファイル読取を拒否しました")
+            else:
+                if (set(args)!={"path","content"} or path!=self.job["objective_path"] or
+                    not isinstance(args["content"],str) or
+                    hashlib.sha256(args["content"].encode("utf-8")).hexdigest()!=self.job["objective_sha256"] or
+                    w.path(path).exists()):
+                    raise ProtocolError("限定範囲外・既存ファイル・ハッシュ不一致の書込を拒否しました")
+            def allowed(action,detail):
+                self.check()
+                if name=="local_read":
+                    return action=="LOCAL READ / SEND TO AI" and detail==args and batch_objective(w,self.paths[path])
+                return (action=="LOCAL WRITE" and detail.get("path")==path and detail.get("content")==args["content"]
+                        and not w.path(path).exists())
+            result=self.local.execute(call,allowed)
+            self.events.append({"job":self.job["id"],"stage":self.stage,"tool":name,"path":path})
+            return result

@@ -890,3 +890,53 @@ class JobBatchTests(unittest.TestCase):
                 self.assertEqual(result["completed"],0 if fail else 2)
                 self.assertEqual(len(seen),3 if fail else 6)
                 self.assertEqual(result["state"],"stopped" if fail else "completed")
+
+
+class ScopedBatchToolsTests(unittest.TestCase):
+    def test_scope_blocks_overwrite_wrong_hash_unrelated_read_and_mkdir(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.ai_collaboration import ScopedBatchTools
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();ws=Workspace(root,Store(Vault()),"p")
+            (root/"private.txt").write_text("not in scope")
+            jobs=[{"id":x,"task":x,"objective_path":x+".txt","objective_sha256":hashlib.sha256(x.encode()).hexdigest()} for x in ("one","two")]
+            plan={"schema":"chappy-jobs-v1","id":"fixture","jobs":jobs};events=[]
+            def tool(job,stage):
+                return ScopedBatchTools(LocalTools(ws,{"send_files":True,"write":stage==1}),plan,job,stage,lambda:None,events)
+            def execute(tool,name,**args):
+                return tool.execute({"name":name,"arguments":json.dumps(args),"call_id":"test"},lambda *_:self.fail("unexpected manual approval"))
+            for name,args in (("local_read",{"path":"private.txt"}),("local_write",{"path":"one.txt","content":"wrong"}),("local_write",{"path":"two.txt","content":"two"}),("local_mkdir",{"path":"folder"})):
+                with self.assertRaises(ProtocolError):execute(tool("one",1),name,**args)
+            with self.assertRaises(ProtocolError):execute(tool("one",0),"local_write",path="one.txt",content="one")
+            execute(tool("one",1),"local_write",path="one.txt",content="one")
+            with self.assertRaises(ProtocolError):execute(tool("one",1),"local_write",path="one.txt",content="one")
+            execute(tool("one",2),"local_read",path="one.txt")
+            execute(tool("two",0),"local_read",path="one.txt")
+            execute(tool("two",1),"local_write",path="two.txt",content="two")
+            execute(tool("two",2),"local_read",path="two.txt")
+            self.assertEqual(len(events),5)
+            (root/"one.txt").write_text("changed")
+            with self.assertRaises(ProtocolError):execute(tool("two",0),"local_read",path="one.txt")
+            self.assertEqual((root/"private.txt").read_text(),"not in scope")
+    def test_revoked_grant_stops_before_operation(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.ai_collaboration import ScopedBatchTools
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();ws=Workspace(root,Store(Vault()),"p")
+            plan={"schema":"chappy-jobs-v1","id":"p","jobs":[{"id":"one","task":"one","objective_path":"one.txt","objective_sha256":hashlib.sha256(b"one").hexdigest()}]}
+            def revoked():raise ProtocolError("revoked")
+            t=ScopedBatchTools(LocalTools(ws,{"send_files":True,"write":True}),plan,"one",1,revoked,[])
+            with self.assertRaises(ProtocolError):t.execute({"name":"local_write","arguments":json.dumps({"path":"one.txt","content":"one"}),"call_id":"test"},lambda *_:True)
+            self.assertFalse((root/"one.txt").exists())

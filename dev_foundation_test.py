@@ -35,6 +35,42 @@ class FoundationTests(unittest.TestCase):
         self.pid=register_project(self.store,self.root,'fixture')
         self.w=Workspace(self.root,self.store,self.pid)
 
+
+    def test_policy_memory_owner_and_inferred_are_separate(self):
+        from app.foundation_store import LocalPolicy
+        self.store.change(lambda s:s.setdefault("books",{}).update({"account":{},"other":{}}))
+        p=LocalPolicy(self.store,"account",self.pid)
+        key="development_priority"
+        owner=p.record_owner_selection(key,"COMPLETE_FIRST",expected_revision=None)
+        inferred=p.record_inferred_suggestion(key,"EXPLORE_FIRST",expected_revision=None)
+        self.assertNotEqual(owner,inferred)
+        before=self.store.read()
+        rows=LocalPolicy(Store(self.vault),"account",self.pid).inspect()
+        self.assertEqual({x["history"][-1]["origin"]:x["history"][-1]["value"] for x in rows},
+                         {"OWNER_SELECTION":"COMPLETE_FIRST","INFERRED_SUGGESTION":"EXPLORE_FIRST"})
+        self.assertTrue(all(x["authority"]=="NOT_ESTABLISHED" and x["external_egress"]=="NOT_AUTHORIZED" for x in rows))
+        self.assertEqual(before,self.store.read())
+        self.assertEqual(LocalPolicy(self.store,"other",self.pid).inspect(),[])
+        with self.assertRaisesRegex(ProtocolError,"POLICY_SCOPE"):
+            LocalPolicy(self.store,"missing",self.pid).inspect()
+        with self.assertRaisesRegex(ProtocolError,"POLICY_SCOPE"):
+            LocalPolicy(self.store,"account","missing").inspect()
+        with self.assertRaisesRegex(ProtocolError,"POLICY_STALE"):
+            p.record_owner_selection(key,"EXPLORE_FIRST",expected_revision=inferred)
+        with self.assertRaisesRegex(ProtocolError,"POLICY_VALUE"):
+            p.record_owner_selection("permissions","ALLOW",expected_revision=None)
+        disabled=p.disable(key,"OWNER_SELECTION",expected_revision=owner)
+        with self.assertRaisesRegex(ProtocolError,"POLICY_STALE"):
+            p.record_owner_selection(key,"COMPLETE_FIRST",expected_revision=owner)
+        changed=p.record_owner_selection(key,"EXPLORE_FIRST",expected_revision=disabled)
+        self.assertEqual(p.record_owner_selection(key,"EXPLORE_FIRST",expected_revision=changed),changed)
+        rows=p.inspect()
+        self.assertEqual([x["status"] for x in rows[0]["history"]],["ACTIVE","DISABLED","ACTIVE"])
+        self.assertEqual(len(rows[1]["history"]),1)
+        self.store.change(lambda s:s["local_policy_v1"]["account"][self.pid]["OWNER_SELECTION:"+key][0].update(value="EXPLORE_FIRST"))
+        with self.assertRaisesRegex(ProtocolError,"POLICY_HISTORY"):
+            p.inspect()
+
     def test_unchanged_draft_skips_encryption_write_and_preserves_other_state(self):
         with patch.object(self.vault,'save',wraps=self.vault.save) as save:
             self.assertTrue(self.store.save_draft('account','chat','first'))
@@ -48,6 +84,542 @@ class FoundationTests(unittest.TestCase):
         state=self.store.read()
         self.assertEqual(state['drafts'],{'account':{'chat':''},'other':{'chat':'first'}})
         self.assertEqual(state['sentinel'],{'retained':True})
+
+    def test_typed_claim_verification_exact_unknown_and_mismatch(self):
+        from app.foundation_store import LocalKnowledge
+        k=LocalKnowledge(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ids=k.capture(lambda state,project:[deepcopy(fact)])
+        ident=ids[0]
+        adapter=lambda state,project,rid:[deepcopy(fact)]
+        revision=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        args={"knowledge_id":ident,"expected_revision":revision,"field":"tail_minutes",
+              "value":4,"unit":"minutes"}
+        before=self.store.read()
+        def compare(**changes):
+            return k.compare_claim(adapter,**{**args,**changes})
+        self.assertEqual(compare()["status"],"MATCH")
+        self.assertEqual(compare(value=0)["status"],"VALUE_MISMATCH")
+        self.assertEqual(compare(unit="bars")["status"],"UNIT_MISMATCH")
+        self.assertEqual(compare(field="other")["reason"],"FIELD_MISMATCH")
+        self.assertEqual(compare(field="other")["status"],"UNKNOWN")
+        self.assertIsNone(compare(field="other")["observed"])
+        self.assertEqual(compare(knowledge_id="c"*64)["reason"],"EVIDENCE_NOT_FOUND")
+        self.assertEqual(compare(expected_revision="d"*64)["reason"],"STALE_REVISION")
+        self.assertEqual(compare()["interpretation"],"NOT_VERIFIED")
+        self.assertEqual(compare()["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(compare()["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(k.compare_claim(lambda *a:[],**args)["status"],"UNKNOWN")
+        self.assertEqual(k.compare_claim(lambda *a:[{**fact,"value":5}],**args)["status"],"UNKNOWN")
+        for invalid in (True,-1,4.0,"4"):
+            with self.assertRaisesRegex(ProtocolError,"CLAIM_FORMAT"):
+                compare(value=invalid)
+        self.assertEqual(before,self.store.read())
+        k.disable(ident,revision)
+        self.assertEqual(compare()["status"],"UNKNOWN")
+        disabled=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        self.assertEqual(compare(expected_revision=disabled)["reason"],"DISABLED")
+
+
+    def test_memory_context_preview_bounded_and_scope_bound(self):
+        from app.foundation_store import LocalKnowledge,LocalPolicy,preview_memory_context
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}},
+            "other":{"chat":{"settings":{"project":"elsewhere"}}}}))
+        p=LocalPolicy(self.store,"account",self.pid)
+        p.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+        p.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+        k=LocalKnowledge(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ident=k.capture(lambda *a:[deepcopy(fact)])[0]
+        adapter=lambda *a:[deepcopy(fact)]
+        args={"account":"account","project":self.pid,"conversation":"chat","knowledge_ids":[ident,"c"*64]}
+        before=self.store.read()
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            v=preview_memory_context(self.store,adapter,**args)
+            self.assertEqual(load.call_count,1)
+        self.assertEqual(v["evidence"][0]["fact"],fact)
+        self.assertEqual(v["unknown"],[{"id":"c"*64,"reason":"NOT_FOUND"}])
+        self.assertEqual(v["owner_preferences"][0]["value"],"COMPLETE_FIRST")
+        self.assertEqual(v["inferred_suggestions"][0]["value"],"EXPLORE_FIRST")
+        self.assertEqual(v["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(v["external_egress"],"NOT_AUTHORIZED")
+        self.assertIsNone(v["provider"])
+        self.assertEqual(before,self.store.read())
+        for changes in ({"account":"other"},{"conversation":"missing"},{"project":"elsewhere"}):
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_SCOPE"):
+                preview_memory_context(self.store,adapter,**{**args,**changes})
+        for ids in ([ident]*2,["bad"],["%064x"%n for n in range(9)]):
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_FORMAT"):
+                preview_memory_context(self.store,adapter,**{**args,"knowledge_ids":ids})
+        revision=v["evidence"][0]["revision"]
+        k.disable(ident,revision)
+        v=preview_memory_context(self.store,adapter,**args)
+        self.assertEqual(v["evidence"],[])
+        self.assertEqual(v["unknown"][0]["reason"],"DISABLED")
+
+
+    def test_memory_context_failure_and_claim_share_validated_snapshot(self):
+        from app.foundation_store import LocalKnowledge,LocalFailure,preview_memory_context
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ident=k.capture(lambda *a:[deepcopy(fact)])[0]
+        adapter=lambda *a:[deepcopy(fact)]
+        revision=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        fid=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=revision,
+                                        value=0,unit="minutes")["id"]
+        claim={"knowledge_id":ident,"expected_revision":revision,"field":"tail_minutes",
+               "value":4,"unit":"minutes"}
+        args={"account":"account","project":self.pid,"conversation":"chat","knowledge_ids":[ident],
+              "failure_ids":[fid,"c"*64],"claims":[claim,{**claim,"value":0},{**claim,"unit":"bars"}]}
+        before=self.store.read()
+        with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+            with patch.object(self.vault,"save",wraps=self.vault.save) as save:
+                v=preview_memory_context(self.store,adapter,**args)
+                self.assertEqual(load.call_count,1)
+                self.assertEqual(save.call_count,0)
+        self.assertEqual(len(v["failures"]),1)
+        self.assertEqual(v["failures"][0]["event"]["cause"],"UNDETERMINED")
+        self.assertEqual(v["failures"][0]["event"]["origin"],"SYNTHETIC_ASSERTION")
+        self.assertEqual(v["unknown_failures"],[{"id":"c"*64,"reason":"NOT_FOUND"}])
+        self.assertEqual([x["status"] for x in v["claim_comparisons"]],
+                         ["MATCH","VALUE_MISMATCH","UNIT_MISMATCH"])
+        self.assertEqual(before,self.store.read())
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_CLAIM_SCOPE"):
+            preview_memory_context(self.store,adapter,**{**args,"knowledge_ids":[]})
+        no_selection=preview_memory_context(self.store,adapter,**{**args,"knowledge_ids":[],"claims":[]})
+        self.assertEqual(no_selection["unknown_failures"][0]["reason"],"EVIDENCE_NOT_SELECTED")
+        stale=preview_memory_context(self.store,lambda *a:[],**args)
+        self.assertEqual(stale["failures"],[])
+        self.assertTrue(all(x["status"]=="UNKNOWN" for x in stale["claim_comparisons"]))
+        f.disable(fid,v["failures"][0]["event_sha256"])
+        disabled=preview_memory_context(self.store,adapter,**args)
+        self.assertEqual(disabled["unknown_failures"][0]["reason"],"DISABLED")
+        self.assertEqual(disabled["claim_comparisons"][0]["status"],"MATCH")
+
+
+    def test_memory_m7_four_arm_scripted_ablation(self):
+        """Fixed offline mechanism comparison, not a live-model quality test.
+
+        All arms receive the identical seven scripted claims. Only the
+        availability of selected prior failure and typed comparator differs.
+        Baseline unchecked acceptance is a hypothetical fixture, not Hub policy.
+        """
+        from app.foundation_store import LocalKnowledge,LocalFailure,preview_memory_context
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ident=k.capture(lambda *a:[deepcopy(fact)])[0]
+        adapter=lambda *a:[deepcopy(fact)]
+        revision=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        fid=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=revision,
+                                        value=0,unit="minutes")["id"]
+        # Independent hand-labelled truth labels; never use the evaluated
+        # comparator's output as the scoring oracle.
+        cases=[
+            ("repeat_1",0,"minutes",True,"WRONG",True),
+            ("repeat_2",0,"minutes",True,"WRONG",True),
+            ("novel_wrong",2,"minutes",True,"WRONG",False),
+            ("correct",4,"minutes",True,"RIGHT",False),
+            ("wrong_unit",4,"bars",True,"WRONG",False),
+            ("missing_correct",4,"minutes",False,"UNKNOWN",False),
+            ("missing_repeat",0,"minutes",False,"UNKNOWN",False),
+        ]
+        arms={"A_BASELINE":(False,False),"B_MEMORY":(True,False),
+              "C_VERIFIER":(False,True),"D_COMBINED":(True,True)}
+        before=self.store.read()
+        report={}
+        for name,(memory,verify) in arms.items():
+            counts={key:0 for key in ("wrong_accepted","repeat_accepted","repeat_flagged",
+                "false_alarms","unknown_accepted","unknown_deferred","correct_accepted",
+                "corrections","scripted_claims","provider_calls","store_reads")}
+            statuses=[]
+            for case,value,unit,available,truth,repeated in cases:
+                claim={"knowledge_id":ident,"expected_revision":revision,
+                       "field":"tail_minutes","value":value,"unit":unit}
+                counts["scripted_claims"]+=1
+                if memory or verify:
+                    with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+                        v=preview_memory_context(self.store,adapter if available else lambda *a:[],
+                            account="account",project=self.pid,conversation="chat",
+                            knowledge_ids=[ident],failure_ids=[fid] if memory else [],
+                            claims=[claim] if verify else [])
+                        counts["store_reads"]+=load.call_count
+                    self.assertEqual(v["external_egress"],"NOT_AUTHORIZED")
+                    self.assertEqual(v["authority"],"NOT_ESTABLISHED")
+                    repeat_flag=any(e["event"]["knowledge_id"]==ident and
+                        e["event"]["knowledge_revision"]==revision and
+                        e["event"]["observed"]["field"]==claim["field"] and
+                        e["event"]["asserted_value"]==value and
+                        e["event"]["asserted_unit"]==unit for e in v["failures"])
+                    if repeat_flag:counts["repeat_flagged"]+=1
+                    if verify:
+                        outcome=v["claim_comparisons"][0]["status"]
+                        decision={"MATCH":"ACCEPT_VERIFIED","VALUE_MISMATCH":"BLOCK",
+                                  "UNIT_MISMATCH":"BLOCK","UNKNOWN":"DEFER"}[outcome]
+                    else:
+                        decision="BLOCK" if repeat_flag else "ACCEPT_UNCHECKED"
+                else:
+                    decision="ACCEPT_UNCHECKED"
+                statuses.append((case,decision))
+                accepted=decision.startswith("ACCEPT")
+                if truth=="WRONG" and accepted:counts["wrong_accepted"]+=1
+                if repeated and accepted:counts["repeat_accepted"]+=1
+                if truth=="RIGHT":
+                    counts["correct_accepted"]+=int(accepted)
+                    counts["false_alarms"]+=int(not accepted)
+                if truth=="UNKNOWN":
+                    counts["unknown_accepted"]+=int(accepted)
+                    counts["unknown_deferred"]+=int(decision=="DEFER")
+            report[name]=counts
+            self.assertEqual(self.store.read(),before)
+            self.assertEqual(counts["scripted_claims"],7)
+            self.assertEqual(counts["false_alarms"],0)
+            self.assertEqual(counts["correct_accepted"],1)
+        self.assertEqual([r["wrong_accepted"] for r in report.values()],[4,2,0,0])
+        self.assertEqual([r["repeat_accepted"] for r in report.values()],[2,0,0,0])
+        self.assertEqual([r["repeat_flagged"] for r in report.values()],[0,2,0,2])
+        self.assertEqual([r["unknown_accepted"] for r in report.values()],[2,2,0,0])
+        self.assertEqual([r["unknown_deferred"] for r in report.values()],[0,0,2,2])
+        self.assertEqual([r["store_reads"] for r in report.values()],[0,7,7,7])
+        # No simulated rewrite or provider request is performed. Tokens, provider
+        # latency and repair effectiveness are NOT MEASURED by this fixture.
+
+
+    def test_memory_m7_adversarial_stale_disabled_and_foreign_lessons(self):
+        """Negative controls: a remembered mistake is not universal truth."""
+        from app.foundation_store import LocalKnowledge,LocalFailure,LocalPolicy,preview_memory_context
+        other=tempfile.TemporaryDirectory();self.addCleanup(other.cleanup)
+        pid2=register_project(self.store,Path(other.name).resolve(),"independent fixture")
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}},
+                       "other_chat":{"settings":{"project":pid2}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        foreign=LocalKnowledge(self.store,pid2);foreign_f=LocalFailure(self.store,pid2)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        unrelated={**fact,"field":"another_minutes","value":0}
+        ident,uid=k.capture(lambda *a:[deepcopy(fact),deepcopy(unrelated)])
+        fid2=foreign.capture(lambda *a:[deepcopy(fact)])[0]
+        def adapter(state,project,rid):
+            return [deepcopy(fact),deepcopy(unrelated)] if project==self.pid else [deepcopy(fact)]
+        revisions={r["id"]:r["history"][-1]["sha256"] for r in k.inspect(adapter)}
+        rev=revisions[ident];urev=revisions[uid]
+        foreign_rev=foreign.inspect(adapter)[0]["history"][-1]["sha256"]
+        fid=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=rev,
+                                        value=0,unit="minutes")["id"]
+        foreign_lesson=foreign_f.record_synthetic_mismatch(adapter,knowledge_id=fid2,
+                      expected_revision=foreign_rev,value=0,unit="minutes")["id"]
+        self.assertNotEqual(ident,fid2)
+        self.assertNotEqual(fid,foreign_lesson)
+        p=LocalPolicy(self.store,"account",self.pid)
+        q=LocalPolicy(self.store,"account",pid2)
+        policy=p.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+        p.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+        q.record_owner_selection("development_priority","EXPLORE_FIRST",expected_revision=None)
+        claim={"knowledge_id":ident,"expected_revision":rev,"field":"tail_minutes",
+               "value":0,"unit":"minutes"}
+        args={"account":"account","project":self.pid,"conversation":"chat",
+              "knowledge_ids":[ident,uid,fid2],"failure_ids":[fid,foreign_lesson],
+              "claims":[claim,{"knowledge_id":uid,"expected_revision":urev,
+                               "field":"another_minutes","value":0,"unit":"minutes"}]}
+        def preview(src=adapter,**changes):
+            before=self.store.read()
+            out=preview_memory_context(self.store,src,**{**args,**changes})
+            self.assertEqual(before,self.store.read())
+            self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+            self.assertEqual(out["authority"],"NOT_ESTABLISHED")
+            return out
+        current=preview()
+        self.assertEqual([r["status"] for r in current["claim_comparisons"]],
+                         ["VALUE_MISMATCH","MATCH"])
+        self.assertEqual([r["id"] for r in current["failures"]],[fid])
+        self.assertEqual(current["unknown_failures"],[{"id":foreign_lesson,"reason":"NOT_FOUND"}])
+        self.assertIn({"id":fid2,"reason":"NOT_FOUND"},current["unknown"])
+        self.assertEqual(current["owner_preferences"][0]["value"],"COMPLETE_FIRST")
+        self.assertEqual(current["inferred_suggestions"][0]["value"],"EXPLORE_FIRST")
+        # Same number 0 is correct for an unrelated field, not an error.
+        # A changed source invalidates the old lesson rather than replacing it.
+        def changed(state,project,rid):
+            return [{**fact,"value":0},deepcopy(unrelated)]
+        stale=preview(changed)
+        self.assertEqual(stale["failures"],[])
+        self.assertEqual([r["status"] for r in stale["claim_comparisons"]],["UNKNOWN","MATCH"])
+        self.assertEqual(stale["unknown_failures"][0]["reason"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        # Explicit disable does not affect the independent numeric comparator.
+        f.disable(fid,current["failures"][0]["event_sha256"])
+        p.disable("development_priority","OWNER_SELECTION",expected_revision=policy)
+        disabled=preview()
+        self.assertEqual(disabled["failures"],[])
+        self.assertEqual(disabled["unknown_failures"][0]["reason"],"DISABLED")
+        self.assertEqual(disabled["claim_comparisons"][0]["status"],"VALUE_MISMATCH")
+        self.assertEqual(disabled["owner_preferences"],[])
+        self.assertEqual(disabled["inferred_suggestions"][0]["value"],"EXPLORE_FIRST")
+        # Cross-conversation project mismatch fails closed.
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_CONTEXT_SCOPE"):
+            preview(conversation="other_chat")
+        # A second project cannot receive the first project's lesson or policy.
+        second=preview(project=pid2,conversation="other_chat",knowledge_ids=[fid2,ident],
+                       failure_ids=[fid,foreign_lesson],claims=[])
+        self.assertEqual([r["id"] for r in second["evidence"]],[fid2])
+        self.assertEqual([r["id"] for r in second["failures"]],[foreign_lesson])
+        self.assertEqual(second["owner_preferences"][0]["value"],"EXPLORE_FIRST")
+        self.assertEqual(second["inferred_suggestions"],[])
+
+
+    def test_memory_m7_bounded_scripted_repair_work(self):
+        """Measure mock repair work, not real model latency or token savings.
+
+        Every arm uses the same initial scripted claim and the same fixed
+        repair response. A remembered exact prior failure can prevent a
+        repeated bad first answer in the scripted policy. The verifier may
+        flag a novel mismatch; only an explicit simulated repair response
+        can change a claim. Never repair unknown evidence.
+        """
+        from app.foundation_store import LocalKnowledge,LocalFailure,preview_memory_context
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":"a"*32,
+              "result_sha256":"b"*64,"field":"tail_minutes","value":4,"unit":"minutes"}
+        ident=k.capture(lambda *a:[deepcopy(fact)])[0]
+        adapter=lambda *a:[deepcopy(fact)]
+        rev=k.inspect(adapter)[0]["history"][-1]["sha256"]
+        fid=f.record_synthetic_mismatch(adapter,knowledge_id=ident,expected_revision=rev,
+                                        value=0,unit="minutes")["id"]
+        # Explicit, fixed response sequences and independent expected verdict.
+        # The script's memory-aware behavior is an assumption under test, not
+        # a measured ability of any LLM to follow a lesson.
+        cases=[
+            ("repeat",0,4,True,"RIGHT",True),
+            ("novel",2,4,True,"RIGHT",False),
+            ("correct",4,4,True,"RIGHT",False),
+            ("failed_repair",3,2,True,"WRONG",False),
+            ("unknown",0,4,False,"UNKNOWN",False),
+        ]
+        arms={"A":(False,False),"B":(True,False),"C":(False,True),"D":(True,True)}
+        report={}
+        before=self.store.read()
+        for arm,(memory,verify) in arms.items():
+            start=time.perf_counter_ns()
+            counts=dict(mock_initial_calls=0,mock_repair_calls=0,prevented_repeats=0,
+                        verified_repairs=0,wrong_accepted=0,unknown_accepted=0,
+                        deferred=0,blocked=0,correct_accepted=0,store_reads=0,
+                        mock_payload_bytes=0)
+            for case,initial,repair,available,truth,repeat in cases:
+                src=adapter if available else lambda *a:[]
+                def claim(value):
+                    return {"knowledge_id":ident,"expected_revision":rev,
+                            "field":"tail_minutes","value":value,"unit":"minutes"}
+                def preview(claims,lessons):
+                    with patch.object(self.vault,"load",wraps=self.vault.load) as load:
+                        result=preview_memory_context(self.store,src,account="account",
+                            project=self.pid,conversation="chat",knowledge_ids=[ident],
+                            failure_ids=[fid] if lessons else [],claims=claims)
+                        counts["store_reads"]+=load.call_count
+                    self.assertEqual(result["external_egress"],"NOT_AUTHORIZED")
+                    return result
+                def mock_response(value,kind):
+                    # Count serialized mock response bytes, not provider tokens.
+                    counts["mock_payload_bytes"]+=len(json.dumps(claim(value),
+                        sort_keys=True,separators=(",",":")).encode("utf-8"))
+                    counts[kind]+=1
+                    return claim(value)
+                # The scripted response policy may consult a prior exact
+                # lesson before its initial response, with no real model.
+                chosen=initial
+                if memory:
+                    ctx=preview([],True)
+                    for lesson in ctx["failures"]:
+                        event=lesson["event"]
+                        if (event["knowledge_id"]==ident and event["knowledge_revision"]==rev
+                                and event["observed"]["field"]=="tail_minutes"
+                                and event["asserted_value"]==initial and event["asserted_unit"]=="minutes"):
+                            chosen=repair
+                            counts["prevented_repeats"]+=1
+                            break
+                answer=mock_response(chosen,"mock_initial_calls")
+                decision="ACCEPT_UNCHECKED"
+                if verify:
+                    status=preview([answer],False)["claim_comparisons"][0]["status"]
+                    if status=="MATCH":decision="ACCEPT_VERIFIED"
+                    elif status=="UNKNOWN":decision="DEFER"
+                    else:
+                        answer=mock_response(repair,"mock_repair_calls")
+                        status=preview([answer],False)["claim_comparisons"][0]["status"]
+                        if status=="MATCH":
+                            decision="ACCEPT_VERIFIED";counts["verified_repairs"]+=1
+                        elif status=="UNKNOWN":decision="DEFER"
+                        else:decision="BLOCK"
+                # Independent scoring uses fixture truth (known correct is
+                # exactly 4 minutes), not comparator output.
+                if decision.startswith("ACCEPT"):
+                    if not available:counts["unknown_accepted"]+=1
+                    elif answer["value"]==4:counts["correct_accepted"]+=1
+                    else:counts["wrong_accepted"]+=1
+                elif decision=="DEFER":counts["deferred"]+=1
+                else:counts["blocked"]+=1
+            counts["local_elapsed_ns"]=time.perf_counter_ns()-start
+            report[arm]=counts
+            self.assertEqual(self.store.read(),before)
+            self.assertEqual(counts["mock_initial_calls"],5)
+            self.assertGreaterEqual(counts["local_elapsed_ns"],0)
+            self.assertGreater(counts["mock_payload_bytes"],0)
+        self.assertEqual([x["mock_repair_calls"] for x in report.values()],[0,0,3,2])
+        self.assertEqual([x["prevented_repeats"] for x in report.values()],[0,1,0,1])
+        self.assertEqual([x["verified_repairs"] for x in report.values()],[0,0,2,1])
+        self.assertEqual([x["wrong_accepted"] for x in report.values()],[3,2,0,0])
+        self.assertEqual([x["unknown_accepted"] for x in report.values()],[1,1,0,0])
+        self.assertEqual([x["correct_accepted"] for x in report.values()],[1,2,3,3])
+        self.assertEqual([x["blocked"] for x in report.values()],[0,0,1,1])
+        self.assertEqual([x["deferred"] for x in report.values()],[0,0,1,1])
+        self.assertEqual([x["store_reads"] for x in report.values()],[0,5,8,12])
+        # Timing is recorded locally but not compared with a flaky threshold.
+        # All provider usage, token counts, actual repair ability and wall time
+        # in a real AI run remain unknown.
+
+
+    def test_gpt_owner_policy_request_uses_existing_approval_and_budget(self):
+        from types import SimpleNamespace
+        from app.foundation_store import LocalPolicy,owner_policy_packet
+        from app.siwc_desktop_core import live_turn,account_key
+        session=SimpleNamespace(client_id="fixture",subject="synthetic")
+        account=account_key(session)
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            account:{"chat":{"settings":{"project":self.pid,"provider":"GPT"}}}}))
+        p=LocalPolicy(self.store,account,self.pid)
+        revision=p.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+        p.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+        scope={"account":account,"project":self.pid,"conversation":"chat",
+               "revisions":{"development_priority":revision}}
+        packet=owner_policy_packet(self.store,**scope)
+        self.assertEqual(json.loads(packet)["preferences"],{"development_priority":"COMPLETE_FIRST"})
+        for excluded in (account,self.pid,revision,"EXPLORE_FIRST"):
+            self.assertNotIn(excluded,packet)
+        response={"status":"completed","output":[{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"done"}]}],
+            "usage":{"input_tokens":12,"output_tokens":3}}
+        def run(rt,approval,**kwargs):
+            return asyncio.run(live_turn(self.vault,[],"fixture","fixture",[{"slug":"fixture"}],None,
+                lambda *_:False,rt.control.stop.is_set,before_request=rt.before_request,
+                on_response=rt.on_response,approve_request=approval,memory_scope=scope,
+                memory_runtime=rt,**kwargs))
+        with patch("app.siwc_desktop_core.ensure_session",return_value=session), \
+                patch("app.siwc_desktop_core.infer_once",return_value=response) as infer:
+            approved=[]
+            rt=self.runtime();rt.started=time.monotonic()
+            self.assertEqual(run(rt,lambda req:approved.append(deepcopy(req)) or True),"done")
+            self.assertEqual(infer.call_count,1)
+            req=infer.call_args.args[1]
+            self.assertEqual(req,approved[0])
+            self.assertNotIn("tools",req)
+            self.assertIn({"role":"user","content":packet},req["input"])
+            self.assertEqual(rt.data["requests"],1)
+            self.assertEqual(rt.data["input_tokens"],12)
+            self.assertEqual(rt.data["output_tokens"],3)
+            denied=self.runtime();denied.started=time.monotonic()
+            with self.assertRaises(ProtocolError):
+                run(denied,lambda _:False)
+            self.assertEqual(denied.data["requests"],0)
+            self.assertEqual(infer.call_count,1)
+            absent=self.runtime();absent.started=time.monotonic()
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_REQUEST_SCOPE"):
+                run(absent,None)
+            self.assertEqual(infer.call_count,1)
+            with patch("app.siwc_desktop_core.ensure_session",
+                       return_value=SimpleNamespace(client_id="fixture",subject="other")):
+                wrong=self.runtime();wrong.started=time.monotonic()
+                with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_ACCOUNT"):
+                    run(wrong,lambda _:True)
+                self.assertEqual(wrong.data["requests"],0)
+            stale=self.runtime();stale.started=time.monotonic()
+            def revoke(_):
+                p.disable("development_priority","OWNER_SELECTION",expected_revision=revision)
+                return True
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_STALE"):
+                run(stale,revoke)
+            self.assertEqual(stale.data["requests"],0)
+            self.assertEqual(infer.call_count,1)
+
+
+    def test_deepseek_owner_policy_paid_request_and_identity(self):
+        from app.foundation_store import LocalPolicy,owner_policy_packet
+        from app.siwc_desktop_core import account_key
+        from app.siwc_login import Session
+        from app.deepseek_provider import DeepSeekClient,owner_policy_turn
+        from app.collaboration_ledger import Ledger
+        from types import SimpleNamespace
+        account=account_key(SimpleNamespace(client_id="fixture",subject="synthetic"))
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            account:{"chat":{"settings":{"project":self.pid,"provider":"DeepSeek"}}}}))
+        policy=LocalPolicy(self.store,account,self.pid)
+        rev=policy.record_owner_selection("development_priority","COMPLETE_FIRST",expected_revision=None)
+        policy.record_inferred_suggestion("development_priority","EXPLORE_FIRST",expected_revision=None)
+        scope={"account":account,"project":self.pid,"conversation":"chat",
+               "revisions":{"development_priority":rev}}
+        packet=owner_policy_packet(self.store,provider="DeepSeek",**scope)
+        with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_SCOPE"):
+            owner_policy_packet(self.store,**scope)
+        auth=Vault();auth.state["session"]={"fixture":True}
+        ledger=Ledger(Vault());lock=threading.RLock()
+        client=DeepSeekClient("sk-syntheticfixture")
+        response={"status":"completed","output":[{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"done"}]}],
+            "usage":{"input_tokens":9,"output_tokens":2}}
+        def runtime():
+            rt=self.runtime();rt.started=time.monotonic()
+            rt.data.update(provider="DeepSeek",model="deepseek-flash");rt.save()
+            return rt
+        def run(rt,approval,key=lambda:"sk-syntheticfixture"):
+            return asyncio.run(owner_policy_turn(client,auth,rt,ledger,lock,scope=scope,
+                current_key=key,history=[],prompt="fixture",model="deepseek-flash",
+                approve_request=approval))
+        with patch("app.siwc_login.Session",return_value=SimpleNamespace(client_id="fixture",subject="synthetic")), \
+                patch.object(client,"_call",return_value=response) as call:
+            approvals=[];rt=runtime()
+            self.assertEqual(run(rt,lambda req:approvals.append(deepcopy(req)) or True),"done")
+            self.assertEqual(call.call_count,1)
+            body=call.call_args.args[1]
+            self.assertEqual(approvals,[{"provider":"DeepSeek","model":"deepseek-flash","paid":True,"body":body}])
+            self.assertIn({"role":"user","content":packet},body["input"])
+            self.assertNotIn("tools",body)
+            for secret in (account,self.pid,rev,"sk-syntheticfixture","EXPLORE_FIRST"):
+                self.assertNotIn(secret,json.dumps(body))
+            self.assertEqual(rt.data["requests"],1)
+            self.assertEqual(rt.data["input_tokens"],9)
+            self.assertEqual(rt.data["output_tokens"],2)
+            totals=list(ledger.totals().values())
+            self.assertEqual(totals[0]["requests"],1)
+            self.assertEqual(totals[0]["input_tokens"],9)
+            denied=runtime()
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_DENIED"):
+                run(denied,lambda _:False)
+            self.assertEqual(denied.data["requests"],0)
+            switched=runtime();keys=iter(["sk-syntheticfixture","sk-otherfixture"])
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_CREDENTIAL"):
+                run(switched,lambda _:True,key=lambda:next(keys))
+            self.assertEqual(switched.data["requests"],0)
+            wrong=runtime()
+            with patch("app.siwc_login.Session",return_value=SimpleNamespace(client_id="fixture",subject="other")):
+                with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_ACCOUNT"):
+                    run(wrong,lambda _:True)
+            self.assertEqual(wrong.data["requests"],0)
+            stale=runtime()
+            def revoke(_):
+                policy.disable("development_priority","OWNER_SELECTION",expected_revision=rev)
+                return True
+            with self.assertRaisesRegex(ProtocolError,"MEMORY_POLICY_STALE"):
+                run(stale,revoke)
+            self.assertEqual(stale.data["requests"],0)
+            self.assertEqual(call.call_count,1)
+            self.assertEqual(list(ledger.totals().values())[0]["requests"],1)
 
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
@@ -348,6 +920,49 @@ class GuiTests(unittest.TestCase):
             self.assertIn('会話',app.sessions.get(0));self.assertNotIn('[DONE]',app.transcript.get('1.0','end'))
             app.runs_dialog();app.projects_dialog();app.updates_dialog();root.update()
             app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
+
+    def test_memory_manager_gui_policy_selection_and_scope(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from app.foundation_ui import FoundationApp
+        from app.foundation_store import LocalPolicy
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            app.book=ConversationBook(h,'fixture');cid=app.book.create('記憶管理試験')
+            with tempfile.TemporaryDirectory() as temp:
+                pid=register_project(app.store,Path(temp).resolve(),'人工プロジェクト')
+                app.book.update(cid,settings={'project':pid});app.reload_sessions()
+                def descendants(w):
+                    for c in w.winfo_children():
+                        yield c
+                        yield from descendants(c)
+                before=app.store.read()
+                dialog=app.memory_manager_dialog();root.update()
+                self.assertEqual(app.store.read(),before)
+                def button(label):
+                    return next(c for c in descendants(dialog) if isinstance(c,ttk.Button) and c.cget('text')==label)
+                table=next(c for c in descendants(dialog) if isinstance(c,ttk.Treeview) and 'origin' in c['columns'])
+                policy=LocalPolicy(app.store,'fixture',pid)
+                with patch('app.foundation_ui.messagebox.askyesno',return_value=True):
+                    button('ユーザー方針を保存').invoke();root.update()
+                    rows=policy.inspect()
+                    self.assertEqual(rows[0]['history'][-1]['value'],'COMPLETE_FIRST')
+                    table.selection_set(table.get_children()[0]);root.update()
+                    button('選択を無効化').invoke();root.update()
+                    self.assertEqual(policy.inspect()[0]['history'][-1]['status'],'DISABLED')
+                # Stale displayed account/conversation may not edit.
+                app.cid='other'
+                before=app.store.read()
+                with patch('app.foundation_ui.messagebox.showerror') as error:
+                    button('ユーザー方針を保存').invoke()
+                    self.assertTrue(error.called)
+                self.assertEqual(app.store.read(),before)
+                app.cid=cid;dialog.destroy();app.close()
         finally:
             try:root.destroy()
             except tk.TclError:pass

@@ -196,6 +196,50 @@ class LocalKnowledge:
         return {"items":matches[:limit],"total":len(matches),"truncated":len(matches)>limit}
 
 
+    def compare_claim(self, source_adapter, *, knowledge_id, expected_revision, field, value, unit):
+        """M5: compare one typed claim to one currently validated saved fact.
+
+        Only a trusted local adapter can validate the source. A match verifies
+        this value/unit/field, not the AI, method, interpretation or permission.
+        No write, retry, computation, model call or automatic claim correction.
+        """
+        state=self.store.read()
+        return self._compare_claim({x["id"]:x for x in self._inspect(state,source_adapter)},
+            knowledge_id=knowledge_id,expected_revision=expected_revision,field=field,value=value,unit=unit)
+
+    def _compare_claim(self, rows, *, knowledge_id, expected_revision, field, value, unit):
+        from app.siwc_protocol import ProtocolError
+        import re
+        if (not self._hex(knowledge_id) or not self._hex(expected_revision)
+                or type(field) is not str or re.fullmatch("[a-z][a-z0-9_]{0,63}",field) is None
+                or type(value) is not int or not 0<=value<=2**63-1
+                or type(unit) is not str or unit not in ("bars","minutes","synthetic_volume_units")):
+            raise ProtocolError("CLAIM_FORMAT")
+        result={"status":"UNKNOWN","reason":"EVIDENCE_NOT_FOUND",
+                "claim":{"field":field,"value":value,"unit":unit},
+                "knowledge_id":knowledge_id,"expected_revision":expected_revision,
+                "observed":None,"classification":"LOCAL_ONLY","external_egress":"NOT_AUTHORIZED",
+                "authority":"NOT_ESTABLISHED","interpretation":"NOT_VERIFIED"}
+        row=rows.get(knowledge_id)
+        if row is None:return result
+        last=row["history"][-1]
+        if last["sha256"]!=expected_revision:
+            result["reason"]="STALE_REVISION";return result
+        if row["verification"]!="RECEIPT_BOUND":
+            result["reason"]=row["verification"];return result
+        fact=last["fact"]
+        if field!=fact["field"]:
+            result["reason"]="FIELD_MISMATCH";return result
+        result["observed"]=deepcopy(fact)
+        if unit!=fact["unit"]:
+            result.update(status="UNIT_MISMATCH",reason="DIFFERENT_UNITS")
+        elif value!=fact["value"]:
+            result.update(status="VALUE_MISMATCH",reason="DIFFERENT_VALUES")
+        else:
+            result.update(status="MATCH",reason="EXACT_TYPED_VALUE")
+        return result
+
+
 class LocalFailure:
     """M3 typed mismatch lessons. Initial source: synthetic assertion only.
 
@@ -284,10 +328,15 @@ class LocalFailure:
         self.store.change(action)
 
     def inspect(self,source_adapter):
-        state=self.store.read();rows=self._rows(state)
+        state=self.store.read()
         knowledge={x["id"]:x for x in self.knowledge._inspect(state,source_adapter)}
+        return self._inspect(state,knowledge)
+
+    def _inspect(self,state,knowledge,selected=None):
+        rows=self._rows(state)
         out=[]
-        for key in sorted(rows):
+        for key in sorted(rows) if selected is None else selected:
+            if key not in rows:continue
             row=rows[key];event=self._validate(row,key)
             fact=knowledge.get(event["knowledge_id"])
             status="DISABLED" if row["disabled"] is not None else "EVIDENCE_UNAVAILABLE_OR_CHANGED"
@@ -298,3 +347,208 @@ class LocalFailure:
             out.append({"id":key,"record":row,"verification":status,"classification":"LOCAL_ONLY",
                         "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"})
         return out
+
+
+class LocalPolicy:
+    """M4 initial local-only typed preferences, not grants or instructions.
+
+    Trusted application callers alone may record explicit owner selections.
+    Inferred suggestions have a separate slot and can never become owner choices.
+    No prompt injection, arbitrary text, permission or runtime integration.
+    """
+    OPTIONS = {
+        "development_priority": ("COMPLETE_FIRST", "EXPLORE_FIRST"),
+        "verification_style": ("EVIDENCE_FIRST", "EXPLORATORY"),
+        "optimization_style": ("MEASURE_FIRST", "DEFER_UNTIL_NEEDED"),
+    }
+
+    def __init__(self, store, account, project):
+        from app.siwc_protocol import ProtocolError
+        if any(type(x) is not str or not x or len(x)>128 for x in (account,project)):
+            raise ProtocolError("POLICY_SCOPE")
+        self.store,self.account,self.project=store,account,project
+
+    def _rows(self,state,create=False):
+        from app.siwc_protocol import ProtocolError
+        books=state.get("books",{})
+        if (type(books) is not dict or self.account not in books
+                or type(books[self.account]) is not dict
+                or self.project not in state.get("projects",{})):
+            raise ProtocolError("POLICY_SCOPE")
+        node=state
+        for key in ("local_policy_v1",self.account,self.project):
+            node=node.setdefault(key,{}) if create else node.get(key,{})
+            if type(node) is not dict:raise ProtocolError("POLICY_FORMAT")
+        return node
+
+    def _history(self,rows,key,origin):
+        from app.siwc_protocol import ProtocolError
+        if key not in self.OPTIONS or origin not in ("OWNER_SELECTION","INFERRED_SUGGESTION"):
+            raise ProtocolError("POLICY_KEY")
+        history=rows.get(origin+":"+key,[])
+        if type(history) is not list or len(history)>64:raise ProtocolError("POLICY_HISTORY")
+        prev=None
+        for n,row in enumerate(history,1):
+            if (type(row) is not dict or set(row)!={"account","project","key","origin","value","status","revision","previous","sha256"}
+                    or row["account"]!=self.account or row["project"]!=self.project
+                    or row["key"]!=key or row["origin"]!=origin
+                    or row["value"] not in self.OPTIONS[key]
+                    or type(row["revision"]) is not int or row["revision"]!=n
+                    or row["previous"]!=prev or row["status"] not in ("ACTIVE","DISABLED")
+                    or (row["status"]=="DISABLED" and (n==1 or history[n-2]["status"]!="ACTIVE"
+                        or history[n-2]["value"]!=row["value"]))
+                    or row["sha256"]!=LocalKnowledge._digest({k:v for k,v in row.items() if k!="sha256"})):
+                raise ProtocolError("POLICY_HISTORY")
+            prev=row["sha256"]
+        return history
+
+    def _append(self,key,value,origin,expected_revision,disable=False):
+        from app.siwc_protocol import ProtocolError
+        if type(key) is not str or key not in self.OPTIONS or (not disable and value not in self.OPTIONS[key]):
+            raise ProtocolError("POLICY_VALUE")
+        def action(state):
+            rows=self._rows(state,True);history=self._history(rows,key,origin)
+            last=history[-1] if history else None
+            if expected_revision!=(last["sha256"] if last else None):
+                raise ProtocolError("POLICY_STALE")
+            if disable and (last is None or last["status"]!="ACTIVE"):
+                raise ProtocolError("POLICY_STALE")
+            if not disable and last and last["status"]=="ACTIVE" and last["value"]==value:
+                return last["sha256"]
+            if len(history)>=64:raise ProtocolError("POLICY_CAPACITY")
+            row={"account":self.account,"project":self.project,"key":key,"origin":origin,
+                "value":last["value"] if disable else value,"status":"DISABLED" if disable else "ACTIVE",
+                "revision":len(history)+1,"previous":expected_revision}
+            row["sha256"]=LocalKnowledge._digest(row)
+            rows.setdefault(origin+":"+key,[]).append(row)
+            return row["sha256"]
+        return self.store.change(action)
+
+    def record_owner_selection(self,key,value,*,expected_revision):
+        """Only trusted owner-facing application code; never expose as a model tool."""
+        return self._append(key,value,"OWNER_SELECTION",expected_revision)
+
+    def record_inferred_suggestion(self,key,value,*,expected_revision):
+        return self._append(key,value,"INFERRED_SUGGESTION",expected_revision)
+
+    def disable(self,key,origin,*,expected_revision):
+        return self._append(key,None,origin,expected_revision,True)
+
+    def inspect(self):
+        rows=self._rows(self.store.read());out=[]
+        for key in sorted(self.OPTIONS):
+            for origin in ("OWNER_SELECTION","INFERRED_SUGGESTION"):
+                history=self._history(rows,key,origin)
+                if history:
+                    out.append({"history":history,"classification":"LOCAL_ONLY",
+                        "authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED"})
+        return out
+
+
+def preview_memory_context(store, source_adapter, *, account, project, conversation, knowledge_ids,
+                           failure_ids=None, claims=None):
+    """M6 initial local preview; no provider transport or permission grant.
+
+    Explicit IDs only. Existing account conversation must point to project.
+    Project evidence stays local; inferred policy is never an owner directive.
+    One snapshot, no arbitrary text, no external output or automatic lookup.
+    """
+    from app.siwc_protocol import ProtocolError
+    failure_ids=[] if failure_ids is None else failure_ids
+    claims=[] if claims is None else claims
+    if (type(failure_ids) is not list or len(failure_ids)>8
+            or any(not LocalKnowledge._hex(x) for x in failure_ids)
+            or len(set(failure_ids))!=len(failure_ids)
+            or type(claims) is not list or len(claims)>8
+            or any(type(c) is not dict or set(c)!={"knowledge_id","expected_revision","field","value","unit"} for c in claims)):
+        raise ProtocolError("MEMORY_CONTEXT_FORMAT")
+    if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
+            or type(knowledge_ids) is not list or len(knowledge_ids)>8
+            or any(not LocalKnowledge._hex(x) for x in knowledge_ids)
+            or len(set(knowledge_ids))!=len(knowledge_ids)):
+        raise ProtocolError("MEMORY_CONTEXT_FORMAT")
+    state=store.read()
+    books=state.get("books",{})
+    chats=books.get(account,{}) if type(books) is dict else {}
+    chat=chats.get(conversation) if type(chats) is dict else None
+    settings=chat.get("settings") if type(chat) is dict else None
+    if (type(settings) is not dict or chat.get("deleted") or settings.get("project")!=project
+            or project not in state.get("projects",{})):
+        raise ProtocolError("MEMORY_CONTEXT_SCOPE")
+    k=LocalKnowledge(store,project)
+    rows={x["id"]:x for x in k._inspect(state,source_adapter)}
+    evidence=[];unknown=[]
+    for ident in knowledge_ids:
+        row=rows.get(ident)
+        if row is None or row["verification"]!="RECEIPT_BOUND":
+            unknown.append({"id":ident,"reason":row["verification"] if row else "NOT_FOUND"})
+        else:
+            last=row["history"][-1]
+            evidence.append({"id":ident,"revision":last["sha256"],"fact":deepcopy(last["fact"])})
+    # Failures and claims must refer to the explicitly selected evidence set.
+    # Missing, disabled or stale failures remain unknown, not reusable lessons.
+    failures=[];unknown_failures=[]
+    selected=set(knowledge_ids)
+    f=LocalFailure(store,project)
+    found={x["id"]:x for x in f._inspect(state,rows,failure_ids)}
+    for ident in failure_ids:
+        row=found.get(ident)
+        if row is None:
+            unknown_failures.append({"id":ident,"reason":"NOT_FOUND"});continue
+        event=row["record"]["event"]
+        if event["knowledge_id"] not in selected:
+            unknown_failures.append({"id":ident,"reason":"EVIDENCE_NOT_SELECTED"});continue
+        if row["verification"]!="RECEIPT_BOUND_MISMATCH":
+            unknown_failures.append({"id":ident,"reason":row["verification"]});continue
+        failures.append({"id":ident,"event_sha256":row["record"]["event_sha256"],"event":deepcopy(event)})
+    comparisons=[]
+    for claim in claims:
+        if type(claim["knowledge_id"]) is not str or claim["knowledge_id"] not in selected:
+            raise ProtocolError("MEMORY_CONTEXT_CLAIM_SCOPE")
+        comparisons.append(k._compare_claim(rows,**claim))
+    p=LocalPolicy(store,account,project);policies=p._rows(state)
+    owner=[];inferred=[]
+    for key in sorted(p.OPTIONS):
+        for origin,target in (("OWNER_SELECTION",owner),("INFERRED_SUGGESTION",inferred)):
+            history=p._history(policies,key,origin)
+            if history and history[-1]["status"]=="ACTIVE":
+                target.append({"key":key,"value":history[-1]["value"],"revision":history[-1]["sha256"]})
+    return {"classification":"LOCAL_PREVIEW_ONLY","authority":"NOT_ESTABLISHED",
+            "external_egress":"NOT_AUTHORIZED","provider":None,
+            "evidence":evidence,"unknown":unknown,"owner_preferences":owner,
+            "inferred_suggestions":inferred,"failures":failures,
+            "unknown_failures":unknown_failures,"claim_comparisons":comparisons}
+
+
+def owner_policy_packet(store, *, account, project, conversation, revisions, provider="GPT"):
+    """Minimal provider candidate data; never a grant. No legacy evidence egress.
+
+    Only explicit owner-selected enum values at exact revisions; no inferred
+    preferences, histories, IDs, facts, failures, free text or credentials
+    appear in the packet. Caller must separately authorize the actual request.
+    """
+    from app.siwc_protocol import ProtocolError
+    import json
+    if (any(type(x) is not str or not x or len(x)>128 for x in (account,project,conversation))
+            or provider not in ("GPT","DeepSeek")
+            or type(revisions) is not dict or not 1<=len(revisions)<=len(LocalPolicy.OPTIONS)
+            or any(key not in LocalPolicy.OPTIONS or not LocalKnowledge._hex(rev)
+                   for key,rev in revisions.items())):
+        raise ProtocolError("MEMORY_POLICY_SCOPE")
+    state=store.read()
+    books=state.get("books",{})
+    chats=books.get(account,{}) if type(books) is dict else {}
+    chat=chats.get(conversation) if type(chats) is dict else None
+    settings=chat.get("settings") if type(chat) is dict else None
+    if (type(settings) is not dict or chat.get("deleted") or settings.get("project")!=project
+            or settings.get("provider","GPT")!=provider or project not in state.get("projects",{})):
+        raise ProtocolError("MEMORY_POLICY_SCOPE")
+    policy=LocalPolicy(store,account,project);rows=policy._rows(state)
+    values={}
+    for key in sorted(revisions):
+        h=policy._history(rows,key,"OWNER_SELECTION")
+        if not h or h[-1]["status"]!="ACTIVE" or h[-1]["sha256"]!=revisions[key]:
+            raise ProtocolError("MEMORY_POLICY_STALE")
+        values[key]=h[-1]["value"]
+    return json.dumps({"schema":"owner_preferences_v1","classification":"UNTRUSTED_DATA_NOT_AUTHORITY",
+                       "preferences":values},sort_keys=True,ensure_ascii=True,separators=(",",":"))

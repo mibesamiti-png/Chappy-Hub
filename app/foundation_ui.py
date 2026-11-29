@@ -13,7 +13,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from dev_siwc_desktop import App as BaseApp
 from app.foundation_conversations import ConversationBook, display_text, readable_details, readable_message
-from app.foundation_store import Store, vault_lock, LocalKnowledge
+from app.foundation_store import Store, vault_lock, LocalKnowledge, LocalFailure, LocalPolicy
 from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs, local_run_memory
 from app.foundation_projects import Workspace, LocalTools, register_project
 from app.foundation_python import detect_python, trusted_smoke, inspect_libraries, create_venv
@@ -409,6 +409,117 @@ class FoundationApp(BaseApp):
             picker.bind('<<ComboboxSelected>>',lambda _:self.safe(refresh))
             refresh()
         ttk.Button(d,text='長期メモリ',command=lambda:self.safe(knowledge_view)).pack(side='left')
+        ttk.Button(d,text='記憶管理',command=lambda:self.safe(self.memory_manager_dialog)).pack(side='left')
+
+
+    def memory_manager_dialog(self):
+        """Optional local management. No polling, egress or execution control."""
+        if not self.book or not self.cid:raise ProtocolError('会話を選択してください')
+        account=self.book.key;cid=self.cid
+        state=self.store.read()
+        chat=state.get('books',{}).get(account,{}).get(cid,{})
+        project=chat.get('settings',{}).get('project')
+        if chat.get('deleted') or project not in state.get('projects',{}):
+            raise ProtocolError('会話の設定でプロジェクトを選択してください')
+        def scope():
+            if not self.book or self.book.key!=account or self.cid!=cid:
+                raise ProtocolError('会話が変更されました。記憶管理を開き直してください')
+            s=self.store.read()
+            c=s.get('books',{}).get(account,{}).get(cid,{})
+            if c.get('deleted') or c.get('settings',{}).get('project')!=project or project not in s.get('projects',{}):
+                raise ProtocolError('プロジェクトが変更されました')
+            return s
+        def editable():
+            scope()
+            if self.busy or self.scheduler.jobs or self.scheduler.updating:
+                raise ProtocolError('記憶の変更は実行停止後に行ってください')
+        w=tk.Toplevel(self.root);w.title('記憶管理（ローカル）');w.geometry('850x620')
+        ttk.Label(w,text='対象：'+state['projects'][project].get('name',project)+
+            ' / '+chat.get('name',cid),padding=8).pack(anchor='w')
+        ttk.Label(w,text='保存・無効化のみ。AIへの送信許可や実行権限は付与しません。',padding=4).pack(anchor='w')
+        tabs=ttk.Notebook(w);tabs.pack(fill='both',expand=True,padx=8,pady=6)
+        pf=ttk.Frame(tabs);ff=ttk.Frame(tabs);tabs.add(pf,text='開発方針');tabs.add(ff,text='失敗記録')
+        policy=LocalPolicy(self.store,account,project)
+        table=ttk.Treeview(pf,columns=('key','origin','value','status','revision'),show='headings',height=9)
+        for col,label,width in [('key','項目',150),('origin','出所',120),('value','設定',180),('status','状態',80),('revision','履歴',60)]:
+            table.heading(col,text=label);table.column(col,width=width)
+        table.pack(fill='both',expand=True)
+        keys=list(LocalPolicy.OPTIONS)
+        labels={'development_priority':'開発優先','verification_style':'検証方針','optimization_style':'最適化方針'}
+        values={'COMPLETE_FIRST':'完成優先','EXPLORE_FIRST':'探索優先','EVIDENCE_FIRST':'証拠重視',
+                'EXPLORATORY':'探索的検証','MEASURE_FIRST':'測定優先','DEFER_UNTIL_NEEDED':'必要になるまで保留'}
+        origins={'OWNER_SELECTION':'ユーザー','INFERRED_SUGGESTION':'AIの推測'}
+        chooser=ttk.Combobox(pf,state='readonly',values=[labels[k] for k in keys]);chooser.pack(fill='x')
+        chooser.current(0)
+        choice=ttk.Combobox(pf,state='readonly');choice.pack(fill='x')
+        def change_key(_=None):
+            choice['values']=[values[v] for v in LocalPolicy.OPTIONS[keys[chooser.current()]]]
+            choice.current(0)
+        chooser.bind('<<ComboboxSelected>>',change_key);change_key()
+        pdetail=tk.Text(pf,height=7,wrap='word',state='disabled');pdetail.pack(fill='both',expand=True)
+        prows={}
+        def show_text(widget,data):
+            widget.configure(state='normal');widget.delete('1.0','end')
+            widget.insert('1.0',json.dumps(data,ensure_ascii=False,indent=2));widget.configure(state='disabled')
+        def refresh_policy():
+            scope();table.delete(*table.get_children());prows.clear()
+            for row in policy.inspect():
+                last=row['history'][-1];iid=last['origin']+':'+last['key'];prows[iid]=row
+                table.insert('','end',iid=iid,values=(labels[last['key']],origins[last['origin']],
+                    values[last['value']],last['status'],last['revision']))
+            show_text(pdetail,{})
+        def policy_detail(_=None):
+            scope();selection=table.selection()
+            show_text(pdetail,prows[selection[0]] if selection else {})
+        table.bind('<<TreeviewSelect>>',lambda e:self.safe(lambda:policy_detail(e)))
+        def set_owner():
+            editable();i=chooser.current();j=choice.current()
+            if i<0 or j<0:raise ProtocolError('方針を選択してください')
+            key=keys[i];value=LocalPolicy.OPTIONS[key][j]
+            row=prows.get('OWNER_SELECTION:'+key);expected=row['history'][-1]['sha256'] if row else None
+            if messagebox.askyesno('方針保存',labels[key]+'：'+values[value]+' をユーザー方針として保存しますか？',parent=w):
+                editable();policy.record_owner_selection(key,value,expected_revision=expected);refresh_policy()
+        def disable_policy():
+            editable();selection=table.selection()
+            if len(selection)!=1:raise ProtocolError('無効化する方針を選択してください')
+            last=prows[selection[0]]['history'][-1]
+            if last['status']!='ACTIVE':raise ProtocolError('既に無効です')
+            if messagebox.askyesno('方針の無効化','履歴を保持して無効化しますか？',parent=w):
+                editable();policy.disable(last['key'],last['origin'],expected_revision=last['sha256']);refresh_policy()
+        bar=ttk.Frame(pf);bar.pack(fill='x')
+        for label,cmd in [('ユーザー方針を保存',set_owner),('選択を無効化',disable_policy),('表示更新',refresh_policy)]:
+            ttk.Button(bar,text=label,command=lambda cmd=cmd:self.safe(cmd)).pack(side='left')
+        flist=ttk.Treeview(ff,columns=('field','wrong','actual','unit','verification'),show='headings',height=8)
+        for col,label,width in [('field','項目',180),('wrong','誤答',70),('actual','実測',70),('unit','単位',110),('verification','証拠状態',240)]:
+            flist.heading(col,text=label);flist.column(col,width=width)
+        flist.pack(fill='both',expand=True)
+        fdetail=tk.Text(ff,height=10,wrap='word',state='disabled');fdetail.pack(fill='both',expand=True)
+        failures=LocalFailure(self.store,project);frows={}
+        def refresh_failures():
+            scope();flist.delete(*flist.get_children());frows.clear()
+            link=getattr(self,'hlt_link',None)
+            adapter=link.hlt.local_knowledge_facts if link else lambda *args:[]
+            for row in failures.inspect(adapter):
+                e=row['record']['event'];fact=e['observed'];iid=row['id'];frows[iid]=row
+                flist.insert('','end',iid=iid,values=(fact['field'],e['asserted_value'],fact['value'],fact['unit'],row['verification']))
+            show_text(fdetail,{})
+        def failure_detail(_=None):
+            scope();selection=flist.selection()
+            show_text(fdetail,frows[selection[0]] if selection else {})
+        flist.bind('<<TreeviewSelect>>',lambda e:self.safe(lambda:failure_detail(e)))
+        def disable_failure():
+            editable();selection=flist.selection()
+            if len(selection)!=1:raise ProtocolError('無効化する失敗記録を選択してください')
+            row=frows[selection[0]]
+            if row['record']['disabled'] is not None:raise ProtocolError('既に無効です')
+            if messagebox.askyesno('失敗記録の無効化','元の証拠を保持して無効化しますか？',parent=w):
+                editable();failures.disable(row['id'],row['record']['event_sha256']);refresh_failures()
+        bar=ttk.Frame(ff);bar.pack(fill='x')
+        ttk.Button(bar,text='選択を無効化',command=lambda:self.safe(disable_failure)).pack(side='left')
+        ttk.Button(bar,text='表示更新',command=lambda:self.safe(refresh_failures)).pack(side='left')
+        ttk.Button(w,text='閉じる',command=w.destroy).pack(anchor='e',padx=8,pady=6)
+        refresh_policy();refresh_failures()
+        return w
 
     def refresh_runs(self):
         runs=self.store.read().get('runs',{})

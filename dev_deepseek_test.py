@@ -1442,3 +1442,35 @@ class TradingLabCycleDriverTests(unittest.TestCase):
             self.assertEqual(calls,[2,3]);self.assertEqual(len(sent),8)
             self.assertEqual(len(list((root/"hub-controller-v2").glob("*/send_*.json"))),8)
             self.assertEqual(sum(e["state"]=="SESSION_COMPLETE" for e in events),2)
+
+
+class TradingLabDurableReportTests(unittest.TestCase):
+    def test_report_interrupted_and_error_keep_observed_events(self):
+        from app.foundation_interfaces import CtlCycleHistory,ctl_saved_cycle_reports
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        store=Store(Vault());report=CtlCycleHistory(store,"test",{"max_sessions":2},lambda:123)
+        report.event({"state":"AI_PLANNING","session":2})
+        report.event({"state":"POSTED","session":2,"comment_id":10,"sent":1})
+        report.event({"state":"WAIT_RESULT","session":2})
+        data=ctl_saved_cycle_reports(store.read())[0]
+        self.assertEqual(data["state"],"INTERRUPTED_UNVERIFIED")
+        self.assertEqual(len(data["events"]),2)
+        self.assertEqual(ctl_saved_cycle_reports(store.read(),running=True)[0]["state"],"RUNNING")
+        report.fail("uncertain")
+        saved=ctl_saved_cycle_reports(store.read())[0]
+        self.assertEqual(saved["state"],"NEEDS_REVIEW");self.assertEqual(saved["events"][1]["comment_id"],10)
+        self.assertEqual(saved["result"]["reason"],"uncertain")
+    def test_actual_synthetic_observations_are_recomputed_not_reported_pass(self):
+        from app.foundation_interfaces import ctl_verified_history,seq_ready_body,seq_receipt,seq_body,SEQ_COMMAND,SEQ_OPS,ctl_fixed_steps
+        r={"schema":2,"scope":"SYNTHETIC_ONLY","session_id":"a"*32,"queue_sha256":"b"*64,"operation":"SEQUENTIAL_SYNTHETIC",
+           "operations":list(SEQ_OPS),"max_commands":4,"market_access":"LOCKED","holdout":"LOCKED"}
+        cmd={"schema":2,"session_id":r["session_id"],"queue_sha256":r["queue_sha256"],"sequence":1,"previous_result_sha256":None,**ctl_fixed_steps(r)[0]}
+        def row(i,body):return {"id":i,"body":body,"author_association":"OWNER","user":{"id":290672948}}
+        result=seq_receipt(cmd,True)
+        rows=[row(1,seq_ready_body(r)),row(2,SEQ_COMMAND+json.dumps(cmd)),row(3,seq_body(result))]
+        data=ctl_verified_history(rows);self.assertEqual(data["verified_replies"],1)
+        self.assertEqual(data["sessions"][0]["results"][0]["observations"],result["observations"])
+        self.assertEqual(ctl_verified_history(rows[:2])["sessions"][0]["pending"],1)
+        result["observations"]={}
+        with self.assertRaises(ValueError):ctl_verified_history(rows[:2]+[row(3,seq_body(result))])

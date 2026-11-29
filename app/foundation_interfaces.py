@@ -927,7 +927,15 @@ class TradingLabControllerSession:
         if not found:raise ValueError("CTL_READY_MISSING")
         return comments
     def _read_current(self):
-        return self._completed_prefix(self.read())
+        self.last_verified_prefix=self._completed_prefix(self.read())
+        return self.last_verified_prefix
+    def completion_evidence(self):
+        if not self.finished or not hasattr(self,"last_verified_prefix"):raise ValueError("CTL_COMPLETION_NOT_OBSERVED")
+        rows=ctl_verified_history(self.last_verified_prefix)["sessions"]
+        row=next((x for x in rows if x["session_id"]==self.record["session_id"]),None)
+        if row is None or len(row["results"])!=4 or [x["step"] for x in row["results"]]!=self.plan["steps"]:
+            raise ValueError("CTL_COMPLETION_NOT_OBSERVED")
+        return row
     def _live(self,record):
         self._local_gate()
         context=self.context()
@@ -1061,7 +1069,8 @@ def ctl_run_cycles(initial,*,max_sessions,propose,prepare,notify=lambda _:None,w
         sent+=run["sent"]
         if run["state"]!="COMPLETE":return result(run["state"])
         completed+=1
-        notify({"state":"SESSION_COMPLETE","session":session.batch,"completed_sessions":completed})
+        notify({"state":"SESSION_COMPLETE","session":session.batch,"completed_sessions":completed,
+                "evidence":session.completion_evidence()})
         if index+1==max_sessions:return result("COMPLETE")
         # Wait only for a new READY, never treat an incomplete previous
         # transcript, changed grant, or another controller's commands as work.
@@ -1084,3 +1093,67 @@ def ctl_run_cycles(initial,*,max_sessions,propose,prepare,notify=lambda _:None,w
         if next_session is None:return result("CHECK_LIMIT")
         session=next_session
     return result("COMPLETE")
+
+
+def ctl_verified_history(comments):
+    """Recompute synthetic expected replies using the pinned Runner scanner.
+    A verified reply is not proof that a particular local Hub sent the command,
+    nor evidence for market research. Read-only even after the protocol limit."""
+    trading_lab_mailbox_progress(comments,include_state=True)
+    batches=[]
+    for row in comments:
+        body=row["body"]
+        if body.startswith(SEQ_READY):batches.append((json.loads(body.split("\n",2)[1]),[row]))
+        elif body.startswith((SEQ_COMMAND,SEQ_RESULT)):batches[-1][1].append(row)
+    out=[]
+    for record,rows in batches:
+        ready,commands,replies=seq_scan(rows,record)
+        results=[]
+        for (cid,cmd),(rid,reply) in zip(commands,replies):
+            results.append({"command_id":cid,"result_id":rid,"step":{k:cmd[k] for k in ("operation","parameters")},
+                            "observations":reply["observations"],"result_sha256":pilot_digest(reply)})
+        out.append({"session_id":record["session_id"],"ready_comment_id":ready,"commands":len(commands),
+                    "results":results,"pending":len(commands)-len(results)})
+    count=sum(len(x["results"]) for x in out)
+    return {"schema":"ctl-hub-verified-history-v1","source":"PR47_SYNTHETIC_TRANSCRIPT","sessions":out,
+            "verified_replies":count,"limit":12,"market_access":"LOCKED","holdout":"LOCKED",
+            "note":"公開人工通信の期待値一致。Hubによる送信主体・実市場・科学研究の成功は証明しない。"}
+
+class CtlCycleHistory:
+    """Small durable report, separate from the upstream send-intent ledger.
+    Persist significant events before continuing; no resume authority."""
+    def __init__(self,store,run_id,scope,now):
+        self.store=store;self.id=run_id;self.now=now
+        self.data={"schema":"ctl-hub-cycle-report-v1","id":run_id,"scope":dict(scope),
+                   "state":"RUNNING","started":now(),"updated":now(),"events":[],"result":None}
+        self.save()
+    def save(self):
+        from copy import deepcopy
+        self.data["updated"]=self.now()
+        snapshot=deepcopy(self.data)
+        def record(s):
+            history=s.setdefault("ctl_cycle_history",{})
+            history[self.id]=snapshot
+            # Keep the latest 20 reports; send-intent journals are untouched.
+            for rid in list(history)[:-20]:history.pop(rid)
+        self.store.change(record)
+    def event(self,data):
+        if self.data["state"]!="RUNNING":raise ValueError("CTL_REPORT_CLOSED")
+        if data["state"] not in ("AI_PLANNING","PLAN_VALIDATED","POSTED","SESSION_COMPLETE"):return
+        if len(self.data["events"])>=20:raise ValueError("CTL_REPORT_LIMIT")
+        self.data["events"].append(dict(data));self.save()
+    def finish(self,result):
+        if self.data["state"]!="RUNNING":raise ValueError("CTL_REPORT_CLOSED")
+        self.data["state"]=result["state"];self.data["result"]=dict(result);self.save()
+    def fail(self,error):
+        self.finish({"state":"NEEDS_REVIEW","reason":error})
+def ctl_saved_cycle_reports(state,*,running=False):
+    from copy import deepcopy
+    rows=[]
+    for report in reversed(list(state.get("ctl_cycle_history",{}).values())):
+        row=deepcopy(report)
+        if row["state"]=="RUNNING" and not running:
+            row["state"]="INTERRUPTED_UNVERIFIED"
+            row["result"]={"state":"INTERRUPTED_UNVERIFIED","reason":"保存済み終了記録なし。自動再開しない。"}
+        rows.append(row)
+    return rows

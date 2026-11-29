@@ -497,17 +497,32 @@ class IntegratedApp(FoundationApp):
                 " / "+str(len(data["items"]))+"件（外部報告・未独立検証）")
             show_external();tabs.select(ext)
         ctl_messages=[];ctl_active=threading.Event()
-        def fetch_ctl(preflight=False):
-            from app.github_project_write_tools import fetch_trading_lab_progress,fetch_trading_lab_preflight
+        def show_report(data,title):
+            report=tk.Toplevel(d);report.title(title);report.geometry("860x640")
+            raw=json.dumps(data,ensure_ascii=False,indent=2)
+            tabs_report=ttk.Notebook(report);tabs_report.pack(fill="both",expand=True)
+            for name,body in (("読みやすい表示",readable_details(data)),("生JSON",raw)):
+                frame=ttk.Frame(tabs_report);tabs_report.add(frame,text=name)
+                scroll=ttk.Scrollbar(frame);scroll.pack(side="right",fill="y")
+                area=tk.Text(frame,wrap="word",yscrollcommand=scroll.set);area.pack(fill="both",expand=True)
+                scroll.configure(command=area.yview);area.insert("1.0",body);area.configure(state="disabled")
+            def copy():
+                self.root.clipboard_clear();self.root.clipboard_append(raw)
+            ttk.Button(report,text="JSONコピー",command=copy).pack()
+        def saved_cycles():
+            from app.foundation_interfaces import ctl_saved_cycle_reports
+            show_report(ctl_saved_cycle_reports(self.store.read(),running=self.ctl_active.is_set()),"Hubの自律試験記録")
+        def fetch_ctl(preflight=False,verified=False):
+            from app.github_project_write_tools import fetch_trading_lab_progress,fetch_trading_lab_preflight,fetch_trading_lab_verified_history
             if ctl_active.is_set():return
             if self.repo.get().strip()!="mibesamiti-png/Chappy-Trading-Lab" or not self.enabled.get() or not self.token:
                 raise ProtocolError("GitHub連携で Chappy-Trading-Lab を選択し、読取トークンを設定してください")
             token=self.token
-            if not self.approve_dialog("Trading Lab接続準備確認" if preflight else "Trading Labの人工試験履歴を読む",{"repository":"mibesamiti-png/Chappy-Trading-Lab","pull_request":47,
+            if not self.approve_dialog("人工計算の期待値照合" if verified else "Trading Lab接続準備確認" if preflight else "Trading Labの人工試験履歴を読む",{"repository":"mibesamiti-png/Chappy-Trading-Lab","pull_request":47,
                 "note":"認証・固定PR・キュー・リース・人工通信を読み取り確認。実行許可とは別。命令投稿・研究実行・AI送信なし。" if preflight else "固定PRのコメントを1回取得して表示。命令投稿・研究実行・AI送信なし。"}):return
             ctl_active.set();ext_summary.configure(text="Trading Lab 接続準備確認中" if preflight else "PR #47 読み取り中")
             def work():
-                try:ctl_messages.append(("ok",(fetch_trading_lab_preflight if preflight else fetch_trading_lab_progress)(token)))
+                try:ctl_messages.append(("verified" if verified else "ok",(fetch_trading_lab_verified_history if verified else fetch_trading_lab_preflight if preflight else fetch_trading_lab_progress)(token)))
                 except Exception as e:ctl_messages.append(("error",str(e) if isinstance(e,ProtocolError) else "Trading Lab読取エラー"))
             threading.Thread(target=work,daemon=True).start()
         def poll_ctl():
@@ -515,8 +530,11 @@ class IntegratedApp(FoundationApp):
             while ctl_messages:
                 kind,data=ctl_messages.pop(0);ctl_active.clear()
                 if kind=="ok":display_external(data)
+                elif kind=="verified":
+                    ext_summary.configure(text="人工応答の期待値一致 "+str(data["verified_replies"])+"/12（送信主体は未証明）")
+                    show_report(data,"人工通信の期待値照合")
                 else:ext_summary.configure(text=data+"（以前の表示は最新ではありません）")
-            for button in (ctl_button,ctl_preflight_button):button.configure(state="disabled" if ctl_active.is_set() else "normal")
+            for button in (ctl_button,ctl_preflight_button,ctl_verified_button):button.configure(state="disabled" if ctl_active.is_set() else "normal")
             d.after(150,poll_ctl)
         def load_external():
             filename=filedialog.askopenfilename(parent=d,filetypes=[("進捗JSON","*.json")])
@@ -535,6 +553,8 @@ class IntegratedApp(FoundationApp):
         ttk.Button(ext,text="外部進捗JSONを開く",command=lambda:self.safe(load_external)).pack(anchor="w",padx=8,pady=4)
         ctl_button=ttk.Button(ext,text="Trading Lab人工試験履歴（PR #47）を取得",command=lambda:self.safe(fetch_ctl));ctl_button.pack(anchor="w",padx=8,pady=4)
         ctl_preflight_button=ttk.Button(ext,text="Trading Lab接続準備・停止条件を確認",command=lambda:self.safe(lambda:fetch_ctl(True)));ctl_preflight_button.pack(anchor="w",padx=8,pady=4)
+        ctl_verified_button=ttk.Button(ext,text="人工試験結果を独立照合（読取専用）",command=lambda:self.safe(lambda:fetch_ctl(verified=True)));ctl_verified_button.pack(anchor="w",padx=8,pady=4)
+        ttk.Button(ext,text="Hub自律試験の保存済み記録",command=lambda:self.safe(saved_cycles)).pack(anchor="w",padx=8,pady=4)
         ttk.Button(ext,text="Trading Lab人工試験を制御",command=lambda:self.safe(self.ctl_controller_dialog)).pack(anchor="w",padx=8,pady=4)
         chooser.bind("<<ComboboxSelected>>",lambda _:self.safe(refresh))
         runs.bind("<<TreeviewSelect>>",show_detail);ext_tree.bind("<<TreeviewSelect>>",show_external)
@@ -659,6 +679,8 @@ class IntegratedApp(FoundationApp):
                 "note":"各セッションの検証済み人工結果のみGPTに送信。固定操作の未実施4件を提案・検査して自動送信。新規READY・同じRunner許可・キューを毎回確認。未知操作・実市場・封印・任意コード禁止。失敗・取消・不確定通信で停止、再送なし。"}
             if not self.approve_dialog("限定自律人工試験を一括承認",scope):return
             if not current() or not exclusive.get():raise ProtocolError("承認条件が変更されました")
+            from app.foundation_interfaces import CtlCycleHistory
+            journal=CtlCycleHistory(self.store,uuid4().hex,scope,lambda:int(time.time()))
             self.ctl_active.set();session[0]=None;status.set("限定自律試験中");progress.configure(maximum=4*count,value=0)
             def worker():
                 try:
@@ -696,14 +718,22 @@ class IntegratedApp(FoundationApp):
                         finally:
                             if rid is not None:
                                 with self.ledger_lock:self.ledger.finish_unknown(rid)
+                    def report_event(data):
+                        journal.event(data)
+                        events.append(("cycle_tick",data))
                     result=ctl_run_cycles(ctl,max_sessions=count,propose=generate,
                         prepare=lambda:prepare_trading_lab_controller(token,ctl.root,live=True,stopped=self.ctl_stop.is_set),
-                        notify=lambda x:events.append(("cycle_tick",x)),wait=self.ctl_stop.wait,
+                        notify=report_event,wait=self.ctl_stop.wait,
                         stopped=self.ctl_stop.is_set,now=lambda:int(time.time()))
+                    journal.finish(result)
                     self.store.change(lambda s:s.update(ctl_last_cycle=result))
                     events.append(("cycle_done",result))
                 except Exception as e:
-                    events.append(("error",str(e) if isinstance(e,(ProtocolError,ValueError)) else type(e).__name__))
+                    reason=str(e) if isinstance(e,(ProtocolError,ValueError)) else type(e).__name__
+                    try:
+                        if journal.data["state"]=="RUNNING":journal.fail(reason)
+                    except Exception:reason+=" / 終了記録の保存失敗"
+                    events.append(("error",reason))
             threading.Thread(target=worker,daemon=True).start()
         names={"AI_PLANNING":"GPT計画生成","PLAN_VALIDATED":"次計画の独立形式検証","WAIT_NEXT_READY":"次のREADY待ち",
                "SESSION_COMPLETE":"セッション全結果照合","POSTED":"命令送信・受領確認","WAIT_RESULT":"Runnerの結果待ち","WAIT_READY":"READY待ち","COMPLETE":"全4件の結果照合完了",

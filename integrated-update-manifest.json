@@ -1,13 +1,13 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "revision": 20,
-  "commit": "22ca33f5d3c10052f9ae7a7471d2ac4fd1152a3c",
-  "notes": "Rev.20：固定連続開発受入の試験用中断・保存状態再読込・同一予算再開。Windows133件成功・1件スキップ、Linux成功。模擬AI統合検証済み、実API・実GUI・プロセス再起動未検証。",
+  "revision": 21,
+  "commit": "5c96d058f9bcf134217dc69869323ebbb8aacd1c",
+  "notes": "Rev.21：固定連続開発受入のAPI利用量台帳照合、保存証拠のGUI表示。Windows135件成功・1件スキップ、Linux成功。実API・実GUI未検証。",
   "files": {
-    "app/integrated_ui.py": "b22b71e683dfbed93ff546d94eb3d10ac2a1cf2d06b66b0ebbc3c21f02ddeed6",
+    "app/integrated_ui.py": "08defbc44cd48653899c708a7dc00119595d28894ca0a9e5bcc584f0202aea00",
     "app/deepseek_provider.py": "c02898fae584b1c3b81b20993ac8aa0be039bf9d513f040223a500d746e8f8b9",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
-    "app/ai_collaboration.py": "5eed49867802873efb0bccd8f974ee9f9aa6c36f5da1984b4720152aa75fc22c",
+    "app/ai_collaboration.py": "327f501e5be1849adde11d981d9e3947c19e6ef0f9f32aa767dec97d16895024",
     "app/collaboration_ledger.py": "567649cfc8c91abb000bf448219e0988a08ea8e15325e0f07eb5aad817d576aa",
     "app/collaboration_chats.py": "116b2f44412df23b894ba080a0d9c1502869cd55fd97bb33ca3c9e87bd8cecca",
     "app/siwc_desktop_core.py": "7fe330b6304b588b05ac0c6965e7198635044bf13000ac43c565d0c37ab12f25",
@@ -21,7 +21,7 @@
     "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
     "app/foundation_python.py": "8ba1f1de6ec69060b6f88492286271d7ef8ce569e3477d1129454f36e9c04757",
     "app/foundation_runtime.py": "222278572e996e31471f1ca897e3037aa96fdadadc260b3cb4cbd53f4b5c3229",
-    "app/foundation_interfaces.py": "612c717009aefd4e4b43b1312a092c613f567df234cffadb590c306e6ae89234",
+    "app/foundation_interfaces.py": "bdbea6c9e65f496796bfe8b38ba42286fbfc03d09044635a495ba704e60f32c0",
     "app/foundation_ui.py": "0edc79492933e1e00b402e8dbd64e701becb7293c9eebe55b15f9ddef00c2be8",
     "dev_siwc_desktop.py": "dbadc9b866e2003d1e4007737d3214a535bcc128f73f09c2b6f94eb268e53e80",
     "dev_ai_collaboration_lab.py": "ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d"

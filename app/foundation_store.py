@@ -173,8 +173,13 @@ class LocalKnowledge:
             if last["status"]=="ACTIVE":
                 try:
                     rid=fact["run_id"]
-                    if rid not in sources:sources[rid]=source_adapter(state,self.project,rid)
-                    source=sources[rid]
+                    source_key=(fact["source"],rid)
+                    if source_key not in sources:
+                        if isinstance(source_adapter,MemorySourceRouter):
+                            sources[source_key]=source_adapter.facts_for(fact["source"],state,self.project,rid)
+                        else:
+                            sources[source_key]=source_adapter(state,self.project,rid)
+                    source=sources[source_key]
                     status="RECEIPT_BOUND" if fact in source else "EVIDENCE_UNAVAILABLE_OR_CHANGED"
                 except (ValueError,KeyError,TypeError):
                     status="EVIDENCE_UNAVAILABLE_OR_CHANGED"
@@ -821,3 +826,32 @@ def fixed_grid_facts(state, project, run_id=None):
             facts.append({"source":GRID_MEMORY_SOURCE,"run_id":rid,
                           "result_sha256":row["sha256"],"field":field,"value":value,"unit":"cells"})
     return facts
+
+
+class MemorySourceRouter:
+    """Route only explicit installed source identities, never guess from run IDs.
+
+    The caller supplies the existing trusted HLT adapter if available.
+    A broken source cannot make another source's facts current.
+    Capture remains explicit and source-specific, not a bulk import.
+    """
+    def __init__(self,hlt_adapter=None):
+        from app.siwc_protocol import ProtocolError
+        if hlt_adapter is not None and not callable(hlt_adapter):
+            raise ProtocolError("MEMORY_SOURCE_ADAPTER")
+        self.hlt_adapter=hlt_adapter
+
+    def facts_for(self,source,state,project,run_id):
+        from app.siwc_protocol import ProtocolError
+        if source==GRID_MEMORY_SOURCE:
+            rows=fixed_grid_facts(state,project,run_id)
+        elif source==HLT_MEMORY_SOURCE:
+            rows=[] if self.hlt_adapter is None else self.hlt_adapter(state,project,run_id)
+        else:
+            raise ProtocolError("MEMORY_SOURCE_ADAPTER")
+        if type(rows) is not list or len(rows)>128:
+            raise ProtocolError("MEMORY_SOURCE_FORMAT")
+        if any(type(row) is not dict or row.get("source")!=source or row.get("run_id")!=run_id
+               for row in rows):
+            raise ProtocolError("MEMORY_SOURCE_SCOPE")
+        return rows

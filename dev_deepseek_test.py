@@ -1393,3 +1393,52 @@ class TradingLabCycleDriverTests(unittest.TestCase):
         result=ctl_run_cycles(Session(),max_sessions=1,propose=lambda *_:stop.append(True),
             prepare=lambda:None,wait=lambda _:False,stopped=lambda:bool(stop),now=lambda:100)
         self.assertEqual(result["state"],"STOPPED");self.assertEqual(result["proposal_requests"],1)
+
+
+    def test_two_cycles_actual_controller_and_synthetic_results(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from app.foundation_interfaces import (TradingLabControllerSession,ctl_run_cycles,auto_remote_record,
+            SEQ_FILE,AUTO_REMOTE_FILE,seq_ready_body,seq_receipt,seq_body,SEQ_COMMAND,SEQ_OPS,
+            trading_lab_queue_digest,pilot_digest,ctl_fixed_steps,seq_batch_path)
+        tasks=[{"id":"CTL-%03d"%i,"priority":i,"status":"blocked" if i==1 else "approval_required" if i==6 else "completed"} for i in range(1,7)]
+        tasks[4]["decision"]="no_go_for_new_predictive_models_on_this_branch"
+        queue={"schema_version":1,"revision":2,"holdout":{"year":2026,"status":"locked"},"tasks":tasks}
+        lease={"schema_version":1,"status":"idle","owner":None,"expires_utc":None,"task_ids":[]}
+        base={"schema":2,"scope":"SYNTHETIC_ONLY","queue_sha256":trading_lab_queue_digest(queue,lease),
+              "operation":"SEQUENTIAL_SYNTHETIC","operations":list(SEQ_OPS),"max_commands":4,"market_access":"LOCKED","holdout":"LOCKED"}
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();comments=[];sent=[];calls=[];clock=[101];events=[]
+            (root/AUTO_REMOTE_FILE).write_text(json.dumps(auto_remote_record(100,"a"*32)),encoding="utf-8")
+            def add(body):
+                row={"id":len(comments)+1,"body":body,"author_association":"OWNER","user":{"id":290672948}}
+                comments.append(row);return row
+            def ready(batch):
+                rec=dict(base,session_id=str(batch)*32)
+                folder=seq_batch_path(root,batch);folder.mkdir(exist_ok=True)
+                (folder/SEQ_FILE).write_text(json.dumps(rec),encoding="utf-8")
+                add(seq_ready_body(rec));return rec
+            old=ready(1);previous=None
+            for n,step in enumerate(ctl_fixed_steps(old),1):
+                cmd={"schema":2,"session_id":old["session_id"],"queue_sha256":old["queue_sha256"],"sequence":n,"previous_result_sha256":previous,**step}
+                add(SEQ_COMMAND+json.dumps(cmd));reply=seq_receipt(cmd,True);add(seq_body(reply));previous=pilot_digest(reply)
+            ready(2)
+            def context():
+                return {"account":{"id":290672948},"pr":{"number":47,"state":"open","base":{"repo":{"full_name":"mibesamiti-png/Chappy-Trading-Lab"}}},
+                        "queue":queue,"lease":lease,"comments":list(comments)}
+            def post(body):
+                row=add(body);cmd=json.loads(body[len(SEQ_COMMAND):]);sent.append(cmd)
+                add(seq_body(seq_receipt(cmd,True)))
+                if cmd["sequence"]==4 and cmd["session_id"]=="2"*32:ready(3)
+                return row
+            def prepare():return TradingLabControllerSession(root,context,lambda:list(comments),post,lambda:clock[0])
+            def propose(session,prompt):
+                calls.append(session.batch)
+                offset=10 if session.batch==2 else 20
+                return json.dumps({"summary":"人工欠損条件比較","steps":[{"operation":SEQ_OPS[2],"parameters":{"horizon":5,"missing":offset+i}} for i in range(4)]})
+            def wait(n):clock[0]+=n;return False
+            result=ctl_run_cycles(prepare(),max_sessions=2,propose=propose,prepare=prepare,notify=events.append,wait=wait,stopped=lambda:False,now=lambda:clock[0])
+            self.assertEqual(result,{"state":"COMPLETE","completed_sessions":2,"proposal_requests":2,"sent":8})
+            self.assertEqual(calls,[2,3]);self.assertEqual(len(sent),8)
+            self.assertEqual(len(list((root/"hub-controller-v2").glob("*/send_*.json"))),8)
+            self.assertEqual(sum(e["state"]=="SESSION_COMPLETE" for e in events),2)

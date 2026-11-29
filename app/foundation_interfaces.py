@@ -1034,6 +1034,7 @@ def ctl_run_cycles(initial,*,max_sessions,propose,prepare,notify=lambda _:None,w
     begin=now();deadline=min(begin+1200,initial.grant["expires_utc"])
     initial_grant=initial.grant
     queue_digest=initial.record["queue_sha256"]
+    allowed_operations=tuple(initial.record.get("operations",()))
     session=initial;completed=0;calls=0;sent=0
     def check():
         return not stopped() and begin<=now()<deadline
@@ -1041,8 +1042,10 @@ def ctl_run_cycles(initial,*,max_sessions,propose,prepare,notify=lambda _:None,w
         return {"state":state,"completed_sessions":completed,"proposal_requests":calls,"sent":sent}
     for index in range(max_sessions):
         if not check():return result("STOPPED")
-        if session.grant!=initial_grant or session.record["queue_sha256"]!=queue_digest or session.batch!=initial.batch+index:
+        if session.grant!=initial_grant or session.record["queue_sha256"]!=queue_digest or session.batch!=initial.batch+index or tuple(session.record.get("operations",()))!=allowed_operations:
             raise ValueError("CTL_CYCLE_SCOPE_CHANGED")
+        previous_stop=getattr(session,"stopped",lambda:False)
+        session.stopped=lambda old=previous_stop:old() or not check()
         prompt=session.proposal_prompt()
         # Caller must durably reserve the one request for this session.
         calls+=1

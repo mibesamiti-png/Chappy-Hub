@@ -15,7 +15,7 @@ from app.foundation_projects import Workspace,LocalTools
 from app.siwc_protocol import ProtocolError
 from app.deepseek_provider import DeepSeekClient,DeepSeekError,DeepSeekProvider,MODELS,EFFORTS,normalize_key,request_body,answer_text,local_turn,github_turn
 from app.collaboration_ledger import Ledger,ReviewArchive
-from app.ai_collaboration import Participant,run_shared_review,stage_tools,LIVE_FIXTURE_TASK,LiveFixtureTools,live_fixture_result
+from app.ai_collaboration import Participant,run_shared_review,stage_tools,LIVE_FIXTURE_TASK,LiveFixtureTools,live_fixture_result,run_job_batch
 from app.siwc_desktop_core import live_turn
 from app.gpt_collaboration_provider import GPTProvider
 from app import integrated_update
@@ -40,6 +40,7 @@ class IntegratedApp(FoundationApp):
         self.integrated_release=None
         self.integrated_result=None
         self.deepseek_key=None
+        self.batch_window=None
         super().__init__(root,vault,history_vault)
         root.title("Chappy Hub — 統合開発候補")
         self.keyvault=self._vault("deepseek-lab-key.dpapi")
@@ -74,6 +75,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="利用量（分離表示）",command=lambda:self.safe(self.usage_window)).pack(side="left",padx=3)
         ttk.Button(bar,text="隔離Python・デバッグ",command=lambda:self.safe(self.sandbox_dialog)).pack(side="left",padx=3)
         ttk.Button(bar,text="共同開発の実機検証",command=lambda:self.safe(self.prepare_live_fixture)).pack(side="left",padx=3)
+        ttk.Button(bar,text="GitHubジョブ列",command=lambda:self.safe(self.batch_dialog)).pack(side="left",padx=3)
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
@@ -351,6 +353,164 @@ class IntegratedApp(FoundationApp):
         self.streams.pop(cid,None)
         self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit,objective),root)
 
+
+    def batch_dialog(self):
+        from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools
+        from app.github_mcp_bridge import GitHubReadBridge
+        if self.batch_window and self.batch_window.winfo_exists():self.batch_window.lift();return
+        if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
+        if not self.enabled.get() or not self.token or not self.catalog or not self.deepseek_key:
+            raise ProtocolError("GitHub連携・トークン・GPT認証・DeepSeekキーが必要です")
+        parts=self.repo.get().strip().split("/")
+        if len(parts)!=2:raise ProtocolError("リポジトリを指定してください")
+        owner,repo=parts;branch=self.branch.get().strip();token=self.token
+        GitHubReadBridge(owner,repo,"refs/heads/"+branch)
+        projects=self.store.read().get("projects",{})
+        allowed={k:p for k,p in projects.items() if p["permissions"].get("send_files") and p["permissions"].get("write")}
+        if not allowed:raise ProtocolError("外部送信・書込が許可された登録済みローカルプロジェクトが必要です")
+        d=tk.Toplevel(self.root);self.batch_window=d;d.title("GitHub指示書・連続ジョブ");d.geometry("940x760");d.transient(self.root);d.grab_set()
+        ttk.Label(d,text=owner+"/"+repo+" / "+branch).pack(anchor="w")
+        ttk.Label(d,text="指示書JSONの相対パス").pack(anchor="w")
+        path=tk.StringVar(value="chappy-jobs.json");pathentry=ttk.Entry(d,textvariable=path);pathentry.pack(fill="x")
+        pids=list(allowed);pidvar=ttk.Combobox(d,values=[allowed[k]["name"]+" / "+k for k in pids],state="readonly");pidvar.pack(fill="x");pidvar.current(0)
+        modelbar=ttk.Frame(d);modelbar.pack(fill="x")
+        gm=ttk.Combobox(modelbar,values=[m["display_name"] for m in self.catalog],state="readonly");gm.pack(side="left");gm.current(0)
+        dm=ttk.Combobox(modelbar,values=MODELS,state="readonly");dm.pack(side="left");dm.current(0)
+        publish=tk.BooleanVar(value=False)
+        ttk.Checkbutton(d,text="終了後にGitHubへ測定結果JSONを報告（別途承認・workブランチのみ）",variable=publish).pack(anchor="w")
+        view=tk.Text(d,wrap="word");view.pack(fill="both",expand=True)
+        status=tk.StringVar(value="未取得");ttk.Label(d,textvariable=status).pack(anchor="w")
+        loaded=[];messages=[];active=threading.Event();control=Control()
+        def show(data):
+            view.delete("1.0","end");view.insert("1.0",json.dumps(data,ensure_ascii=False,indent=2))
+        def poll():
+            if not d.winfo_exists():return
+            while messages:
+                kind,data=messages.pop(0)
+                if kind=="plan":
+                    loaded[:]=[data];show(data);status.set("取得済み・指示を確認して開始");active.clear()
+                elif kind=="progress":
+                    status.set(data)
+                elif kind=="done":
+                    show(data);status.set("終了："+data.get("state",data.get("status","")));active.clear()
+                else:show({"error":data});status.set("停止");active.clear()
+            fetchbutton.configure(state="disabled" if active.is_set() else "normal")
+            startbutton.configure(state="normal" if loaded and not active.is_set() else "disabled")
+            d.after(150,poll)
+        def fetch_plan():
+            if active.is_set():return
+            name=path.get().strip()
+            if not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name}):return
+            d.grab_set();loaded.clear();active.set();status.set("固定コミット取得中")
+            def work():
+                try:messages.append(("plan",fetch_batch_plan(token,owner,repo,branch,name)))
+                except Exception as e:messages.append(("error",str(e) if isinstance(e,ProtocolError) else "指示書取得エラー"))
+            threading.Thread(target=work,daemon=True).start()
+        def start_batch():
+            if active.is_set() or self.scheduler.jobs or not loaded:raise ProtocolError("指示書を取得し、全タスクを終了してください")
+            snap=loaded[0];plan=snap["plan"];pid=pids[pidvar.current()]
+            project=self.store.read()["projects"][pid];perms=project["permissions"]
+            if not perms.get("send_files") or not perms.get("write"):raise ProtocolError("プロジェクト権限が変更されました")
+            workspace=Workspace(project["root"],self.store,pid)
+            from app.ai_collaboration import batch_objective
+            for job in plan["jobs"]:
+                workspace.path(job["objective_path"])
+                if batch_objective(workspace,job):raise ProtocolError("開始時点で完了条件成立: "+job["id"])
+            gm_id=self.catalog[gm.current()]["slug"];dm_id=dm.get();catalog=list(self.catalog)
+            report_config=None
+            if publish.get():
+                if not self.write_enabled.get():raise ProtocolError("GitHub報告には書込み権限を有効にしてください")
+                files=list((ROOT/".github-mcp-probe").rglob("github-mcp-server.exe"))
+                if len(files)!=1:raise ProtocolError("公式GitHub MCP実行ファイルが必要です")
+                base=self.writebase.get().strip();ProjectWriteTools(owner,repo,branch,base)
+                report_config=(str(files[0].resolve()),owner,repo,branch,base,token)
+            if not self.approve_dialog("固定ジョブ列の実行",{"snapshot":snap,"project":project["root"],
+                "models":[gm_id,dm_id],"max_requests":12*len(plan["jobs"]),"max_seconds":900,
+                "report":bool(report_config),"note":"各API送信・操作は個別承認。DeepSeekは有料。最初の不一致で停止。"}):return
+            d.grab_set();control.stop.clear();active.set();loaded.clear()
+            import uuid
+            budget=Budget(turns=3*len(plan["jobs"]),requests=12*len(plan["jobs"]),tools=9*len(plan["jobs"]),
+                          seconds=900,tokens=100000,interval=0,early_done=False)
+            runtime=Runtime(self.store,"batch:"+uuid.uuid4().hex,pid,budget,control,lambda k,v:self.events.put((k,v)))
+            runtime.github_write=bool(report_config);runtime.data.update(provider="Batch",batch_snapshot=snap);runtime.save()
+            client=DeepSeekClient(self.deepseek_key)
+            def approve(name,model,prompt):
+                event=threading.Event();answer=[]
+                self.events.put(("approval",(name,{"model":model,"details":prompt},event,answer,control)))
+                while not event.wait(.1):
+                    if control.stop.is_set():return False
+                if not answer or not answer[0]:control.stop.set();return False
+                return not control.stop.is_set()
+            def participant(name,model):
+                rid=None
+                def before():
+                    nonlocal rid
+                    runtime.before_request()
+                    with self.ledger_lock:rid=self.ledger.begin(name,model)
+                def report(response):
+                    nonlocal rid
+                    runtime.on_response(response)
+                    with self.ledger_lock:self.ledger.record(rid,response)
+                    rid=None
+                def operation(action,args):
+                    runtime.check()
+                    return approve(name+" / "+action,model,json.dumps({"project":project["root"],"operation":args},ensure_ascii=False))
+                def body(req):return operation("API送信",req)
+                def send(req):
+                    if not body(req):raise ProtocolError("送信拒否")
+                    before();response=client._call("/responses",req,stopped=control.stop.is_set);report(response);return response
+                async def complete(history,prompt,model,**kwargs):
+                    nonlocal rid
+                    local=LocalTools(workspace,{"send_files":True,"write":runtime.data["batch_stage"]==1})
+                    try:
+                        if name=="GPT":
+                            return await live_turn(self.vault,history,prompt,model,catalog,None,operation,control.stop.is_set,
+                                None,local_tools=local,before_request=before,on_response=report,on_tool=runtime.on_tool,approve_request=body)
+                        from app.deepseek_provider import tool_turn
+                        return await tool_turn(history,prompt,model,local,send,operation,on_tool=runtime.on_tool,stopped=control.stop.is_set)
+                    except DeepSeekError as e:raise ProtocolError(str(e)) from None
+                    finally:
+                        if rid is not None:
+                            with self.ledger_lock:self.ledger.finish_unknown(rid)
+                            rid=None
+                return Participant(name,model,complete)
+            async def publish_result(result):
+                report_path="chappy-reports/"+plan["id"]+"-"+runtime.id+".json"
+                content=json.dumps({"source_commit":snap["commit"],"source_blob":snap["blob_sha"],**result},ensure_ascii=False,indent=2)
+                async with open_project_write_tools(*report_config) as (bridge,invoke):
+                    if await invoke("read_before",{"path":report_path}) is not None:raise ProtocolError("報告先が既に存在します")
+                    call={"type":"function_call","namespace":"github","name":"write_project_file","status":"completed","call_id":"batch_report",
+                          "arguments":json.dumps({"path":report_path,"content":content,"message":"Chappy Hub measured job report"})}
+                    out=await bridge.execute(call,invoke,lambda name,args:approve("GitHub報告 / "+name,"Chappy Hub",args))
+                    return json.loads(out["output"])
+            def work():
+                try:
+                    result=run_job_batch(runtime,plan,workspace,[participant("GPT",gm_id),participant("DeepSeek",dm_id)],
+                        approve=approve,notify=lambda rec:messages.append(("progress",rec["job"]+" / "+rec["role"]+" 完了")))
+                except Exception as e:
+                    result={"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],
+                            "results":runtime.data.get("batch_results",[]),"error":str(e) if isinstance(e,ProtocolError) else "ジョブ処理エラー"}
+                result["report_status"]="NOT_REQUESTED"
+                if report_config:
+                    if control.stop.is_set():result["report_status"]="STOPPED"
+                    else:
+                        try:result["report"]=asyncio.run(publish_result(result));result["report_status"]="VERIFIED"
+                        except Exception:result["report_status"]="NOT_VERIFIED"
+                runtime.data["batch_summary"]=result;runtime.save();messages.append(("done",result))
+            try:self.scheduler.submit(runtime,work,project["root"])
+            except Exception:active.clear();raise
+        def close():
+            if active.is_set():control.stop.set();return
+            d.destroy()
+        def copy():
+            self.root.clipboard_clear();self.root.clipboard_append(view.get("1.0","end-1c"))
+        bar=ttk.Frame(d);bar.pack(fill="x")
+        fetchbutton=ttk.Button(bar,text="指示書取得",command=lambda:self.safe(fetch_plan));fetchbutton.pack(side="left")
+        startbutton=ttk.Button(bar,text="承認して連続実行",state="disabled",command=lambda:self.safe(start_batch));startbutton.pack(side="left")
+        ttk.Button(bar,text="停止",command=control.stop.set).pack(side="left")
+        ttk.Button(bar,text="結果コピー",command=copy).pack(side="left")
+        ttk.Button(bar,text="閉じる",command=close).pack(side="right")
+        d.protocol("WM_DELETE_WINDOW",close);poll()
 
     def prepare_live_fixture(self):
         from pathlib import Path

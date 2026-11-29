@@ -168,3 +168,29 @@ async def open_project_write_tools(executable,owner,repo,branch,base,token):
                     if name not in names:raise ProtocolError("unapproved MCP invocation")
                     return (await session.call_tool(name,args)).model_dump(by_alias=True,mode="json")
                 yield bridge,invoke
+
+
+def fetch_batch_plan(token,owner,repo,branch,path,*,reader=rest_json):
+    """Read once at a resolved commit; verify the exact Git blob bytes."""
+    from app.github_mcp_bridge import GitHubReadBridge
+    GitHubReadBridge(owner,repo,"refs/heads/"+branch)
+    if not token:raise ProtocolError("GitHub認証が必要です")
+    if (not isinstance(path,str) or not path.endswith(".json") or len(path)>240 or
+        not re.fullmatch(r"[A-Za-z0-9_./-]+",path) or any(x in ("",".","..") for x in path.split("/"))):
+        raise ProtocolError("指示書はリポジトリ内のJSON相対パスを指定してください")
+    api="https://api.github.com/repos/"+owner+"/"+repo
+    obj=reader(token,api+"/branches/"+quote(branch,safe=""))
+    try:
+        commit=obj["commit"]["sha"]
+        if obj["name"]!=branch or not re.fullmatch(r"[0-9a-f]{40}",commit):raise ValueError()
+        data=reader(token,api+"/contents/"+quote(path,safe="/")+"?"+urlencode({"ref":commit}))
+        if data["type"]!="file" or data["path"]!=path or data["encoding"]!="base64":raise ValueError()
+        raw=base64.b64decode("".join(data["content"].split()),validate=True)
+        if len(raw)>16384 or data["size"]!=len(raw):raise ValueError()
+        text=raw.decode("utf-8")
+        if data["sha"]!=blob_sha(text):raise ValueError()
+    except (ValueError,KeyError,TypeError,AttributeError,UnicodeError):
+        raise ProtocolError("指示書のコミット・内容を検証できません") from None
+    from app.ai_collaboration import validate_batch_plan
+    return {"repository":owner+"/"+repo,"branch":branch,"commit":commit,"path":path,
+            "blob_sha":data["sha"],"plan":validate_batch_plan(text)}

@@ -324,7 +324,7 @@ class FoundationApp(BaseApp):
             rid=simpledialog.askstring('再開','再開する実行ID。未確定の通信・ツール操作は再送しません。',parent=d)
             runs=self.store.read().get('runs',{})
             if rid in runs:
-                if runs[rid].get('provider') in ('Debug','Joint','DeepSeek'):
+                if runs[rid].get('provider') in ('Debug','Joint','DeepSeek','Batch'):
                     raise ProtocolError('この実行の自動再開は未対応です。保存済み成果を確認してください')
                 self.cid=runs[rid]['conversation'];self.book.select(self.cid);self.reload_sessions()
                 self.prompt.delete('1.0','end');self.prompt.insert('1.0',runs[rid].get('prompt','続けてください'))

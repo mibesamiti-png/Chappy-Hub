@@ -846,3 +846,47 @@ class LiveFixtureEvidenceTests(unittest.TestCase):
                                       "requests":3,"usage_missing":0})
         ws=SimpleNamespace(read=lambda _: "marker")
         self.assertEqual(live_fixture_result(runtime,ws,"marker",[])["status"],"NOT_VERIFIED")
+
+
+class JobBatchTests(unittest.TestCase):
+    def test_plan_strict_and_pinned_fetch(self):
+        import hashlib,base64
+        from app.ai_collaboration import validate_batch_plan
+        from app.github_project_write_tools import fetch_batch_plan,blob_sha
+        from app.siwc_protocol import ProtocolError
+        plan={"schema":"chappy-jobs-v1","id":"test","jobs":[{"id":"one","task":"write fixture","objective_path":"out.txt","objective_sha256":hashlib.sha256(b"ok").hexdigest()}]}
+        raw=json.dumps(plan);calls=[]
+        def read(token,url):
+            calls.append(url)
+            if "/branches/" in url:return {"name":"chappy-work/test","commit":{"sha":"a"*40}}
+            return {"type":"file","path":"jobs.json","encoding":"base64","content":base64.b64encode(raw.encode()).decode(),"size":len(raw.encode()),"sha":blob_sha(raw)}
+        snap=fetch_batch_plan("fixture","owner","repo","chappy-work/test","jobs.json",reader=read)
+        self.assertEqual(snap["plan"],plan);self.assertTrue(calls[1].endswith("ref="+"a"*40))
+        for bad in (dict(plan,permissions="all"),dict(plan,jobs=plan["jobs"]*2),dict(plan,jobs=[dict(plan["jobs"][0],objective_path="../out")])):
+            with self.assertRaises(ProtocolError):validate_batch_plan(json.dumps(bad))
+    def test_two_jobs_and_stop_on_failed_objective(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace
+        from app.foundation_runtime import Runtime,Budget,Control
+        from app.ai_collaboration import Participant,run_job_batch
+        for fail in (False,True):
+            with TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve();store=Store(Vault());ws=Workspace(root,store,"p")
+                jobs=[{"id":x,"task":"fixture "+x,"objective_path":x+".txt","objective_sha256":hashlib.sha256(x.encode()).hexdigest()} for x in ("one","two")]
+                plan={"schema":"chappy-jobs-v1","id":"test","jobs":jobs}
+                runtime=Runtime(store,"fixture","p",Budget(turns=6,requests=24,tools=18,early_done=False,interval=0),Control())
+                seen=[]
+                async def agent(history,prompt,model,**kw):
+                    seen.append((runtime.data["batch_job"],runtime.data["batch_stage"],model))
+                    runtime.before_request();runtime.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+                    if runtime.data["batch_stage"]==1 and not fail:
+                        j=runtime.data["batch_job"];ws.write(j+".txt",j,lambda *_:True)
+                    return "fixture"
+                result=run_job_batch(runtime,plan,ws,[Participant("GPT","g",agent),Participant("DeepSeek","d",agent)],approve=lambda *_:True)
+                self.assertEqual(result["completed"],0 if fail else 2)
+                self.assertEqual(len(seen),3 if fail else 6)
+                self.assertEqual(result["state"],"stopped" if fail else "completed")

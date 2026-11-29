@@ -163,3 +163,94 @@ def live_fixture_result(runtime,workspace,marker,events):
             "providers":providers,"observed_operations":list(events),"file_match":match,
             "requests":runtime.data["requests"],"usage_missing":runtime.data["usage_missing"],
             "not_tested":["GitHub live tools","Windows Docker","live update restart","live automatic debug"]}
+
+
+def validate_batch_plan(text):
+    """Strict data-only schema: no credentials, paths outside the selected workspace,
+    code execution, permission settings or dynamically generated next jobs."""
+    import re
+    from app.siwc_protocol import ProtocolError
+    def unique(pairs):
+        d=dict(pairs)
+        if len(d)!=len(pairs):raise ValueError("duplicate")
+        return d
+    try:
+        if not isinstance(text,str) or len(text.encode("utf-8"))>16384:raise ValueError()
+        d=json.loads(text,object_pairs_hook=unique)
+        if not isinstance(d,dict) or set(d)!={"schema","id","jobs"} or d["schema"]!="chappy-jobs-v1":raise ValueError()
+        if not isinstance(d["id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",d["id"]):raise ValueError()
+        jobs=d["jobs"]
+        if not isinstance(jobs,list) or not 1<=len(jobs)<=5:raise ValueError()
+        ids=set()
+        for j in jobs:
+            if not isinstance(j,dict) or set(j)!={"id","task","objective_path","objective_sha256"}:raise ValueError()
+            if not isinstance(j["id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",j["id"]) or j["id"] in ids:raise ValueError()
+            ids.add(j["id"])
+            if not isinstance(j["task"],str) or not j["task"].strip() or len(j["task"])>8000:raise ValueError()
+            path=j["objective_path"]
+            if (not isinstance(path,str) or not path or len(path)>240 or "\\" in path or ":" in path or
+                any(x in ("",".","..") for x in path.split("/"))):raise ValueError()
+            if not isinstance(j["objective_sha256"],str) or not re.fullmatch(r"[0-9a-f]{64}",j["objective_sha256"]):raise ValueError()
+        return d
+    except (ValueError,TypeError,KeyError,UnicodeError):
+        raise ProtocolError("chappy-jobs-v1 指示書の形式が不正です") from None
+
+def batch_objective(workspace,job):
+    import hashlib
+    from app.siwc_protocol import ProtocolError
+    try:
+        with workspace.lock:
+            path=workspace.path(job["objective_path"])
+            if not path.is_file() or path.stat().st_size>1024*1024:return False
+            return hashlib.sha256(path.read_bytes()).hexdigest()==job["objective_sha256"]
+    except (OSError,ProtocolError):return False
+
+def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:None):
+    """One finite shared budget, three roles per job, stop on unverified objective.
+    Existing files and model claims cannot establish success by themselves."""
+    import asyncio
+    from app.siwc_protocol import ProtocolError
+    plan=validate_batch_plan(json.dumps(plan,ensure_ascii=False))
+    jobs=plan["jobs"]
+    if (runtime.budget.turns!=3*len(jobs) or runtime.budget.early_done or runtime.budget.end_text or
+        runtime.budget.objective_path or runtime.data["turns"] or runtime.data.get("batch_records") or
+        [p.name for p in participants]!=["GPT","DeepSeek"]):
+        raise ProtocolError("ジョブ列設定が不正です")
+    for j in jobs:workspace.path(j["objective_path"])
+    records=[];results=[];pending=[]
+    runtime.data.update(provider="Batch",batch_plan=plan,batch_records=[],batch_results=[],batch_stage=0)
+    runtime.save()
+    def execute(_prompt,r):
+        i=r.data["turns"];idx,stage=divmod(i,3);job=jobs[idx]
+        if stage==0:
+            if batch_objective(workspace,job):
+                raise ProtocolError("開始前に完了条件が成立しています。既存成果の自動成功扱いはしません: "+job["id"])
+        r.data["batch_stage"]=stage;r.data["batch_job"]=job["id"];r.save()
+        agent=participants[stage%2]
+        prior=[x for x in records if x["job"]==job["id"]]
+        task=job["task"]+"\n完了条件: "+job["objective_path"]+" の生バイトSHA256が "+job["objective_sha256"]+" と一致。"
+        role,prompt=collaboration_prompt(task,prior,agent,stage,3,"development",{})
+        if len(prompt)>30000:raise ProtocolError("ジョブのコンテキスト上限です")
+        r.check()
+        if not approve(agent.name,agent.model,prompt):
+            r.control.stop.set();raise ProtocolError("ジョブ送信が承認されませんでした")
+        r.check()
+        answer=asyncio.run(agent.complete([],prompt,agent.model,stopped=r.control.stop.is_set,on_delta=lambda _:None))
+        if not isinstance(answer,str) or not answer.strip() or len(answer)>16000:raise ProtocolError("ジョブ応答の形式が不正です")
+        pending.append({"job":job["id"],"stage":stage,"participant":agent.name,"role":role,"output":answer})
+        return answer
+    def commit(_prompt,_answer):
+        record=pending.pop();records.append(record)
+        runtime.data["batch_records"]=[dict(x) for x in records]
+        if record["stage"]==2:
+            job=jobs[len(results)]
+            ok=batch_objective(workspace,job)
+            results.append({"id":job["id"],"status":"PASS" if ok else "NOT_VERIFIED",
+                            "objective_path":job["objective_path"],"objective_sha256":job["objective_sha256"]})
+            runtime.data["batch_results"]=[dict(x) for x in results]
+            if not ok:runtime.control.stop.set()
+        runtime.save();notify(dict(record))
+    runtime.run(plan["id"],execute,commit,objective=lambda:len(results)==len(jobs) and all(x["status"]=="PASS" for x in results))
+    return {"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],"results":results,
+            "completed":sum(x["status"]=="PASS" for x in results),"total":len(jobs),
+            "requests":runtime.data["requests"],"usage_missing":runtime.data["usage_missing"]}

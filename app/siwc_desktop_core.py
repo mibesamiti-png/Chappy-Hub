@@ -6,6 +6,7 @@ from dataclasses import asdict
 import hashlib
 import time
 import uuid
+from app.foundation_store import vault_lock
 from app.siwc_login import Session,refresh_session,list_models
 from app.siwc_protocol import ProtocolError,text_request,has_plan_grant
 from app.siwc_transport import infer_once,answer_text
@@ -20,6 +21,10 @@ def account_key(session):
     return hashlib.sha256((session.client_id+"\0"+session.subject).encode()).hexdigest()
 
 def ensure_session(vault,margin=60):
+    with vault_lock(vault):
+        return _ensure_session_locked(vault,margin)
+
+def _ensure_session_locked(vault,margin=60):
     state=vault.load()
     if not state.get("session"):
         raise ProtocolError("Continue with ChatGPT first")
@@ -96,7 +101,7 @@ class ConversationBook:
             self.chats[cid]["messages"]=previous
             raise
 
-async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:False,stopped=lambda:False,max_calls=3):
+async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:False,stopped=lambda:False,max_calls=3,local_tools=None,on_tool=lambda:None):
     if type(max_calls) is not int or not 0<=max_calls<=3:
         raise ProtocolError("invalid tool budget")
     if not prompt.strip() or len(prompt)>30000:
@@ -118,6 +123,8 @@ async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:F
             definitions.append(definition)
     if definitions and max_calls:
         request["tools"]=[{"type":"namespace","name":"github","description":"Scoped GitHub operations; each operation requires explicit approval","tools":definitions}]
+    if local_tools and max_calls:
+        request.setdefault("tools",[]).append(local_tools.definition())
     seen=set()
     for step in range(max_calls+1):
         if stopped():
@@ -139,23 +146,33 @@ async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:F
         call=calls[0]
         name=call.get("name")
         cid=call.get("call_id")
-        if not isinstance(name,str) or name not in handlers or not isinstance(cid,str) or cid in seen:
+        is_local=bool(local_tools and call.get("namespace")=="local" and name in local_tools.names)
+        if not isinstance(name,str) or (name not in handlers and not is_local) or not isinstance(cid,str) or cid in seen:
             raise ProtocolError("unexpected or repeated tool call")
         seen.add(cid)
-        bridge,invoke=handlers[name]
-        if name=="get_file_contents":
-            result=await bridge.execute(call,invoke,lambda args:approve(name,args))
+        on_tool()
+        if is_local:
+            result=await asyncio.to_thread(local_tools.execute,call,approve)
         else:
-            result=await bridge.execute(call,invoke,approve)
+            bridge,invoke=handlers[name]
+            if name=="get_file_contents":
+                result=await bridge.execute(call,invoke,lambda args:approve(name,args))
+            else:
+                result=await bridge.execute(call,invoke,approve)
         request["input"].extend(deepcopy(items))
         request["input"].append(result)
         if step+1==max_calls:
             request.pop("tools",None)
     raise ProtocolError("tool budget exhausted")
 
-async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,write_base=None):
+async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,write_base=None,*,local_tools=None,before_request=lambda:None,on_response=lambda _:None,on_delta=lambda _:None,on_tool=lambda:None):
     async def infer(req):
-        return await asyncio.to_thread(lambda:infer_once(ensure_session(vault),req))
+        def request():
+            before_request()
+            response=infer_once(ensure_session(vault),req,on_delta=on_delta,stopped=stopped)
+            on_response(response)
+            return response
+        return await asyncio.to_thread(request)
     async with AsyncExitStack() as stack:
         readers=[]
         if github:
@@ -164,7 +181,7 @@ async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,wr
             readers.append(await stack.enter_async_context(open_repository_tools(exe,owner,repo,token)))
             if write_base is not None:
                 readers.append(await stack.enter_async_context(open_project_write_tools(exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token)))
-        return await turn(history,prompt,model,catalog,infer,readers,approve,stopped)
+        return await turn(history,prompt,model,catalog,infer,readers,approve,stopped,local_tools=local_tools,on_tool=on_tool)
 
 
 def run_sequence(prompt,count,early_done,execute,save,stopped,progress):
@@ -186,3 +203,4 @@ def run_sequence(prompt,count,early_done,execute,save,stopped,progress):
                  if early_done else
                  "承認された範囲内で作業を続けてください。すでに完了している場合は新しい作業を開始せず、結果の確認または要約だけを行ってください。")
     return completed,"limit"
+

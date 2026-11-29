@@ -1,0 +1,20 @@
+{
+  "channel": "chappy-work/foundation-20261129",
+  "revision": 2,
+  "commit": "1e2961c6321be4b54db52f1e86cf99f3bf841771",
+  "notes": "会話の管理・復元、有限予算と並列キュー、承認付きローカルファイル操作、共有利用上限、Python環境の確認を追加しました。AI生成コードの実行は隔離環境未導入のため無効です。",
+  "files": {
+    "app/foundation_conversations.py": "75690efe445ac7b4285089db220e35f8712abaace051ada8ed41ce561d2f7bb8",
+    "app/foundation_interfaces.py": "becc5226c095139e62d7bf53298b821166d9c6921da32ab7f8390d336b2d6593",
+    "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
+    "app/foundation_python.py": "8a2e56280f0cde5346773b2af54195bed71faa226d0e4d6a3ee5eadc1554fe49",
+    "app/foundation_runtime.py": "525560403bf55108e13617b1a76e84b45bc8138965f22df27ee83a317d98d8e8",
+    "app/foundation_store.py": "9df9171a271960b81ead24f43e6b1120636646e45cab7dfa0b013455f4bb2222",
+    "app/foundation_ui.py": "89dd1e575a1474931ea6b043aa5ac0c6192f40be31b8e15f28e4c8082d8a0bc2",
+    "app/foundation_update.py": "4476911dfd061f03bc3e87b7282f3d986126c802aa9c2d99fcdff7ad12d72637",
+    "app/siwc_desktop_core.py": "69dadd0c9d7184a251b3cddee60664888513c00e0ba115e273e6cf93d53dd3cd",
+    "app/siwc_transport.py": "8a43ae5fe5214631bacf6b2b0e6380c3ed2f381cfeee8b571584c3b93fb5868e",
+    "dev_siwc_desktop.py": "dbadc9b866e2003d1e4007737d3214a535bcc128f73f09c2b6f94eb268e53e80",
+    "hub_foundation.py": "2ee25795bca5f4ccafa8c1335109cd84d2540dccced36120fc09b194b5b24175"
+  }
+}

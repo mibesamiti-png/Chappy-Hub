@@ -1,0 +1,335 @@
+import asyncio
+from copy import deepcopy
+from dataclasses import asdict
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from app.foundation_store import Store
+from app.foundation_conversations import ConversationBook, display_text
+from app.foundation_projects import Workspace, LocalTools, register_project
+from app.foundation_runtime import Budget, Control, Runtime, Scheduler, recover_runs
+from app.foundation_python import trusted_smoke, execute_generated, inspect_libraries, create_venv
+from app.siwc_protocol import ProtocolError
+from app.siwc_desktop_core import turn
+from app.siwc_transport import completed_response
+from app import foundation_update as update
+
+class Vault:
+    def __init__(self):self.state={'host_id':'synthetic','session':None}
+    def load(self):return deepcopy(self.state)
+    def save(self,state):self.state=deepcopy(state)
+
+class FoundationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name).resolve();self.vault=Vault();self.store=Store(self.vault)
+        self.pid=register_project(self.store,self.root,'fixture')
+        self.w=Workspace(self.root,self.store,self.pid)
+
+    def test_legacy_migration_delete_restore_duplicate_search(self):
+        self.vault.state['books']={'account':{'old':{'name':'旧会話','messages':[{'role':'user','content':'needle'}]}}}
+        b=ConversationBook(self.vault,'account')
+        self.assertIn('old',b.visible('needle'))
+        cid=b.duplicate('old');b.update(cid,group='研究',settings={'model':'model'})
+        b.update('old',deleted=True);self.assertNotIn('old',b.visible())
+        b.update('old',deleted=False);self.assertIn('old',b.visible())
+        self.assertEqual(b.chats[cid]['messages'],b.history('old'))
+        self.assertEqual(ConversationBook(self.vault,'other').chats,{})
+        self.assertEqual(display_text('ok [DONE]'),'ok')
+
+    def test_history_not_discarded_and_context_explicit(self):
+        b=ConversationBook(self.vault,'a');cid=b.create('large')
+        for _ in range(151):b.commit(cid,'question','answer')
+        with self.assertRaises(ProtocolError):b.context(cid)
+        b.checkpoint(cid,'確認済み: 完了した項目と次の作業')
+        b.commit(cid,'next','new answer')
+        self.assertEqual(len(b.history(cid)),304)
+        self.assertEqual(len(b.context(cid)),3)
+
+    def test_concurrent_history_writers_no_loss(self):
+        b=ConversationBook(self.vault,'a');a=b.create('a');c=b.create('b')
+        def write(cid):
+            book=ConversationBook(self.vault,'a')
+            for i in range(25):book.commit(cid,str(i),'ok')
+        threads=[threading.Thread(target=write,args=(cid,)) for cid in (a,c)]
+        for t in threads:t.start()
+        for t in threads:t.join()
+        self.assertEqual(len(b.history(a)),50);self.assertEqual(len(b.history(c)),50)
+
+    def test_failed_save_preserves_original(self):
+        b=ConversationBook(self.vault,'a');cid=b.create('a')
+        with patch.object(self.vault,'save',side_effect=OSError('fixture')):
+            with self.assertRaises(OSError):b.commit(cid,'not saved','answer')
+        self.assertEqual(b.history(cid),[])
+
+    def test_paths_devices_links_and_hardlinks(self):
+        for name in ('../escape','/abs','a\\b','a:stream','NUL.txt','a/../b','a.','a//b','.git/config','x\x00y'):
+            with self.subTest(name=name),self.assertRaises(ProtocolError):self.w.path(name)
+        p=self.root/'original';p.write_text('original')
+        os.link(p,self.root/'linked')
+        with self.assertRaises(ProtocolError):self.w.read('linked')
+
+    @unittest.skipUnless(os.name=='nt','Windows junction regression')
+    def test_junction_escape_rejected(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as outside:
+            junction=self.root/'junction'
+            # Native PowerShell only; target is a test-owned empty directory.
+            quote=lambda s:"'"+str(s).replace("'","''")+"'"
+            script='New-Item -ItemType Junction -Path '+quote(junction)+' -Target '+quote(outside)+' | Out-Null'
+            r=subprocess.run(['powershell','-NoProfile','-Command',script],capture_output=True)
+            if r.returncode:self.skipTest('junction creation unavailable')
+            try:
+                with self.assertRaises(ProtocolError):self.w.path('junction/escape.txt')
+                self.assertNotIn('junction/',self.w.listing())
+            finally:os.rmdir(junction)
+
+    def test_approval_backup_undo_conflict(self):
+        approve=lambda *_:True
+        with self.assertRaises(ProtocolError):self.w.write('a.py','x=1\n',lambda *_:False)
+        first=self.w.write('a.py','x=1\n',approve)
+        second=self.w.write('a.py','x=2\n',approve)
+        self.assertIn('-x=2',self.w.diff('a.py','x=3\n'))
+        self.w.undo(second,approve);self.assertEqual(self.w.read('a.py'),'x=1\n')
+        self.w.undo(first,approve);self.assertFalse((self.root/'a.py').exists())
+        bid=self.w.write('b','initial',approve);(self.root/'b').write_text('external')
+        with self.assertRaises(ProtocolError):self.w.undo(bid,approve)
+
+    def test_approval_detects_external_change(self):
+        (self.root/'a').write_text('old')
+        def approve(*_):(self.root/'a').write_text('other');return True
+        with self.assertRaises(ProtocolError):self.w.write('a','new',approve)
+        self.assertEqual((self.root/'a').read_text(),'other')
+
+    def test_project_overlap_refused(self):
+        (self.root/'child').mkdir()
+        with self.assertRaises(ProtocolError):register_project(self.store,self.root/'child','nested')
+
+    def runtime(self,**kw):return Runtime(self.store,'chat',self.pid,Budget(**kw),Control())
+
+    def test_finite_run_usage_completion_and_no_repeat(self):
+        r=self.runtime(turns=20);saved=[]
+        def execute(prompt,run):
+            run.before_request();run.on_response({'usage':{'input_tokens':12,'output_tokens':4}});return 'finished [DONE]'
+        r.run('start',execute,lambda *args:saved.append(args))
+        self.assertEqual(len(saved),1);self.assertEqual(r.data['state'],'completed')
+        self.assertEqual(r.data['requests'],1);self.assertEqual(r.data['input_tokens'],12)
+
+    def test_request_budget_and_uncertain_resume_refused(self):
+        r=self.runtime(requests=1,turns=3)
+        def execute(prompt,run):
+            run.before_request();run.on_response({'usage':{'input_tokens':1,'output_tokens':1}})
+            run.before_request();self.fail('must not issue request')
+        with self.assertRaises(ProtocolError):r.run('start',execute,lambda *_:self.fail('not completed'))
+        self.assertEqual(r.data['requests'],1)
+        self.assertEqual(r.data['state'],'needs_review')
+        with self.assertRaises(ProtocolError):Runtime(self.store,'chat',self.pid,Budget(),Control(),run_id=r.id)
+
+    def test_unknown_usage_keeps_answer_but_stops_next_request(self):
+        r=self.runtime(turns=2,early_done=False);saved=[]
+        def execute(prompt,run):run.before_request();run.on_response({});return 'answer'
+        with self.assertRaises(ProtocolError):r.run('start',execute,lambda *x:saved.append(x))
+        self.assertEqual(len(saved),1);self.assertEqual(r.data['requests'],1);self.assertEqual(r.data['usage_missing'],1)
+
+    def test_objective_overrides_model_declaration(self):
+        r=self.runtime(turns=2);saved=[]
+        def execute(prompt,run):return 'done [DONE]'
+        r.run('start',execute,lambda *x:saved.append(x),objective=lambda:len(saved)==2)
+        self.assertEqual(len(saved),2);self.assertEqual(r.data['state'],'completed')
+
+    def test_stop_at_checkpoint_resume_no_repeat(self):
+        r=self.runtime(turns=3,early_done=False,interval=0);saved=[]
+        def commit(*x):saved.append(x);r.control.stop.set()
+        r.run('start',lambda *_:'answer',commit)
+        self.assertEqual(r.data['state'],'stopped')
+        recovered=Runtime(self.store,'chat',self.pid,Budget(),Control(),run_id=r.id)
+        recovered.run('start',lambda *_:'new',lambda *x:saved.append(x))
+        self.assertEqual(len(saved),3);self.assertEqual(saved[1][0],r.budget.continuation)
+
+    def test_crash_recovery_never_autostarts(self):
+        r=self.runtime();r.state('running');recover_runs(self.store)
+        self.assertEqual(self.store.read()['runs'][r.id]['state'],'interrupted')
+
+    def test_scheduler_queue_exclusion_and_stop(self):
+        scheduler=Scheduler(2);entered=[];release=threading.Event()
+        runs=[Runtime(self.store,'chat'+str(i),self.pid,Budget(),Control()) for i in range(3)]
+        def work(i):entered.append(i);release.wait(3)
+        for i,r in enumerate(runs):scheduler.submit(r,lambda i=i:work(i),str(self.root))
+        deadline=time.monotonic()+2
+        while not entered and time.monotonic()<deadline:time.sleep(.01)
+        self.assertEqual(entered,[0]);self.assertEqual(len(scheduler.pending),2)
+        scheduler.stop();release.set()
+        deadline=time.monotonic()+2
+        while scheduler.jobs and time.monotonic()<deadline:time.sleep(.01)
+        self.assertEqual(entered,[0]);self.assertFalse(scheduler.jobs)
+
+    def test_stream_delta_and_stop(self):
+        events=[{'type':'response.output_text.delta','delta':'hello'},{'type':'response.completed','response':{'status':'completed','output':[]}}]
+        raw=b''.join(b'data: '+json.dumps(e).encode()+b'\n\n' for e in events);pieces=[]
+        completed_response(io.BytesIO(raw),time.monotonic()+5,on_delta=pieces.append)
+        self.assertEqual(pieces,['hello'])
+        with self.assertRaises(ProtocolError):completed_response(io.BytesIO(raw),time.monotonic()+5,stopped=lambda:True)
+
+    def test_local_tool_roundtrip_real_files_simulated_model(self):
+        tools=LocalTools(self.w,{'send_files':True,'write':True});requests=[]
+        async def infer(req):
+            requests.append(req)
+            if len(requests)==1:return {'status':'completed','output':[{'type':'function_call','namespace':'local','name':'local_write','call_id':'one','arguments':json.dumps({'path':'answer.py','content':'print(6)\n'})}]}
+            return {'status':'completed','output':[{'type':'message','role':'assistant','content':[{'type':'output_text','text':'saved [DONE]'}]}]}
+        result=asyncio.run(turn([],'create','fixture',[{'slug':'fixture'}],infer,approve=lambda *_:True,local_tools=tools))
+        self.assertEqual(result,'saved [DONE]');self.assertEqual(self.w.read('answer.py'),'print(6)\n')
+        self.assertEqual(len(requests),2)
+
+    def test_local_send_permission_denied(self):
+        t=LocalTools(self.w,{'send_files':False,'write':True})
+        with self.assertRaises(ProtocolError):t.execute({'name':'local_read','call_id':'x','arguments':'{"path":"a"}'},lambda *_:True)
+
+    def test_trusted_python_executes_and_generated_denied(self):
+        result=trusted_smoke(sys.executable,lambda *_:True,threading.Event())
+        self.assertEqual(result['exit_code'],0);self.assertTrue(json.loads(result['stdout'])['ok'])
+        with self.assertRaises(ProtocolError):execute_generated('print(1)',approved=True)
+        with self.assertRaises(ProtocolError):trusted_smoke(sys.executable,lambda *_:False,threading.Event())
+
+    def test_shared_request_reservation_across_sessions(self):
+        self.store.change(lambda s:s.__setitem__('usage_limits',{'daily_requests':1}))
+        a=self.runtime();b=Runtime(self.store,'other',self.pid,Budget(),Control())
+        a.before_request()
+        with self.assertRaises(ProtocolError):b.before_request()
+        self.assertEqual(b.data['requests'],0)
+        a.on_response({'usage':{'input_tokens':10,'output_tokens':3}})
+        total=next(iter(self.store.read()['usage_daily'].values()))
+        self.assertEqual(total['requests'],1);self.assertEqual(total['input_tokens'],10)
+
+    def test_failed_transport_usage_is_unknown(self):
+        r=self.runtime()
+        def execute(prompt,run):run.before_request();raise ProtocolError('fixture interrupted')
+        with self.assertRaises(ProtocolError):r.run('start',execute,lambda *_:None)
+        self.assertEqual(r.data['usage_missing'],1)
+        self.assertEqual(next(iter(self.store.read()['usage_daily'].values()))['usage_missing'],1)
+
+    def test_library_inspection_reads_metadata(self):
+        result=inspect_libraries(sys.executable,lambda *_:True,threading.Event())
+        self.assertEqual(result['exit_code'],0)
+        self.assertIsInstance(json.loads(result['stdout'])['libraries'],list)
+
+    def test_create_fresh_venv_never_replaces_existing(self):
+        result=create_venv(sys.executable,self.root,lambda *_:True,threading.Event())
+        self.assertEqual(result['exit_code'],0,result['stderr'])
+        self.assertTrue((self.root/'.venv/pyvenv.cfg').is_file())
+        with self.assertRaises(ProtocolError):create_venv(sys.executable,self.root,lambda *_:True,threading.Event())
+
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);self.root=Path(t.name).resolve();(self.root/'app').mkdir()
+        (self.root/'app/a.py').write_bytes(b'old=1\n');(self.root/update.VERSION).write_bytes(b'1\n')
+        self.data=b'new=2\n'
+        self.manifest={'channel':update.CHANNEL,'revision':2,'commit':'a'*40,'files':{'app/a.py':hashlib.sha256(self.data).hexdigest()},'notes':'fixture'}
+
+    def reader(self,url,limit):return json.dumps(self.manifest).encode() if url==update.MANIFEST_URL else self.data
+
+    def test_verified_install_and_backup(self):
+        old,m=update.check(self.root,self.reader);self.assertEqual(old,1)
+        self.assertTrue(update.apply(self.root,m['manifest_hash'],self.reader))
+        self.assertEqual((self.root/'app/a.py').read_bytes(),self.data)
+        self.assertTrue((self.root/update.BACKUP).is_file())
+        self.assertFalse(update.apply(self.root,m['manifest_hash'],self.reader))
+
+    def test_development_manifest_matches_checked_in_sources(self):
+        root=Path(__file__).resolve().parent
+        path=root/'foundation-update-manifest.json'
+        if not path.exists():self.skipTest('manifest not published yet')
+        manifest=update.validate(json.loads(path.read_text(encoding='utf-8')))
+        for name,digest in manifest['files'].items():
+            data=(root/name).read_bytes().replace(b'\r\n',b'\n')
+            self.assertEqual(hashlib.sha256(data).hexdigest(),digest,name)
+
+    def test_foundation_package_excludes_experiments_and_runtime(self):
+        from build_foundation_package import build,FILES,ROOT
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as temp:
+            path=build(ROOT,Path(temp)/'source.zip')
+            with ZipFile(path) as archive:
+                self.assertEqual(set(archive.namelist()),set(FILES))
+                self.assertFalse(any('codex' in name.lower() or name.startswith(('data/','.venv/','.github-mcp-probe/')) for name in archive.namelist()))
+                for name in archive.namelist():
+                    if name.endswith('.py'):compile(archive.read(name),name,'exec')
+                self.assertIsNone(archive.testzip())
+
+    def test_integrity_manifest_and_path_fail_before_write(self):
+        _,m=update.check(self.root,self.reader)
+        with self.assertRaises(ValueError):update.apply(self.root,'0'*64,self.reader)
+        self.data=b'tampered=3\n'
+        with self.assertRaises(ValueError):update.apply(self.root,m['manifest_hash'],self.reader)
+        self.assertEqual((self.root/'app/a.py').read_bytes(),b'old=1\n')
+        for p in ('../escape.py','data/state.dpapi','foundation_update_helper.py'):
+            bad=deepcopy(self.manifest);bad['files']={p:'a'*64}
+            with self.assertRaises(ValueError):update.validate(bad)
+
+    def test_failed_write_rolls_back_and_crash_recovers(self):
+        _,m=update.check(self.root,self.reader)
+        def fail(p,data):p.write_bytes(data);raise OSError('fixture')
+        with self.assertRaises(OSError):update.apply(self.root,m['manifest_hash'],self.reader,fail)
+        self.assertEqual((self.root/'app/a.py').read_bytes(),b'old=1\n')
+        def crash(p,data):p.write_bytes(data);raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):update.apply(self.root,m['manifest_hash'],self.reader,crash)
+        self.assertTrue(update.recover(self.root));self.assertEqual((self.root/'app/a.py').read_bytes(),b'old=1\n')
+        self.assertFalse(update.recover(self.root))
+
+@unittest.skipUnless(os.name=='nt','Tk Windows GUI smoke')
+class GuiTests(unittest.TestCase):
+    def test_gui_construct_restore_and_code_copy_controls(self):
+        import tkinter as tk
+        from app.foundation_ui import FoundationApp
+        root=tk.Tk();root.withdraw()
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            app.book=ConversationBook(h,'fixture');cid=app.book.create('会話')
+            app.book.commit(cid,'question','```python\nprint(6)\n```\n[DONE]')
+            app.reload_sessions();root.update()
+            self.assertIn('会話',app.sessions.get(0));self.assertNotIn('[DONE]',app.transcript.get('1.0','end'))
+            app.runs_dialog();app.projects_dialog();app.updates_dialog();root.update()
+            app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
+    def test_gui_send_stream_save_and_finite_completion(self):
+        import tkinter as tk
+        from app.foundation_ui import FoundationApp
+        root=tk.Tk();root.withdraw()
+        errors=[]
+        try:
+            v=Vault();h=Vault();app=FoundationApp(root,v,h);root.update()
+            app.book=ConversationBook(h,'fixture');cid=app.book.create('送信試験')
+            app.catalog=[{'slug':'fixture','display_name':'Synthetic model'}]
+            app.model['values']=['Synthetic model'];app.model.current(0)
+            app.reload_sessions();app.prompt.insert('1.0','hello')
+            async def fake_turn(*args,**kwargs):
+                kwargs['before_request']();kwargs['on_delta']('保存しました')
+                kwargs['on_response']({'usage':{'input_tokens':2,'output_tokens':3}})
+                return '保存しました [DONE]'
+            with patch('app.foundation_ui.live_turn',fake_turn),patch('app.foundation_ui.messagebox.askyesno',return_value=True),patch('app.foundation_ui.messagebox.showerror',side_effect=lambda *x,**_:errors.append(x)):
+                app._send_prompt()
+                deadline=time.monotonic()+5
+                while app.scheduler.jobs and time.monotonic()<deadline:root.update();time.sleep(.01)
+                app.poll();root.update()
+                self.assertFalse(errors,errors)
+                self.assertEqual(len(app.book.history(cid)),2)
+                run=next(iter(app.store.read()['runs'].values()))
+                self.assertEqual(run['state'],'completed');self.assertEqual(run['requests'],1)
+                self.assertNotIn('[DONE]',app.transcript.get('1.0','end'))
+                app.close()
+        finally:
+            try:root.destroy()
+            except tk.TclError:pass
+
+if __name__=='__main__':unittest.main()

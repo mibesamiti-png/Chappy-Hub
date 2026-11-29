@@ -463,7 +463,7 @@ class IntegratedApp(FoundationApp):
                 if pid not in project_ids:project_ids.append(pid)
             chooser.configure(values=[state.get("projects",{}).get(pid,{}).get("name","未割当" if not pid else "登録なし")+" / "+pid for pid in project_ids])
             if not project_ids:
-                snapshot[0]=None;summary.configure(text="登録済みプロジェクト・実行履歴がありません");clear_tree(runs);clear_tree(detail);return
+                selection.set("");snapshot[0]=None;summary.configure(text="登録済みプロジェクト・実行履歴がありません");clear_tree(runs);clear_tree(detail);detail_info.configure(text="");return
             chooser.current(project_ids.index(old) if old in project_ids else 0)
             selected=chooser.current();pid=project_ids[selected]
             data=research_dashboard(state,pid);snapshot[0]=data;tot=data["totals"]
@@ -492,7 +492,9 @@ class IntegratedApp(FoundationApp):
             p=Path(filename)
             with p.open("rb") as stream:raw=stream.read(65537)
             if len(raw)>65536:raise ProtocolError("外部進捗は64KiB以下です")
-            data=parse_external_progress(raw.decode("utf-8"));external[0]=data
+            try:data=parse_external_progress(raw.decode("utf-8"))
+            except UnicodeError:raise ProtocolError("外部進捗はUTF-8 JSONを指定してください") from None
+            external[0]=data
             clear_tree(ext_tree)
             for row in data["items"]:ext_tree.insert("","end",iid=row["id"],values=(row["id"],row["label"],labels.get(row["state"],row["state"])))
             ext_summary.configure(text=data["source"]+" / "+data["project"]+" / revision "+data["revision"]+

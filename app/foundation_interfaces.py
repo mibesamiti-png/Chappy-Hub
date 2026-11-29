@@ -19,7 +19,7 @@ def research_dashboard(state,project_id):
     totals={"runs":0,"active":0,"review":0,"completed_runs":0,"jobs":0,"passed":0,
             "failed":0,"unmeasured":0,"requests":0,"input_tokens":0,"output_tokens":0,"usage_missing":0}
     for rid,run in state.get("runs",{}).items():
-        if run.get("project")!=project_id:continue
+        if (run.get("project") or "")!=project_id:continue
         provider=run.get("provider","GPT")
         status=run.get("state","unknown")
         phase=run.get("phase","unknown")

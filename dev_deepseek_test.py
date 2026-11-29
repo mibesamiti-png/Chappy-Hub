@@ -1114,3 +1114,12 @@ class ResearchDashboardTests(unittest.TestCase):
                     dict(doc,items=[dict(doc["items"][0],state="PASS")]),dict(doc,source="../other")):
             with self.assertRaises(ProtocolError):parse_external_progress(json.dumps(bad))
         with self.assertRaises(ProtocolError):parse_external_progress('{"schema":1,"schema":2}')
+
+
+    def test_unassigned_and_unknown_usage_are_not_silently_omitted(self):
+        from app.foundation_interfaces import research_dashboard
+        state={"runs":{"a":{"state":"interrupted","phase":"request_in_flight","usage_missing":1},
+                       "b":{"project":None,"state":"completed","phase":"checkpoint"},
+                       "c":{"project":"","state":"running","phase":"checkpoint"}}}
+        totals=research_dashboard(state,"")["totals"]
+        self.assertEqual((totals["runs"],totals["review"],totals["active"],totals["usage_missing"]),(3,1,1,1))

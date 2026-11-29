@@ -683,3 +683,45 @@ print('isolated fixture OK')
         self.assertIn("ValueError: fixture",result["stderr"])
         result=r.run("while True: pass",approve=lambda *_:True,stopped=lambda:False,timeout=2)
         self.assertEqual(result["reason"],"timeout")
+
+
+class IsolationGateTests(unittest.TestCase):
+    def runner(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(docker="trusted-docker",host="local",image="sha256:"+"a"*64,
+                               run=__import__("unittest.mock",fromlist=["Mock"]).Mock())
+    def test_fixed_qualification_then_execute_and_invalidate(self):
+        from app.foundation_python import IsolationSession
+        from app.siwc_protocol import ProtocolError
+        runner=self.runner();session=IsolationSession()
+        with self.assertRaises(ProtocolError):session.execute(runner,"print(1)")
+        runner.run.assert_not_called()
+        runner.run.side_effect=[
+            {"reason":"exit","exit_code":0,"stdout":"CHAPPY_ISOLATION_OK"},
+            {"reason":"exit","exit_code":1,"stderr":"ValueError: CHAPPY_FIXTURE"},
+            {"reason":"timeout","exit_code":137},
+            {"reason":"exit","exit_code":0,"stdout":"1"}]
+        self.assertTrue(session.qualify(runner)["qualified"])
+        self.assertEqual(session.execute(runner,"print(1)")["stdout"],"1")
+        runner.image="sha256:"+"b"*64
+        self.assertFalse(session.ready(runner))
+        with self.assertRaises(ProtocolError):session.execute(runner,"print(2)")
+    def test_failure_and_stop_never_unlock(self):
+        from app.foundation_python import IsolationSession
+        from app.siwc_protocol import ProtocolError
+        runner=self.runner();session=IsolationSession()
+        runner.run.return_value={"reason":"exit","exit_code":0,"stdout":"unexpected"}
+        with self.assertRaises(ProtocolError):session.qualify(runner)
+        self.assertFalse(session.ready(runner))
+        runner.run.reset_mock()
+        with self.assertRaises(ProtocolError):session.qualify(runner,stopped=lambda:True)
+        runner.run.assert_not_called()
+    def test_runtime_error_revokes_qualification(self):
+        from app.foundation_python import IsolationSession
+        from app.siwc_protocol import ProtocolError
+        runner=self.runner();session=IsolationSession()
+        with patch("app.foundation_python.qualify_isolated_python",return_value={"qualified":True}):
+            session.qualify(runner)
+        runner.run.side_effect=ProtocolError("cleanup unknown")
+        with self.assertRaises(ProtocolError):session.execute(runner,"print(1)")
+        self.assertFalse(session.ready(runner))

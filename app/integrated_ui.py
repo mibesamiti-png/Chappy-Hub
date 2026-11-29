@@ -548,7 +548,7 @@ class IntegratedApp(FoundationApp):
         from pathlib import Path
         from tkinter import filedialog
         import shutil
-        from app.foundation_python import IsolatedPython
+        from app.foundation_python import IsolatedPython,IsolationSession
         if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
         d=tk.Toplevel(self.root);d.title("隔離Python・デバッグ候補");d.geometry("850x700")
         d.transient(self.root);d.grab_set()
@@ -568,23 +568,55 @@ class IntegratedApp(FoundationApp):
         ttk.Button(d,text="Pythonファイルを読み込む",command=lambda:self.safe(load)).pack(anchor="w")
         output=tk.Text(d,height=13,wrap="word");output.pack(fill="both",expand=True)
         active=threading.Event();stop=threading.Event();results=[]
+        qualification=IsolationSession()
+        gate=tk.StringVar(value="未検証：固定隔離検証を実行してください")
+        ttk.Label(d,textvariable=gate).pack(anchor="w")
+        def readiness():
+            try:return qualification.ready(IsolatedPython(docker.get(),image.get()))
+            except (ValueError,OSError,ProtocolError):return False
+        def invalidate(*_):
+            qualification.invalidate();gate.set("設定変更：固定隔離検証が必要です")
+            if not active.is_set():runbutton.configure(state="disabled")
+        docker.trace_add("write",invalidate);image.trace_add("write",invalidate)
         def render():
             if not d.winfo_exists():return
             if results:
                 result=results.pop(0);active.clear()
                 output.delete("1.0","end");output.insert("1.0",json.dumps(result,ensure_ascii=False,indent=2))
-                runbutton.configure(state="normal")
+                ready=readiness()
+                gate.set("固定検証合格（この画面・設定のみ）" if ready else "未合格：生成コードは実行不可")
+                runbutton.configure(state="normal" if ready else "disabled")
+                verifybutton.configure(state="normal")
             d.after(100,render)
+        def verify():
+            if active.is_set() or self.busy or self.scheduler.jobs:return
+            runner=IsolatedPython(docker.get(),image.get())
+            if not self.approve_dialog("固定隔離検証",{"docker":docker.get(),"image":image.get(),
+                 "fixtures":["非root・読み取り専用・ネットなし","例外ログ","無限ループ停止"],
+                 "note":"ユーザーコードは実行しません。Dockerの完全な安全性を保証しません。"}):return
+            qualification.invalidate();stop.clear();active.set()
+            runbutton.configure(state="disabled");verifybutton.configure(state="disabled")
+            gate.set("固定隔離検証中")
+            def work():
+                try:
+                    result=qualification.qualify(runner,stopped=stop.is_set)
+                    self.store.change(lambda s:s.__setitem__("sandbox_last_qualification",result))
+                    results.append(result)
+                except Exception as e:
+                    qualification.invalidate()
+                    results.append({"error":str(e) if isinstance(e,ProtocolError) else "隔離検証エラー"})
+            threading.Thread(target=work,daemon=True).start()
         def run():
             if active.is_set() or self.busy or self.scheduler.jobs:return
             runner=IsolatedPython(docker.get(),image.get());code=source.get("1.0","end-1c")
+            if not qualification.ready(runner):raise ProtocolError("固定隔離検証が未合格です")
             if not self.approve_dialog("隔離Python（候補・Docker信頼境界）",
                 {"source":code,"image":image.get(),"docker":docker.get(),"timeout":20}):return
             self.store.change(lambda s:s.__setitem__("sandbox_settings",{"docker":docker.get(),"image":image.get()}))
-            stop.clear();active.set();runbutton.configure(state="disabled")
+            stop.clear();active.set();runbutton.configure(state="disabled");verifybutton.configure(state="disabled")
             def work():
                 try:
-                    result=runner.run(code,approve=lambda *_:True,stopped=stop.is_set)
+                    result=qualification.execute(runner,code,approve=lambda *_:True,stopped=stop.is_set)
                     self.store.change(lambda s:s.__setitem__("sandbox_last_result",result))
                     results.append(result)
                 except Exception as e:results.append({"error":str(e) if isinstance(e,ProtocolError) else "隔離実行のローカル処理エラー"})
@@ -596,7 +628,8 @@ class IntegratedApp(FoundationApp):
             if active.is_set():stop.set();return
             d.destroy()
         bar=ttk.Frame(d);bar.pack(fill="x")
-        runbutton=ttk.Button(bar,text="承認して隔離実行",command=lambda:self.safe(run));runbutton.pack(side="left")
+        verifybutton=ttk.Button(bar,text="固定隔離検証",command=lambda:self.safe(verify));verifybutton.pack(side="left")
+        runbutton=ttk.Button(bar,text="承認して隔離実行",state="disabled",command=lambda:self.safe(run));runbutton.pack(side="left")
         ttk.Button(bar,text="停止",command=stop.set).pack(side="left")
         ttk.Button(bar,text="ログをコピー（AIへの貼付用）",command=copy).pack(side="left")
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")

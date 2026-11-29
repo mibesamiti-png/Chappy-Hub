@@ -163,6 +163,7 @@ class IsolatedPython:
             self._control(*self.create_args(name))
             self.verify(json.loads(self._control("container","inspect",name))[0])
             if stopped():raise ProtocolError("停止しました")
+            started=time.monotonic()
             p=subprocess.Popen(self._cmd("start","-a","-i",name),stdin=subprocess.PIPE,
                   stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=self._env())
             def read(pipe,buf):
@@ -214,3 +215,63 @@ class IsolatedPython:
             if p is not None:
                 for pipe in (p.stdin,p.stdout,p.stderr):
                     if pipe:pipe.close()
+
+
+# Fixed host-independent fixtures. No user files, credentials, external endpoints,
+# or generated source are passed during this qualification.
+ISOLATION_PROBE = """import os, socket
+assert os.getuid() == 65534
+assert not os.path.exists('/var/run/docker.sock')
+assert not os.path.exists('/run/desktop/mnt/host')
+try:
+    open('/chappy_probe','w')
+except OSError:
+    pass
+else:
+    raise AssertionError('root filesystem writable')
+assert set(os.listdir('/sys/class/net')) <= {'lo'}
+print('CHAPPY_ISOLATION_OK')
+"""
+
+def qualify_isolated_python(runner,*,stopped=lambda:False):
+    """Observed smoke evidence, not proof against Docker/kernel escapes."""
+    checks=[]
+    def run(label,source,expect,timeout=20):
+        if stopped():raise ProtocolError("隔離検証を停止しました")
+        result=runner.run(source,approve=lambda *_:True,stopped=stopped,timeout=timeout)
+        ok=bool(expect(result))
+        checks.append({"check":label,"passed":ok,"exit_code":result.get("exit_code"),
+                       "reason":result.get("reason"),"seconds":result.get("seconds")})
+        if not ok:raise ProtocolError("隔離検証失敗: "+label)
+    run("uid/root/network",ISOLATION_PROBE,lambda x:x.get("reason")=="exit" and
+        x.get("exit_code")==0 and x.get("stdout","").strip()=="CHAPPY_ISOLATION_OK")
+    run("exception","raise ValueError('CHAPPY_FIXTURE')",lambda x:x.get("reason")=="exit" and
+        x.get("exit_code")!=0 and "ValueError: CHAPPY_FIXTURE" in x.get("stderr",""))
+    run("timeout","while True: pass",lambda x:x.get("reason")=="timeout",timeout=2)
+    return {"qualified":True,"backend":"docker-linux","image":runner.image,"checks":checks}
+
+class IsolationSession:
+    """Process-local capability: fixed probe must pass for this CLI/image pair.
+    No persisted success flag and no bypass via AI text.
+    """
+    def __init__(self):
+        self._qualified=None
+    @staticmethod
+    def identity(runner):
+        return runner.docker,runner.host,runner.image
+    def invalidate(self):
+        self._qualified=None
+    def qualify(self,runner,*,stopped=lambda:False):
+        self.invalidate()
+        result=qualify_isolated_python(runner,stopped=stopped)
+        if stopped():raise ProtocolError("隔離検証を停止しました")
+        self._qualified=self.identity(runner)
+        return result
+    def ready(self,runner):
+        return self._qualified==self.identity(runner)
+    def execute(self,runner,source,**kwargs):
+        if not self.ready(runner):raise ProtocolError("このDocker・イメージの固定隔離検証が未合格です")
+        try:return runner.run(source,**kwargs)
+        except BaseException:
+            self.invalidate()
+            raise

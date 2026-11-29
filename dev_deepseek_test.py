@@ -1363,3 +1363,33 @@ class TradingLabAIProposalTests(unittest.TestCase):
     def test_proposal_budget_is_valid_with_text_only_provider(self):
         from app.foundation_runtime import Budget
         Budget(turns=1,requests=1,tools=1,seconds=180,tokens=16000,interval=0,early_done=False).validate()
+
+
+class TradingLabCycleDriverTests(unittest.TestCase):
+    def test_bounded_driver_never_retries_uncertain_or_calls_beyond_limit(self):
+        from app.foundation_interfaces import ctl_run_cycles
+        class Session:
+            batch=2;approved=False;finished=False;proposal=None;prior_evidence=[{}]
+            grant={"expires_utc":2000};record={"queue_sha256":"q"}
+            def proposal_prompt(self):return "synthetic"
+            def apply_proposal(self,raw):return {"plan":{"plan_sha256":"x"}}
+            def start(self,*args,**kwargs):self.approved=True
+            def tick(self):return {"state":"POST_UNCERTAIN"}
+        calls=[]
+        result=ctl_run_cycles(Session(),max_sessions=2,propose=lambda s,p:calls.append(p) or "{}",
+            prepare=lambda:self.fail("must not prepare"),wait=lambda _:False,stopped=lambda:False,now=lambda:100)
+        self.assertEqual(result,{"state":"POST_UNCERTAIN","completed_sessions":0,"proposal_requests":1,"sent":0})
+        self.assertEqual(calls,["synthetic"])
+        with self.assertRaises(ValueError):ctl_run_cycles(Session(),max_sessions=3,propose=lambda *_:None,
+            prepare=lambda:None,wait=lambda _:False,stopped=lambda:False,now=lambda:100)
+    def test_stop_after_proposal_does_not_start(self):
+        from app.foundation_interfaces import ctl_run_cycles
+        class Session:
+            batch=3;approved=False;finished=False;proposal=None;prior_evidence=[{}]
+            grant={"expires_utc":2000};record={"queue_sha256":"q"}
+            def proposal_prompt(self):return "synthetic"
+            def apply_proposal(self,raw):raise AssertionError("stopped")
+        stop=[]
+        result=ctl_run_cycles(Session(),max_sessions=1,propose=lambda *_:stop.append(True),
+            prepare=lambda:None,wait=lambda _:False,stopped=lambda:bool(stop),now=lambda:100)
+        self.assertEqual(result["state"],"STOPPED");self.assertEqual(result["proposal_requests"],1)

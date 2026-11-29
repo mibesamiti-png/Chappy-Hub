@@ -543,7 +543,7 @@ class IntegratedApp(FoundationApp):
     def ctl_controller_dialog(self):
         from tkinter import filedialog
         from app.github_project_write_tools import prepare_trading_lab_controller
-        from app.foundation_interfaces import ctl_run_session,local_folder
+        from app.foundation_interfaces import ctl_run_session,ctl_run_cycles,local_folder
         from uuid import uuid4
         if self.ctl_window and self.ctl_window.winfo_exists():self.ctl_window.lift();return
         if self.busy or self.scheduler.jobs or self.lab_open or self.ctl_active.is_set():raise ProtocolError("全タスク終了後に開いてください")
@@ -555,7 +555,7 @@ class IntegratedApp(FoundationApp):
         status=tk.StringVar(value="未準備")
         exclusive=tk.BooleanVar(value=False);session=[None];events=[]
         proposed_sessions=set()
-        ttk.Label(d,text="人工試験専用 / 固定PR #47 / 最大4件・10分 / 市場・封印データ禁止").pack(anchor="w",padx=10,pady=8)
+        ttk.Label(d,text="人工試験専用 / 固定PR #47 / 単発4件・10分、自律最大8件・20分 / 市場・封印データ禁止").pack(anchor="w",padx=10,pady=8)
         ttk.Label(d,text="Trading LabのSTART_GUI.pywがあるフォルダ（自動待受ON、READY発行済み）").pack(anchor="w",padx=10)
         row=ttk.Frame(d);row.pack(fill="x",padx=10)
         entry=ttk.Entry(row,textvariable=folder);entry.pack(side="left",fill="x",expand=True)
@@ -646,7 +646,67 @@ class IntegratedApp(FoundationApp):
                 try:events.append(("done",ctl_run_session(ctl,notify=lambda x:events.append(("tick",x)),wait=self.ctl_stop.wait,stopped=self.ctl_stop.is_set)))
                 except Exception as e:events.append(("error",str(e) if isinstance(e,(ValueError,ProtocolError)) else type(e).__name__))
             threading.Thread(target=worker,daemon=True).start()
-        names={"POSTED":"命令送信・受領確認","WAIT_RESULT":"Runnerの結果待ち","WAIT_READY":"READY待ち","COMPLETE":"全4件の結果照合完了",
+        def start_cycles():
+            ctl=session[0]
+            if not ctl or not ctl.prior_evidence or ctl.proposal is not None or self.ctl_active.is_set() or not current() or not exclusive.get():
+                raise ProtocolError("新規READY・過去人工結果・単一制御主体の確認が必要です")
+            if not 0<=self.model.current()<len(self.catalog):raise ProtocolError("GPT認証・モデル取得が必要です")
+            model=self.catalog[self.model.current()]["slug"];catalog=list(self.catalog)
+            count=min(2,4-ctl.batch)
+            scope={"repository":"mibesamiti-png/Chappy-Trading-Lab","pull_request":47,"runner_folder":str(ctl.root),
+                "model":model,"first_session":ctl.batch,"max_sessions":count,"max_commands":4*count,
+                "max_ai_requests":count,"max_seconds":1200,"operations":ctl.record["operations"],
+                "note":"各セッションの検証済み人工結果のみGPTに送信。固定操作の未実施4件を提案・検査して自動送信。新規READY・同じRunner許可・キューを毎回確認。未知操作・実市場・封印・任意コード禁止。失敗・取消・不確定通信で停止、再送なし。"}
+            if not self.approve_dialog("限定自律人工試験を一括承認",scope):return
+            if not current() or not exclusive.get():raise ProtocolError("承認条件が変更されました")
+            self.ctl_active.set();session[0]=None;status.set("限定自律試験中");progress.configure(maximum=4*count,value=0)
+            def worker():
+                try:
+                    def generate(target,prompt):
+                        sid=target.record["session_id"]
+                        if any(r.get("ctl_proposal_session")==sid for r in self.store.read().get("runs",{}).values()):
+                            raise ProtocolError("このセッションのAI提案は記録済みです")
+                        control=Control();control.stop=self.ctl_stop
+                        rt=Runtime(self.store,"ctl-proposal:"+uuid4().hex,"",Budget(turns=1,requests=1,tools=1,
+                            seconds=180,tokens=16000,interval=0,early_done=False),control)
+                        rt.data.update(provider="GPT",ctl_proposal_session=sid,prompt=prompt,ctl_cycle_scope=scope);rt.save()
+                        rid=None
+                        def before():
+                            nonlocal rid
+                            target._local_gate();rt.before_request()
+                            with self.ledger_lock:rid=self.ledger.begin("GPT",model)
+                        def report(response):
+                            nonlocal rid
+                            rt.on_response(response)
+                            with self.ledger_lock:self.ledger.record(rid,response)
+                            rid=None
+                        provider=GPTProvider(self.vault,catalog,before_request=before,on_response=report)
+                        output=[]
+                        def execute(_,runtime):
+                            raw=asyncio.run(provider.complete([],prompt,model,stopped=self.ctl_stop.is_set,on_delta=lambda _:None))
+                            if self.ctl_stop.is_set() or runtime.data["usage_missing"]:raise ProtocolError("停止または利用量不明")
+                            return raw
+                        def commit(_,raw):
+                            from app.foundation_interfaces import ctl_validate_proposal
+                            proposal,_=ctl_validate_proposal(raw,target.record,target.prior_evidence,target.now())
+                            rt.data["ctl_proposal"]=proposal;output.append(raw)
+                        try:
+                            rt.run(prompt,execute,commit,objective=lambda:bool(output))
+                            return output[0]
+                        finally:
+                            if rid is not None:
+                                with self.ledger_lock:self.ledger.finish_unknown(rid)
+                    result=ctl_run_cycles(ctl,max_sessions=count,propose=generate,
+                        prepare=lambda:prepare_trading_lab_controller(token,ctl.root,live=True,stopped=self.ctl_stop.is_set),
+                        notify=lambda x:events.append(("cycle_tick",x)),wait=self.ctl_stop.wait,
+                        stopped=self.ctl_stop.is_set,now=lambda:int(time.time()))
+                    self.store.change(lambda s:s.update(ctl_last_cycle=result))
+                    events.append(("cycle_done",result))
+                except Exception as e:
+                    events.append(("error",str(e) if isinstance(e,(ProtocolError,ValueError)) else type(e).__name__))
+            threading.Thread(target=worker,daemon=True).start()
+        names={"AI_PLANNING":"GPT計画生成","PLAN_VALIDATED":"次計画の独立形式検証","WAIT_NEXT_READY":"次のREADY待ち",
+               "SESSION_COMPLETE":"セッション全結果照合","POSTED":"命令送信・受領確認","WAIT_RESULT":"Runnerの結果待ち","WAIT_READY":"READY待ち","COMPLETE":"全4件の結果照合完了",
                "STOPPED":"停止","POST_UNCERTAIN":"送信結果不確定・再送禁止","CHECK_LIMIT":"確認上限で停止"}
         def poll():
             if not d.winfo_exists():return
@@ -657,6 +717,12 @@ class IntegratedApp(FoundationApp):
                     status.set(names.get(data["state"],data["state"]))
                     if data["state"]=="POSTED":append("命令 "+str(data["sent"])+"/4 送信・受領確認")
                     # Posted count is not result count; progress advances on verified completion only.
+                elif kind=="cycle_tick":
+                    status.set("セッション "+str(data["session"])+" / "+names.get(data["state"],data["state"]))
+                    if data["state"]=="SESSION_COMPLETE":progress.configure(value=4*data["completed_sessions"])
+                    if data["state"] in ("PLAN_VALIDATED","SESSION_COMPLETE","POSTED"):append(readable_details(data))
+                elif kind=="cycle_done":
+                    self.ctl_active.clear();status.set("自律試験終了："+names.get(data["state"],data["state"]));append(readable_details(data))
                 elif kind=="prepared":
                     self.ctl_active.clear()
                     if self.ctl_stop.is_set() or not current():status.set("準備結果を破棄");continue
@@ -675,6 +741,7 @@ class IntegratedApp(FoundationApp):
             for w in (entry,browsebutton,check,preparebutton):w.configure(state="disabled" if active else "normal")
             startbutton.configure(state="normal" if session[0] and not active and exclusive.get() else "disabled")
             proposebutton.configure(state="normal" if session[0] and session[0].prior_evidence and session[0].record["session_id"] not in proposed_sessions and not active else "disabled")
+            cyclebutton.configure(state="normal" if session[0] and session[0].prior_evidence and session[0].proposal is None and not active and exclusive.get() else "disabled")
             d.after(150,poll)
         def close():
             self.ctl_stop.set()
@@ -684,6 +751,7 @@ class IntegratedApp(FoundationApp):
         preparebutton=ttk.Button(bar,text="接続・計画準備",command=lambda:self.safe(prepare));preparebutton.pack(side="left")
         proposebutton=ttk.Button(bar,text="AIで次の計画を提案",command=lambda:self.safe(propose),state="disabled");proposebutton.pack(side="left")
         startbutton=ttk.Button(bar,text="一括承認して実行",command=lambda:self.safe(start),state="disabled");startbutton.pack(side="left")
+        cyclebutton=ttk.Button(bar,text="限定自律（最大2サイクル）",command=lambda:self.safe(start_cycles),state="disabled");cyclebutton.pack(side="left")
         ttk.Button(bar,text="停止",command=self.ctl_stop.set).pack(side="left")
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
         d.protocol("WM_DELETE_WINDOW",close);poll()

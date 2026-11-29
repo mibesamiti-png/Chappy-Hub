@@ -902,6 +902,10 @@ class TradingLabControllerSession:
             raise ValueError("CTL_STOP_OR_GRANT_CHANGED")
         local_folder(str(self.ready_path.parent))
         if ctl_local_record(self.ready_path)!=self.record:raise ValueError("CTL_LOCAL_READY_CHANGED")
+    def _local_gate_for_cycle(self,grant):
+        local_folder(str(self.root))
+        if self.stopped() or ctl_runner_grant(self.root,self.now())!=grant:
+            raise ValueError("CTL_CYCLE_GRANT_CHANGED")
     def _allowed(self,plan,record):
         if not self.approved or self.finished or plan!=self.plan or record!=self.record:return False
         self._local_gate()
@@ -1018,3 +1022,62 @@ def ctl_validate_proposal(raw,record,evidence,now):
     if any(pilot_digest(x) in prior for x in plan["steps"]):raise ValueError("CTL_PROPOSAL_REPEATS_PRIOR_STEP")
     return {"summary":proposal["summary"],"steps":plan["steps"],"evidence_sha256":pilot_digest(evidence),
             "status":"VALIDATED_PROPOSAL_NOT_AUTHORIZED"},plan
+
+
+def ctl_run_cycles(initial,*,max_sessions,propose,prepare,notify=lambda _:None,wait,stopped,now):
+    """Explicitly approved finite synthetic research scope, not arbitrary autonomy.
+    No automatic retry, no adoption of a partially executed foreign session."""
+    if type(max_sessions)is not int or not 1<=max_sessions<=min(2,4-initial.batch):
+        raise ValueError("CTL_CYCLE_LIMIT")
+    if initial.approved or initial.finished or initial.proposal is not None or not initial.prior_evidence:
+        raise ValueError("CTL_CYCLE_INITIAL_STATE")
+    begin=now();deadline=min(begin+1200,initial.grant["expires_utc"])
+    initial_grant=initial.grant
+    queue_digest=initial.record["queue_sha256"]
+    session=initial;completed=0;calls=0;sent=0
+    def check():
+        return not stopped() and begin<=now()<deadline
+    def result(state):
+        return {"state":state,"completed_sessions":completed,"proposal_requests":calls,"sent":sent}
+    for index in range(max_sessions):
+        if not check():return result("STOPPED")
+        if session.grant!=initial_grant or session.record["queue_sha256"]!=queue_digest or session.batch!=initial.batch+index:
+            raise ValueError("CTL_CYCLE_SCOPE_CHANGED")
+        prompt=session.proposal_prompt()
+        # Caller must durably reserve the one request for this session.
+        calls+=1
+        notify({"state":"AI_PLANNING","session":session.batch})
+        raw=propose(session,prompt)
+        if not check():return result("STOPPED")
+        preview=session.apply_proposal(raw)
+        notify({"state":"PLAN_VALIDATED","session":session.batch,"preview":preview})
+        if not check():return result("STOPPED")
+        session.start(preview["plan"]["plan_sha256"],exclusive_confirmed=True)
+        run=ctl_run_session(session,notify=lambda data:notify(dict(data,session=session.batch)),
+                            wait=wait,stopped=lambda:not check())
+        sent+=run["sent"]
+        if run["state"]!="COMPLETE":return result(run["state"])
+        completed+=1
+        notify({"state":"SESSION_COMPLETE","session":session.batch,"completed_sessions":completed})
+        if index+1==max_sessions:return result("COMPLETE")
+        # Wait only for a new READY, never treat an incomplete previous
+        # transcript, changed grant, or another controller's commands as work.
+        next_session=None
+        for _ in range(60):
+            if not check():return result("STOPPED")
+            session._local_gate_for_cycle(initial_grant)
+            ctx=session.context()
+            rec,mail,items=ctl_context_record(ctx)
+            if rec["queue_sha256"]!=queue_digest:raise ValueError("CTL_CYCLE_SCOPE_CHANGED")
+            if mail["sessions"]==session.batch:
+                if rec!=session.record or mail["mailbox_state"] not in ("WAIT_NEW_READY","PROTOCOL_LIMIT"):raise ValueError("CTL_CYCLE_TRANSCRIPT_CHANGED")
+            elif mail["sessions"]==session.batch+1 and mail["mailbox_state"]=="FRESH_READY_REPORTED":
+                next_session=prepare()
+                if next_session.record!=rec or next_session.batch!=session.batch+1:raise ValueError("CTL_CYCLE_SCOPE_CHANGED")
+                break
+            else:raise ValueError("CTL_CYCLE_TRANSCRIPT_CHANGED")
+            notify({"state":"WAIT_NEXT_READY","session":session.batch+1})
+            if wait(10):return result("STOPPED")
+        if next_session is None:return result("CHECK_LIMIT")
+        session=next_session
+    return result("COMPLETE")

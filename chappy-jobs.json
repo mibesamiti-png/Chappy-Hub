@@ -1,0 +1,18 @@
+{
+  "schema": "chappy-jobs-v1",
+  "id": "batch-fixture-01",
+  "jobs": [
+    {
+      "id": "one",
+      "task": "人工データ限定の連続ジョブ実機検証1。設計GPTは result-one.txt に書く内容を CHAPPY_BATCH_ONE と指定。実装DeepSeekは local_write で result-one.txt を新規作成し、指定の文字列のみを改行なしで保存。レビューGPTは local_read で result-one.txt を読んで一致を報告。指定以外のファイル変更・コード実行は禁止。",
+      "objective_path": "result-one.txt",
+      "objective_sha256": "f56709fac6a45910e00c4a9107cbd98f19af32a613c39384776736494d88b03a"
+    },
+    {
+      "id": "two",
+      "task": "人工データ限定の連続ジョブ実機検証2。設計GPTは local_read で result-one.txt の内容を取得し、末尾に _TWO を付けた文字列を実装担当に伝える。実装DeepSeekは local_write で result-two.txt にその文字列のみを改行なしで新規保存。レビューGPTは local_read で result-two.txt を読み、設計結果との一致を報告。result-one.txt は変更しない。指定以外のファイル変更・コード実行は禁止。",
+      "objective_path": "result-two.txt",
+      "objective_sha256": "4e8b4280c449b41b1437722746d1219075ccd3ac8db1a81de300ccb644dcd80f"
+    }
+  ]
+}

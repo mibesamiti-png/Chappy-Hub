@@ -297,3 +297,39 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(calls,[])
         self.j.store.change(lambda s:s.pop("hlt_decisions"))
         with self.assertRaises(HLTError):DecisionJournal(self.j,rt,create=True,max_decisions=2,deadline=NOW+90)
+
+
+class SavedProjectTests(unittest.TestCase):
+    def setUp(self):
+        from app.foundation_store import Store
+        from app.hlt_local import SavedProjectBinding,STAGES
+        from copy import deepcopy
+        class Vault:
+            def __init__(self):self.state={"projects":{"p":{"root":"fixture-root"}}}
+            def load(self):return deepcopy(self.state)
+            def save(self,s):self.state=deepcopy(s)
+        self.store=Store(Vault());self.p=Pairing(12345,PAIR,SESSION,KEY)
+        self.roles={s:dict(provider="GPT",model="fixture") for s in STAGES}
+        self.binding=SavedProjectBinding.provision(self.store,"p",self.p,issued=NOW,deadline=NOW+90,
+            max_ticks=4,max_decisions=2,tokens=100,roles=self.roles,approved=True)
+    def test_restore_scope_and_revoke_no_reset(self):
+        from app.hlt_local import SavedProjectBinding
+        from app.foundation_runtime import Control
+        b=SavedProjectBinding(self.store,"p",SESSION)
+        self.assertTrue(b.active(NOW));self.assertFalse(b.active(NOW+90))
+        j,rt,dj=b.prepare(Control(),now=NOW)
+        rt.state("stopped")
+        restored=SavedProjectBinding(self.store,"p",SESSION)
+        j2,r2,d2=restored.prepare(Control(),now=NOW+1)
+        self.assertEqual(r2.id,rt.id);self.assertEqual(r2.budget.tokens,100)
+        restored.revoke()
+        self.assertFalse(SavedProjectBinding(self.store,"p",SESSION).active(NOW+1))
+        with self.assertRaises(HLTError):restored.prepare(Control(),now=NOW+1)
+        with self.assertRaises(HLTError):SavedProjectBinding.provision(self.store,"p",self.p,issued=NOW,
+            deadline=NOW+90,max_ticks=4,max_decisions=2,tokens=100,roles=self.roles,approved=True)
+    def test_project_or_active_role_change_refuses(self):
+        self.store.change(lambda s:s["hlt_project_bindings"][SESSION]["roles"]["PLAN"].update(model="other"))
+        with self.assertRaises(HLTError):self.binding.active(NOW)
+        self.store.change(lambda s:s["projects"]["p"].update(root="changed-root"))
+        from app.hlt_local import SavedProjectBinding
+        with self.assertRaises(HLTError):SavedProjectBinding(self.store,"p",SESSION)

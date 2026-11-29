@@ -632,7 +632,12 @@ class SavedProjectBinding:
     def __init__(self,store,project,session_id):
         require(type(project) is str and bool(project) and hexstr(session_id,32),"HLT_PROJECT")
         self.store=store;self.project=project;self.sid=session_id
-        self.snapshot()
+        self._identity=None
+        self._identity=self._static(self.snapshot())
+
+    @staticmethod
+    def _static(r):
+        return digest({k:v for k,v in r.items() if k not in ("revoked","run_id")})
 
     @classmethod
     def provision(cls,store,project,pairing,*,issued,deadline,max_ticks,max_decisions,tokens,roles,approved):
@@ -648,7 +653,9 @@ class SavedProjectBinding:
             port=pairing.port,app=pairing.app,key=pairing.key.hex(),issued=issued,deadline=deadline,
             max_ticks=max_ticks,max_decisions=max_decisions,tokens=tokens,roles=roles,revoked=False,run_id=None)
         def action(s):
-            require(project in s.get("projects",{}),"HLT_PROJECT_MISSING")
+            project_row=s.get("projects",{}).get(project)
+            require(type(project_row) is dict and type(project_row.get("root")) is str and bool(project_row["root"]),"HLT_PROJECT_MISSING")
+            cfg["project_root_sha256"]=digest(project_row["root"])
             rows=s.setdefault("hlt_project_bindings",{})
             require(pairing.session_id not in rows and len(rows)<16
                 and not any(x["project"]==project and not x["revoked"] and issued<x["deadline"] for x in rows.values()),"HLT_SETUP_ALREADY_BOUND")
@@ -660,12 +667,19 @@ class SavedProjectBinding:
         s=self.store.read();r=s.get("hlt_project_bindings",{}).get(self.sid)
         require(type(r) is dict and r.get("schema")==1 and r.get("project")==self.project
             and r.get("session_id")==self.sid and self.project in s.get("projects",{})
+            and r.get("project_root_sha256")==digest(s["projects"][self.project].get("root"))
             and hexstr(r.get("key"),64) and hexstr(r.get("pairing_id"),32)
             and integer(r.get("port"),1,65535) and r.get("app")=="Chappy-Trading-Lab"
             and integer(r.get("issued"),1,2**63-1) and integer(r.get("deadline"),r["issued"]+1,r["issued"]+1800)
             and integer(r.get("max_ticks"),1,40) and integer(r.get("max_decisions"),1,10)
             and integer(r.get("tokens"),1,100000) and type(r.get("revoked")) is bool
             and keys(r.get("roles"),STAGES) and (r.get("run_id") is None or hexstr(r["run_id"],32)),"HLT_BINDING_CHANGED")
+        from app.deepseek_provider import MODELS
+        for role in r["roles"].values():
+            require(keys(role,("provider","model")) and role["provider"] in ("GPT","DeepSeek")
+                and type(role["model"]) is str and 0<len(role["model"])<=128
+                and (role["provider"]!="DeepSeek" or role["model"] in MODELS),"HLT_BINDING_CHANGED")
+        require(self._identity is None or self._static(r)==self._identity,"HLT_BINDING_CHANGED")
         return r
 
     def active(self,now):

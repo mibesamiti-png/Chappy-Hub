@@ -429,7 +429,7 @@ class FoundationApp(BaseApp):
         provider=settings.get('provider','GPT')
         if provider not in ('GPT','DeepSeek'):raise ProtocolError('GPTまたはDeepSeekの会話を選択してください')
         owner_policy_packet(self.store,provider=provider,**scope)
-        review_scope=None;adapter=None
+        review_scope=None;adapter=None;initial_evidence=None
         if review_source is not None:
             from app.foundation_store import model_review_prompt,select_memory_for_source
             if type(review_source) is not dict or set(review_source)!={'run_id','result_sha256','fields'}:
@@ -441,6 +441,7 @@ class FoundationApp(BaseApp):
             prompt=model_review_prompt(prompt,review_scope['fields'])
             view=select_memory_for_source(self.store,adapter,**review_scope)
             if view['unknown']:raise ProtocolError('MEMORY_REVIEW_EVIDENCE_UNAVAILABLE')
+            initial_evidence={x['id']:x['revision'] for x in view['evidence']}
         root=str(validate_root(state['projects'][pid]['root']))
         catalog=list(self.catalog)
         client=None
@@ -471,7 +472,12 @@ class FoundationApp(BaseApp):
                 'request':detail},event,answer,control)))
             while not event.wait(.1):
                 if control.stop.is_set():return False
-            return bool(answer and answer[0]) and not control.stop.is_set()
+            if not answer or not answer[0] or control.stop.is_set():return False
+            if review_scope is not None:
+                view=select_memory_for_source(self.store,adapter,**review_scope)
+                if view['unknown'] or {x['id']:x['revision'] for x in view['evidence']}!=initial_evidence:
+                    raise ProtocolError('MEMORY_REVIEW_EVIDENCE_CHANGED')
+            return not control.stop.is_set()
         def request(current,r):
             # Do not include conversation history, project instructions, files
             # or local evidence. Both adapters validate scope again at dispatch.
@@ -479,7 +485,7 @@ class FoundationApp(BaseApp):
                 return asyncio.run(live_turn(self.vault,[],current,model,catalog,None,
                     lambda *_:False,control.stop.is_set,before_request=r.before_request,
                     on_response=r.on_response,approve_request=approved,
-                    memory_scope=scope,memory_runtime=r))
+                    memory_scope=scope,memory_runtime=r,structured_answer=review_scope is not None))
             from app.deepseek_provider import owner_policy_turn
             return asyncio.run(owner_policy_turn(client,self.vault,r,self.ledger,self.ledger_lock,
                 scope=scope,current_key=lambda:self.deepseek_key,history=[],prompt=current,model=model,

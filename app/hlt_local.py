@@ -1076,3 +1076,75 @@ def send_signed_stop(binding, *, transport=loopback_post, now=lambda:int(time.ti
     except Exception:
         record("UNKNOWN","STOP_UNCONFIRMED")
         raise HLTError("HLT_STOP_UNCONFIRMED") from None
+
+
+def local_memory_projection(state, run):
+    """M1: bind saved measurement and decision to a single local snapshot.
+
+    Reuse HLT journal validators. No writes, calls, re-computation or grants.
+    Result receipt provenance is distinct from model interpretation.
+    """
+    from types import SimpleNamespace
+    sid=run["conversation"][4:];rid=run["id"];project=run["project"]
+    cfg=state.get("hlt_project_bindings",{}).get(sid)
+    require(type(cfg) is dict and cfg.get("session_id")==sid and cfg.get("run_id")==rid
+        and cfg.get("project")==project and run["conversation"]=="hlt:"+sid
+        and hexstr(cfg.get("key"),64),"MEMORY_HLT_BINDING")
+    # Read-only adapter over the already acquired single Store snapshot.
+    # Pairing key is only used for validating the existing journal binding;
+    # the projected view never returns config, keys or arbitrary context.
+    snapshot=SimpleNamespace(read=lambda:state)
+    pairing=Pairing(cfg["port"],cfg["pairing_id"],sid,bytes.fromhex(cfg["key"]),cfg["app"])
+    j=StoreJournal(snapshot,pairing,project)
+    d=DecisionJournal(j,SimpleNamespace(store=snapshot,project=project,id=rid))
+    ticks=j.snapshot()["ticks"];decisions=d.snapshot()["decisions"]
+    contexts={};measurements=[];compute=0
+    for t in ticks:
+        result=t["result"]
+        if result is None:continue
+        if result["state"]=="SAVED" and result["stage"]=="FIXED_COMPUTATION":
+            compute+=1
+        if result["state"]!="NEED_DECISION":continue
+        q=result["request"];identity=(q["cycle"],q["stage"],q["request_sha256"])
+        require(identity not in contexts,"MEMORY_HLT_DUPLICATE_CONTEXT")
+        contexts[identity]=q
+        if q["stage"]!="ANALYSIS":continue
+        template=trading_lab_template(q)
+        rec=q["context"]["record"];receipt=q["context"]["receipt"];public=rec["public"]
+        require(compute==1 and type(receipt) is dict
+            and receipt.get("schema")==1 and receipt.get("state")=="FIXED_FIXTURE_PASS"
+            and receipt.get("further_dispatch")=="NOT_AUTHORIZED"
+            and type(receipt.get("market_member_reads")) is int and receipt["market_member_reads"]==0
+            and receipt.get("holdout_evaluation")==receipt.get("proposal_scientific_evaluation")=="NOT_PERFORMED"
+            and rec.get("local_receipt_sha256")==digest(receipt)
+            and receipt.get("result")==template["observed"]
+            and digest(receipt["result"])==template["result_sha256"]
+            and receipt.get("record")=={"protocol":public.get("protocol"),"proposal_sha256":public.get("proposal_sha256")},
+            "MEMORY_HLT_RECEIPT")
+        if measurements:
+            require(measurements[0]["result_sha256"]==template["result_sha256"],"MEMORY_HLT_RESULT_CHANGED")
+        measurements.append({"cycle":q["cycle"],"tick_seq":t["seq"],
+            "request_sha256":q["request_sha256"],"receipt_sha256":rec["local_receipt_sha256"],
+            "result_sha256":template["result_sha256"],"observed":template["observed"]})
+    require(compute<=1,"MEMORY_HLT_COMPUTE_COUNT")
+    last={"provenance":"SAVED_DECISION_UNVERIFIED_CLAIM","status":"NO_SAVED_DECISION"}
+    for entry in decisions:
+        identity=tuple(entry[k] for k in ("cycle","stage","request_sha256"))
+        require(identity in contexts,"MEMORY_HLT_DECISION_CONTEXT")
+        if entry["answer"] is None:
+            last={"provenance":"SAVED_DECISION_UNVERIFIED_CLAIM","status":"PENDING",
+                "cycle":entry["cycle"],"stage":entry["stage"],"request_sha256":entry["request_sha256"]}
+            continue
+        q=contexts[identity];p=entry["answer"]["payload"]
+        template=trading_lab_template(q)
+        validate_provider_payload(p,template)
+        validate_acceptance_payload(p,template,q)
+        last={"provenance":"SAVED_DECISION_UNVERIFIED_CLAIM","status":"SAVED",
+            "cycle":entry["cycle"],"stage":entry["stage"],"answer_sha256":entry["answer_sha256"],
+            "payload":p}
+    return {"purpose":{"text":"Fixed synthetic session-boundary engineering comparison","truncated":False,
+                "provenance":"INSTALLED_HLT_TASK"},
+            "last_judgment":last,
+            "measurements":{"status":"RECEIPT_BOUND" if measurements else "NO_MEASUREMENT_RECEIPT",
+                "source":"EXISTING_HLT_JOURNAL","fixed_computation_receipts":compute,
+                "results":measurements,"scientific_evaluation":"NOT_PERFORMED"}}

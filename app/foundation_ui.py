@@ -356,7 +356,9 @@ class FoundationApp(BaseApp):
             if not rid:return
             r=self.store.read().get('runs',{}).get(rid)
             if not r:raise ProtocolError('実行が見つかりません')
-            value=local_run_memory(self.store,rid,project=r['project'],conversation=r['conversation'])
+            link=getattr(self,"hlt_link",None)
+            value=local_run_memory(self.store,rid,project=r['project'],conversation=r['conversation'],
+                evidence_projector=link.hlt.local_memory_projection if link else None)
             w=tk.Toplevel(d);w.title('保存済み短期メモリ・外部送信なし');w.geometry('780x560')
             view=tk.Text(w,wrap='word');view.pack(fill='both',expand=True)
             view.insert('1.0',json.dumps(value,ensure_ascii=False,indent=2))

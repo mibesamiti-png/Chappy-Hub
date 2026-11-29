@@ -210,7 +210,7 @@ def recover_runs(store):
     store.change(action)
 
 
-def local_run_memory(store, run_id, *, project, conversation):
+def local_run_memory(store, run_id, *, project, conversation, evidence_projector=None):
     """M1 read-only local projection of the durable runtime, not resume authority.
 
     Single Store snapshot, explicit run/project/conversation binding.
@@ -242,7 +242,7 @@ def local_run_memory(store, run_id, *, project, conversation):
     limits={k:b.get(k) for k in ("turns","requests","tools","seconds","tokens")}
     terminal=r.get("hlt_terminal")
     # Do not infer live grant, retry safety or success from a saved phase.
-    return {
+    view={
         "schema":1,"classification":"LOCAL_ONLY","source":"SAVED_RUNTIME",
         "run_id":run_id,"project":project,"conversation":conversation,
         "purpose":excerpt(r.get("prompt"),4096),
@@ -259,3 +259,7 @@ def local_run_memory(store, run_id, *, project, conversation):
         "measurements":{"status":"NOT_PROJECTED","source":"EXISTING_RESULT_JOURNAL"},
         "authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED",
     }
+    if conversation.startswith("hlt:") and evidence_projector is not None:
+        # Trusted installed adapter, never a callable from AI or stored text.
+        view.update(evidence_projector(state, r))
+    return view

@@ -146,3 +146,17 @@ class DeepSeekProvider:
             self.on_response(r)
             return answer_text(r)
         return await asyncio.to_thread(work)
+
+
+def estimate_usd(model,usage):
+    """Published off-peak to peak model charge estimate, not a billing record."""
+    from decimal import Decimal
+    prices={"deepseek-flash":("0.003","0.15","0.60"),
+            "deepseek-v4-pro":("0.022","0.66","1.98")}
+    if model not in prices or usage is None:return None
+    i,o=usage["input_tokens"],usage["output_tokens"]
+    cache=usage.get("cached_tokens")
+    hit,miss,out=map(Decimal,prices[model])
+    low=((i if cache is None else cache)*hit+(0 if cache is None else i-cache)*miss+o*out)/1000000
+    high=((0 if cache is None else cache)*hit+(i if cache is None else i-cache)*miss+o*out)/1000000*2
+    return low,high

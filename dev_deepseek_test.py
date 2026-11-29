@@ -53,3 +53,21 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(records),1);self.assertEqual(reason,"approval_denied")
         records,reason=await review_exchange("課題",agents,approve=lambda *_:True,stopped=lambda:True)
         self.assertEqual((records,reason),([],"stopped"))
+
+
+    def test_cost_range(self):
+        from decimal import Decimal
+        low,high=estimate_usd("deepseek-flash",usage_summary(response()))
+        self.assertEqual(low,Decimal("0.000024"))
+        self.assertEqual(high,low*2)
+        self.assertIsNone(estimate_usd("unknown",usage_summary(response())))
+
+    async def test_gpt_provider_text_contract(self):
+        from app.gpt_collaboration_provider import GPTProvider
+        seen=[]
+        with patch("app.gpt_collaboration_provider.ensure_session",return_value=object()),patch("app.gpt_collaboration_provider.infer_once",return_value=response()) as infer:
+            p=GPTProvider(object(),[{"slug":"gpt-test"}],on_response=lambda r:seen.append(r["status"]))
+            self.assertEqual(await p.complete([],"x","gpt-test",stopped=lambda:False,on_delta=lambda _:None),"日本語")
+            self.assertFalse(infer.call_args.args[1]["store"])
+            self.assertNotIn("tools",infer.call_args.args[1])
+        self.assertEqual(seen,["completed"])

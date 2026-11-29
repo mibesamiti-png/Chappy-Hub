@@ -11,3 +11,7 @@
 公式仕様: https://api-docs.deepseek.com/api/create-response/ と https://api-docs.deepseek.com/guides/responses_api/ 。
 
 実機試験: リポジトリのルートで python dev_deepseek_probe.py。APIキーを貼り付け、残高確認、Flash/noneで1回送信。ユーザーのキーや残高はCIに渡さない。
+
+## Dual Lab candidate 2
+
+Previous CI 46206684941 passed 5 tests per OS. Added GPT adapter using saved SIWC account and existing transport; dual Japanese GUI, four modes, per-transfer approval, bounded review, optional DPAPI key storage at deepseek-lab-key.dpapi, balance, reported usage and dated estimate range. Shared desktop.lock prevents simultaneous GUI sessions; close legacy CLI probes too. History is in memory per provider/model, no existing conversations imported. Review uses no tools or hidden context. DeepSeek output max 1024; GPT uses existing SIWC limits. No strict monetary reservation yet, pricing range is not billed amount. No retry. Image input, tool integration, foundation GUI integration and actual live pair remain pending. Official pricing https://api-docs.deepseek.com/quick_start/pricing/ checked 2026-11-29. Start using existing Windows Python/pywin32/PyJWT environment: python dev_ai_collaboration_lab.py. Confirm balance first, then single Flash/none, then load GPT and choose review. Never paste keys into chat or test logs.

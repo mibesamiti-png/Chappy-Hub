@@ -591,6 +591,11 @@ class ProviderDecision:
                             claims=original["numeric_claims"],exclude_run_id=runtime.id)
                     except Exception:
                         attempt["failure_recurrence"]={"status":"UNAVAILABLE","external_egress":"NOT_AUTHORIZED"}
+                    try:
+                        prior=validated_rejected_claim_recurrence(snapshot,runtime.project,review,exclude_run_id=runtime.id)
+                        attempt["rejected_claim_recurrence"]=prior
+                    except Exception:
+                        attempt["rejected_claim_recurrence"]={"status":"UNAVAILABLE","external_egress":"NOT_AUTHORIZED"}
                     require(review["status"]=="ALL_TYPED_VALUES_MATCH","HLT_TYPED_CLAIM_MISMATCH")
                 value=assemble_provider_payload(candidate,template,request)
                 validate_provider_payload(value,template)
@@ -602,6 +607,15 @@ class ProviderDecision:
                     attempt["rejected_response"]=raw
                     attempt["rejected_sha256"]=hashlib.sha256(raw.encode("utf-8")).hexdigest()
                 runtime.save()
+                if attempt["validation_error"]=="HLT_TYPED_CLAIM_MISMATCH":
+                    # Save only receipt-verified mismatch lessons; never promote
+                    # an incomplete run into successful knowledge or replay it.
+                    try:
+                        attempt["failure_capture"]=capture_rejected_claim_lessons(runtime.store,runtime.project,runtime.id,
+                            attempt["request_sha256"])
+                    except Exception:
+                        attempt["failure_capture"]={"status":"NEEDS_REVIEW","count":0,"external_egress":"NOT_AUTHORIZED"}
+                    runtime.save()
                 raise
             attempt["response_validation"]="VALIDATED"
             attempt["provider_response_sha256"]=hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -1319,3 +1333,91 @@ def capture_verified_terminal_memory(store,project,run_id):
     ids=capture_local_knowledge(store,project,run_id)
     return {"status":"CAPTURED","count":len(ids),"knowledge_ids":ids,
             "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}
+
+
+def _rejected_claim_events(state,project,run_id,request_sha256):
+    """Derive only current, bound numeric mismatch evidence from a saved rejection."""
+    r=state.get("runs",{}).get(run_id)
+    require(type(r) is dict and r.get("id")==run_id and r.get("project")==project
+        and type(r.get("conversation")) is str and r["conversation"].startswith("hlt:"),
+        "HLT_FAILURE_SCOPE")
+    sid=r["conversation"][4:]
+    attempts=[a for a in r.get("hlt_provider_attempts",[])
+              if a.get("stage")=="ANALYSIS" and a.get("request_sha256")==request_sha256]
+    require(len(attempts)==1,"HLT_FAILURE_ATTEMPT")
+    a=attempts[0]
+    require(a.get("response_validation")=="REJECTED" and a.get("validation_error")=="HLT_TYPED_CLAIM_MISMATCH",
+            "HLT_FAILURE_REJECTION")
+    ticks=state["hlt_sessions"][sid]["ticks"]
+    matches=[t["result"]["request"] for t in ticks
+        if (t["result"] or {}).get("request",{}).get("request_sha256")==request_sha256
+        and t["result"]["request"]["stage"]=="ANALYSIS"
+        and t["result"]["request"]["cycle"]==a["cycle"]]
+    require(len(matches)==1,"HLT_FAILURE_CONTEXT")
+    pending=[d for d in state["hlt_decisions"][sid]["decisions"]
+             if d["request_sha256"]==request_sha256 and d["stage"]=="ANALYSIS" and d["cycle"]==a["cycle"]]
+    require(len(pending)==1 and pending[0]["answer"] is None,"HLT_FAILURE_NOT_BLOCKED")
+    raw=a.get("rejected_response")
+    require(type(raw) is str and len(raw)<=8192 and hashlib.sha256(raw.encode("utf-8")).hexdigest()==a.get("rejected_sha256"),
+            "HLT_FAILURE_RESPONSE")
+    parsed=strict_json(raw.encode("utf-8"))
+    require(type(parsed) is dict and "numeric_claims" in parsed,"HLT_FAILURE_RESPONSE")
+    review=verify_hlt_analysis_claims(state,run_id,matches[0],parsed["numeric_claims"])
+    require(review==a.get("numeric_review") and review["status"]=="HOLD_MISMATCH","HLT_FAILURE_REVIEW")
+    events=[]
+    for c in review["comparisons"]:
+        if c["status"] not in ("VALUE_MISMATCH","UNIT_MISMATCH"):continue
+        events.append({"schema":1,"origin":"SAVED_REJECTED_PROVIDER_CLAIM","project":project,
+            "run_id":run_id,"request_sha256":request_sha256,"response_sha256":a["rejected_sha256"],
+            "source":"HLT_FIXED_SYNTHETIC_RECEIPT","receipt_sha256":review["receipt_sha256"],
+            "result_sha256":review["result_sha256"],"field":c["field"],"claim":c["claim"],
+            "observed":c["observed"],"finding":c["status"],"cause":"UNDETERMINED",
+            "prevention":"COMPARE_TYPED_VALUE_WITH_RECEIPT"})
+    require(bool(events),"HLT_FAILURE_REVIEW")
+    return events
+
+
+def capture_rejected_claim_lessons(store,project,run_id,request_sha256):
+    """Separate local failure journal: no successful knowledge from failed trials."""
+    def action(state):
+        events=_rejected_claim_events(state,project,run_id,request_sha256)
+        rows=state.setdefault("hlt_rejected_claim_lessons_v1",{}).setdefault(project,{})
+        require(type(rows) is dict and len(rows)<=2048,"HLT_FAILURE_CAPACITY")
+        ids=[]
+        for e in events:
+            key=digest(e)
+            if key in rows:
+                require(rows[key].get("event")==e and rows[key].get("event_sha256")==key,"HLT_FAILURE_CHANGED")
+            else:
+                require(len(rows)<2048,"HLT_FAILURE_CAPACITY")
+                rows[key]={"event":e,"event_sha256":key,"disabled":False}
+            ids.append(key)
+        return {"status":"RECORDED","count":len(ids),"lesson_ids":ids,
+                "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}
+    return store.change(action)
+
+
+def validated_rejected_claim_recurrence(state,project,review,*,exclude_run_id):
+    """Local recurrence only for identical current result and revalidated historical rejection."""
+    rows=state.get("hlt_rejected_claim_lessons_v1",{}).get(project,{})
+    require(type(rows) is dict and len(rows)<=2048,"HLT_FAILURE_CAPACITY")
+    comparisons={c["field"]:c for c in review["comparisons"]}
+    applicable=set();repeated=set();count=0;cache={}
+    for key,row in rows.items():
+        try:
+            require(type(row) is dict and set(row)=={"event","event_sha256","disabled"}
+                and type(row["disabled"]) is bool,"HLT_FAILURE_FORMAT")
+            e=row["event"];require(type(e) is dict and row["event_sha256"]==key==digest(e),"HLT_FAILURE_CHANGED")
+            field=e["field"]
+            if (row["disabled"] or e["project"]!=project or e["run_id"]==exclude_run_id
+                    or e["result_sha256"]!=review["result_sha256"] or field not in comparisons
+                    or e["observed"]!=comparisons[field]["observed"]):continue
+            binding=(e["run_id"],e["request_sha256"])
+            if binding not in cache:cache[binding]=_rejected_claim_events(state,project,*binding)
+            require(e in cache[binding],"HLT_FAILURE_CHANGED")
+        except (HLTError,ValueError,KeyError,TypeError):
+            continue
+        count+=1;applicable.add(field)
+        if e["claim"]==comparisons[field]["claim"]:repeated.add(field)
+    return {"applicable_fields":sorted(applicable),"repeated_fields":sorted(repeated),
+            "applicable_lessons":count,"external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}

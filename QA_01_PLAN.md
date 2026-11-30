@@ -1,4 +1,4 @@
-# QA-01 — Hub / Trading Lab 共同品質監査・改善計画 Rev.2
+# QA-01 — Hub / Trading Lab 共同品質監査・改善計画 Rev.3
 2026-11-30 JST / AUDIT_IN_PROGRESS。ユーザーの継続指示により監査開始。Hub主担当、Lab独立担当。共同窓口 Issue #10。唯一の計画正本は本書。変更時はrevision・理由・証拠を記録。
 ## 目的と境界
 UIを後工程扱いせず、AI/人間の操作性、状態の正確さ、安全性、証拠取得、資源効率を品質要件に含める。固定開始点 Hub Rev35 9ba41e3289b4af2d1ea65cfb41e0f1167bd99f47（payload 16118aec38e9d61330443b411c04a4ce417f1b38）、Lab v0.8.61 0ca14075bb3c1c818d6d17c1b8190429a72624df、Lab管理9f5349c2e2337413264938cee3688975140c2e54。JI-01 Rev3 J0–4 PASS、J5 FAIL_SAFE_STOP/J6 RECORDED_FAIL、旧許可終了。実機報告 JI_01_INSTALLED_RESULT_20261130.md と Issue10 comment7279624993 を再利用。
@@ -8,9 +8,9 @@ UIを後工程扱いせず、AI/人間の操作性、状態の正確さ、安全
 |---|---|---|---|
 | Q0 | Hub | 固定基準・監査範囲・担当・基準の共有 | PASS |
 | Q1H | Hub | 下記H01–H08の静的確認、確認済み欠陥と未再現候補を分離、既存証拠・未測定を記録 | COMPLETE_STATIC |
-| Q1L | Lab | 下記L01–L06を固定版で監査、既存試験再利用、具体的再現方法・影響・最小修正案をIssueへ報告 | REQUESTED |
-| Q2 | Hub | 両報告を突合、P0/P1/P2優先順位と修正範囲を確定、担当重複なし、公開境界を決定 | OPEN |
-| Q3 | Hub/Lab | 確定した具体的欠陥を担当ごとに最小修正、関連既存テスト＋必要な追加試験、正式配信は正確なCIと署名/tree/manifest確認後 | OPEN |
+| Q1L | Lab | 下記L01–L06を固定版で監査、既存試験再利用、具体的再現方法・影響・最小修正案をIssueへ報告 | COMPLETE_STATIC |
+| Q2 | Hub | 両報告を突合、P0/P1/P2優先順位と修正範囲を確定、担当重複なし、公開境界を決定 | PASS |
+| Q3 | Hub/Lab | 確定した具体的欠陥を担当ごとに最小修正、関連既存テスト＋必要な追加試験、正式配信は正確なCIと署名/tree/manifest確認後 | IN_PROGRESS |
 | Q4 | Hub | 横断回帰と品質指標確認、実機未測定を明示、追加開発停止条件判定 | OPEN |
 | Q5 | Hub/Lab | 認可済み実機で設定・UI・証拠・復元を確認。実AI再試行は別の計画・新規明示同意のみ | BLOCKED_LIVE_ACCESS |
 ## Hub監査項目
@@ -36,3 +36,5 @@ Q1は列挙した14項目の有限監査、各担当は根拠path/line・再現�
 
 ## Rev.2 — Q1H完了
 Hub静的監査8/8完了。詳細 QA_01_HUB_AUDIT.md。H03/H07の競合・保存境界は未再現候補、既存安全制御あり。新実行/CI/本体変更なし。Q1L報告後Q2で範囲確定。
+## Rev.3 — Q2 fixed / Q3A start
+Lab Q1L complete static per Issue10 comment7279955074. 14/14 audit items covered. Q2 fixed in QA_01_IMPLEMENTATION_SCOPE.md: parallel H-A/L-A P0, L04 capacity elevated, Q3B separate bounded evidence/AI contracts after Q3A review. Distinguish synthetic footer vs packaged GUI. No new reproductions yet. JI-01 FAIL unchanged.

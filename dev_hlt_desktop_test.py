@@ -15,6 +15,70 @@ ROOT=Path(__file__).resolve().parent
 
 class DesktopIntegrationTests(unittest.TestCase):
 
+    def test_qa01_current_summary_does_not_hide_active_behind_history(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        data={'hlt_project_bindings':{'a':dict(run_id='r',issued=100,deadline=300,revoked=False),
+            'b':dict(run_id='old',issued=10,deadline=50,revoked=True)},
+            'runs':{'r':{'state':'running'},'old':{'state':'completed','hlt_terminal':{'state':'COMPLETE'}}}}
+        owner=NS(store=NS(read=lambda:data),scheduler=NS(jobs={'r':object()}))
+        link=DesktopLink(owner,h)
+        with patch('app.hlt_desktop.time.time',return_value=200):
+            rows=link.snapshot()
+            summary=link.current_summary(rows)
+            self.assertIn('running',summary)
+            self.assertEqual(summary,link.current_summary(list(reversed(rows))))
+            self.assertEqual(rows[1]['authority'],'REVOKED')
+            self.assertEqual(rows[1]['terminal'],'COMPLETE')
+            link.blocked['b']='fixture review'
+            self.assertEqual(link.snapshot()[1]['authority'],'REVOKED')
+
+    def test_qa01_diagnostic_allowlist_does_not_echo_secret(self):
+        from app.hlt_desktop import setup_diagnostic
+        self.assertIn('HLT_GPT_MODEL',setup_diagnostic('HLT_GPT_MODEL: SECRET_CANARY'))
+        self.assertNotIn('SECRET_CANARY',setup_diagnostic('HLT_GPT_MODEL: SECRET_CANARY'))
+        self.assertEqual(setup_diagnostic('PRIVATE_PATH_SECRET'),setup_diagnostic('HLT_LOCAL_ERROR'))
+        self.assertIn('HLT_TRANSPORT_UNCERTAIN',setup_diagnostic('HLT_TRANSPORT_UNCERTAIN'))
+
+    def test_qa01_actual_settings_geometry_and_read_only_diagnosis(self):
+        import tkinter as tk
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        from app.hlt_desktop import DesktopLink
+        try:root=tk.Tk()
+        except tk.TclError:
+            if os.environ.get('CHAPPY_QA01_TK'):raise
+            self.skipTest('Tk display unavailable; dedicated geometry CI required')
+        root.withdraw()
+        data={'projects':{'p':{'root':'fixture','name':'人工テスト'}},'hlt_project_bindings':{},'runs':{}}
+        owner=NS(root=root,store=NS(read=lambda:deepcopy(data)),scheduler=NS(jobs={},updating=False),
+            busy=False,lab_open=False,catalog=[{'slug':'gpt-fixture'}],model=NS(current=lambda:0),
+            dsmodel=NS(get=lambda:'deepseek-flash'),deepseek_key='fixture')
+        link=DesktopLink(owner,h)
+        try:
+            for count in (0,1,5,16):
+                data['hlt_project_bindings']={str(i):dict(run_id=str(i),revoked=True,issued=10,deadline=20)
+                    for i in range(count)}
+                before=deepcopy(data)
+                link.settings()
+                for size in ('640x480','1000x600','640x480'):
+                    link.window.geometry(size);root.update()
+                    self.assertEqual(len(link.settings_controls),5)
+                    bottom=link.window.winfo_rooty()+link.window.winfo_height()
+                    right=link.window.winfo_rootx()+link.window.winfo_width()
+                    for widget in link.settings_controls:
+                        self.assertTrue(widget.winfo_ismapped())
+                        self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(),bottom)
+                        self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),right)
+                        self.assertGreaterEqual(widget.winfo_rooty(),link.window.winfo_rooty())
+                        self.assertGreaterEqual(widget.winfo_rootx(),link.window.winfo_rootx())
+                    link.settings_controls[3].invoke()
+                self.assertEqual(data,before)
+                link.settings_controls[4].invoke()
+        finally:root.destroy()
+
+
     def test_qa01_pending_setup_is_invalidated_by_stop_close_and_context_change(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace as NS

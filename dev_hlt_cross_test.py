@@ -166,6 +166,14 @@ class CrossRepositoryTests(unittest.TestCase):
             q["request_sha256"]=digest(q["context"])
             calls.append(q["stage"])
             value=f.answer({"request":q})["payload"]
+            if q["stage"]=="ANALYSIS":
+                from app.hlt_local import HLT_MEASUREMENT_UNITS
+                self.assertIn("silently self-check each field/value/unit",prompt)
+                self.assertIn("CURRENT receipt",prompt)
+                self.assertNotIn("applicable_fields",prompt)
+                self.assertNotIn("history_status",prompt)
+                value=dict(value,numeric_claims=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]}
+                                                for k,v in value["observed"].items()])
             return {"output":[{"type":"message","role":"assistant",
                 "content":[{"type":"output_text","text":json.dumps(value)}]}],
                 "usage":{"input_tokens":7,"output_tokens":3}}
@@ -185,6 +193,52 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(f.computations,1)
         self.assertEqual(saved["requests"],8)
         self.assertEqual(len(store.read()["hlt_sessions"][sid]["ticks"]),18)
+        analyses=[x for x in saved["hlt_provider_attempts"] if x["stage"]=="ANALYSIS"]
+        self.assertEqual(len(analyses),2)
+        self.assertTrue(all(x["numeric_review"]["status"]=="ALL_TYPED_VALUES_MATCH" for x in analyses))
+        self.assertTrue(all(len(x["numeric_review"]["comparisons"])==7 for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["rule"]=="RECEIPT_SELF_CHECK_V1" for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["fields_checked"]==7 for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["history_status"]=="CHECKED" for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["applicable_fields"]==[] for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["external_egress"]=="NOT_AUTHORIZED" for x in analyses))
+        from app.hlt_local import capture_verified_terminal_memory,local_knowledge_facts
+        from app.foundation_store import LocalKnowledge
+        captured=saved["hlt_memory_capture"]
+        self.assertEqual((captured["status"],captured["count"]),("CAPTURED",7))
+        self.assertEqual(captured["external_egress"],"NOT_AUTHORIZED")
+        rows=LocalKnowledge(store,"fixture").inspect(local_knowledge_facts)
+        self.assertEqual({r["id"] for r in rows},set(captured["knowledge_ids"]))
+        self.assertTrue(all(r["verification"]=="RECEIPT_BOUND" for r in rows))
+        stable=store.read()
+        self.assertEqual(capture_verified_terminal_memory(store,"fixture",rid),captured)
+        self.assertEqual(store.read(),stable)
+        from copy import deepcopy
+        old=Vault();old.save(stable)
+        for item in old.state["runs"][rid]["hlt_provider_attempts"]:item.pop("numeric_review",None)
+        old_before=old.load()
+        self.assertEqual(capture_verified_terminal_memory(Store(old),"fixture",rid)["status"],"NOT_ELIGIBLE")
+        self.assertEqual(old.load(),old_before)
+        old.save(stable)
+        item=next(x for x in old.state["runs"][rid]["hlt_provider_attempts"] if x["stage"]=="ANALYSIS")
+        item["provider_response_sha256"]="0"*64
+        from app.hlt_local import HLTError
+        old_before=old.load()
+        with self.assertRaisesRegex(HLTError,"HLT_TYPED_CAPTURE_RESPONSE"):
+            capture_verified_terminal_memory(Store(old),"fixture",rid)
+        self.assertEqual(old.load(),old_before)
+        from app.hlt_local import verify_hlt_analysis_claims,HLTError,HLT_MEASUREMENT_UNITS
+        before=store.read()
+        q=next(t["result"]["request"] for t in before["hlt_sessions"][sid]["ticks"]
+               if (t["result"] or {}).get("request",{}).get("stage")=="ANALYSIS")
+        good=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]} for k,v in q["context"]["record"]["public"]["result"].items()]
+        wrong=[{**c,"value":4} if c["field"]=="joined_tail_minutes" else c for c in good]
+        check=verify_hlt_analysis_claims(before,rid,q,wrong)
+        self.assertEqual(check["status"],"HOLD_MISMATCH")
+        self.assertEqual(next(x["status"] for x in check["comparisons"] if x["field"]=="joined_tail_minutes"),"VALUE_MISMATCH")
+        with self.assertRaisesRegex(HLTError,"HLT_TYPED_CLAIMS_FORMAT"):
+            verify_hlt_analysis_claims(before,rid,q,good[:-1])
+        self.assertEqual(store.read(),before)
         # A duplicate submit cannot create a new run or a new model attempt.
         with self.assertRaises(ValueError):service.submit()
         self.assertEqual(len(calls),8)
@@ -263,7 +317,10 @@ class CrossRepositoryTests(unittest.TestCase):
                 if "kind" in out and out["kind"]=="synthetic_method":out["kind"]="proposal"
                 if "proposal" in out:out["proposal"]=project(out["proposal"],t["proposal"])
                 return out
-            reply=project(full,context["response_template"])
+            reply=project(full,{k:v for k,v in context["response_template"].items() if k!="numeric_claims"})
+            if q["stage"]=="ANALYSIS":
+                from app.hlt_local import HLT_MEASUREMENT_UNITS
+                reply["numeric_claims"]=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]} for k,v in full["observed"].items()]
             return {"output":[{"type":"message","role":"assistant","content":[{"type":"output_text",
                 "text":json.dumps(reply)}]}],
                 "usage":{"input_tokens":7,"output_tokens":3}}
@@ -448,3 +505,117 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(state["hlt_stop_observations"][sid]["state"],"STOPPED")
         self.assertTrue((f.root/lc.REVOKED).is_file())
         self.assertEqual(f.computations,0)
+
+    def test_numeric_mismatch_blocks_analysis_and_next_cycle(self):
+        import time
+        from unittest.mock import patch
+        from app.hlt_local import BoundRun,digest,HLT_MEASUREMENT_UNITS
+        from app.foundation_runtime import Scheduler
+        from app import gpt_collaboration_provider as gpt
+        root=Path(os.environ["CHAPPY_HLT_LAB"]).resolve()
+        sys.path[:0]=[str(root/"operations"),str(root/"tests")]
+        import runner_hlt_host as host
+        import runner_hlt_journal as lj
+        import runner_synthetic_cycles as lc
+        import test_runner_zip_synthetic_cycles as labtest
+        f=labtest.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp();self.addCleanup(f.doCleanups)
+        pairid="d"*32;sid=f.session["session_id"];key=b"w"*32
+        now=lambda:f.now
+        lj.provision(f.root,pairid,sid,40)
+        lab=host.LocalCycleHost(f.root,f.s,key=key,pairing_id=pairid,session_id=sid,now=now,
+            pairing_valid=lambda:True,execution_allowed=lambda _:f.allow,context_allowed=lambda _:f.allow,
+            execution_lock=f.lock,cancel=threading.Event(),app_version="0.8.51")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+        server=lab.listener(port)
+        worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        store=Store(Vault());p=Pairing(port,pairid,sid,key)
+        store.change(lambda s:s.update(projects={"fixture":{"root":str(f.root)}}))
+        roles={stage:dict(provider="GPT",model="fixture-model") for stage in STAGES}
+        identity={"GPT":"d"*64}
+        binding=SavedProjectBinding.provision(store,"fixture",p,issued=101,deadline=600,
+            max_ticks=40,max_decisions=10,tokens=30000,roles=roles,approved=True,provider_identity=identity)
+        scheduler=Scheduler();ledger=Ledger(Vault());calls=[]
+        def infer(_session,prompt,**_kw):
+            ctx=json.loads(prompt.split("\n")[-1])
+            q={k:ctx[k] for k in ("cycle","stage","context")};q["request_sha256"]=digest(q["context"])
+            calls.append(q["stage"])
+            bad=f.answer({"request":q})["payload"]
+            if q["stage"]=="ANALYSIS":
+                bad=dict(bad,numeric_claims=[{"field":k,"value":4 if k=="joined_tail_minutes" else v,
+                    "unit":HLT_MEASUREMENT_UNITS[k]} for k,v in bad["observed"].items()])
+            return {"output":[{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":json.dumps(bad)}]}],
+                "usage":{"input_tokens":281,"output_tokens":158}}
+        svc=BoundRun(binding,scheduler,ledger,threading.RLock(),vault=Vault(),
+            catalog=[{"slug":"fixture-model"}],deepseek_key=None,current_identity=lambda _:identity,now=now)
+        with patch.object(gpt,"ensure_session",return_value=object()),\
+             patch.object(gpt,"text_request",side_effect=lambda model,messages,catalog:messages[-1]["content"]),\
+             patch.object(gpt,"infer_once",side_effect=infer):
+            rid=svc.submit()
+            self.wait_for_fixture_run(scheduler,store,rid)
+        self.assertNotIn(rid,scheduler.jobs)
+        state=store.read();run=state["runs"][rid]
+        self.assertEqual(calls,["PLAN","CRITIQUE","REVISION","REASSESS","ANALYSIS"])
+        self.assertEqual(run["requests"],5)
+        self.assertEqual(run["state"],"needs_review")
+        self.assertEqual(run["error"],"HLT_TYPED_CLAIM_MISMATCH")
+        self.assertEqual(f.computations,1)
+        decisions=state["hlt_decisions"][sid]["decisions"]
+        self.assertEqual(len(decisions),5)
+        self.assertIsNone(decisions[-1]["answer"])
+        self.assertEqual(decisions[-1]["stage"],"ANALYSIS")
+        self.assertTrue(all(d["cycle"]==1 for d in decisions))
+        attempt=run["hlt_provider_attempts"][-1]
+        self.assertEqual(attempt["response_validation"],"REJECTED")
+        self.assertEqual(attempt["numeric_review"]["status"],"HOLD_MISMATCH")
+        self.assertEqual(attempt["prevention_preflight"]["rule"],"RECEIPT_SELF_CHECK_V1")
+        self.assertEqual(attempt["prevention_preflight"]["fields_checked"],7)
+        self.assertEqual(attempt["prevention_preflight"]["history_status"],"CHECKED")
+        self.assertEqual(attempt["prevention_preflight"]["applicable_fields"],[])
+        self.assertEqual(attempt["prevention_preflight"]["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(attempt["failure_recurrence"]["repeated_fields"],[])
+        self.assertEqual(next(c["status"] for c in attempt["numeric_review"]["comparisons"]
+                              if c["field"]=="joined_tail_minutes"),"VALUE_MISMATCH")
+        self.assertNotIn("hlt_memory_capture",run)
+        self.assertEqual(state.get("local_knowledge_v1",{}),{})
+        from app.hlt_local import capture_rejected_claim_lessons,validated_rejected_claim_recurrence,HLTError
+        captured=attempt["failure_capture"]
+        self.assertEqual((captured["status"],captured["count"]),("RECORDED",1))
+        self.assertEqual(captured["external_egress"],"NOT_AUTHORIZED")
+        lessons=state["hlt_rejected_claim_lessons_v1"]["fixture"]
+        self.assertEqual(set(lessons),set(captured["lesson_ids"]))
+        lesson=next(iter(lessons.values()))["event"]
+        self.assertEqual(lesson["field"],"joined_tail_minutes")
+        self.assertEqual(lesson["claim"]["value"],4)
+        self.assertEqual(lesson["observed"]["value"],0)
+        self.assertEqual(lesson["cause"],"UNDETERMINED")
+        self.assertEqual(capture_rejected_claim_lessons(store,"fixture",rid,attempt["request_sha256"]),captured)
+        self.assertEqual(store.read(),state)
+        review=attempt["numeric_review"]
+        result=validated_rejected_claim_recurrence(state,"fixture",review,exclude_run_id="f"*32)
+        self.assertEqual(result["repeated_fields"],["joined_tail_minutes"])
+        self.assertEqual(result["applicable_lessons"],1)
+        self.assertEqual(validated_rejected_claim_recurrence(state,"fixture",review,
+            exclude_run_id=rid)["applicable_lessons"],0)
+        from copy import deepcopy
+        changed=deepcopy(state)
+        changed["runs"][rid]["hlt_provider_attempts"][-1]["rejected_sha256"]="0"*64
+        self.assertEqual(validated_rejected_claim_recurrence(changed,"fixture",review,
+            exclude_run_id="f"*32)["applicable_lessons"],0)
+        changed=deepcopy(state)
+        next(iter(changed["hlt_rejected_claim_lessons_v1"]["fixture"].values()))["disabled"]=True
+        self.assertEqual(validated_rejected_claim_recurrence(changed,"fixture",review,
+            exclude_run_id="f"*32)["applicable_lessons"],0)
+        corrected=deepcopy(review)
+        c=next(c for c in corrected["comparisons"] if c["field"]=="joined_tail_minutes")
+        c["claim"]["value"]=0
+        self.assertEqual(validated_rejected_claim_recurrence(state,"fixture",corrected,
+            exclude_run_id="f"*32)["repeated_fields"],[])
+        self.assertEqual(store.read(),state)
+        self.assertTrue(state["hlt_project_bindings"][sid]["revoked"])
+        self.assertEqual(state["hlt_stop_observations"][sid]["state"],"STOPPED")
+        self.assertTrue((f.root/lc.REVOKED).is_file())
+

@@ -840,6 +840,148 @@ class FoundationTests(unittest.TestCase):
             answer=json.dumps(good))["status"],"HOLD_UNKNOWN")
         self.assertEqual(self.store.read(),before)
 
+
+    def test_memory_second_independent_fixed_grid_receipt(self):
+        from app.foundation_store import (LocalKnowledge,LocalFailure,GRID_MEMORY_SOURCE,
+            create_fixed_grid_receipt,fixed_grid_facts,select_memory_for_source,review_typed_candidate)
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid)
+        receipt=create_fixed_grid_receipt(self.store,self.pid)
+        ids=k.capture(fixed_grid_facts)
+        self.assertEqual(len(ids),3)
+        self.assertEqual(k.capture(fixed_grid_facts),ids)
+        rows=k.inspect(fixed_grid_facts)
+        # Independent hand-computed set cardinalities, not the producer result.
+        self.assertEqual({r["history"][-1]["fact"]["field"]:r["history"][-1]["fact"]["value"]
+                         for r in rows},{"occupied_cells":10,"overlap_cells":2,"grid_cells":16})
+        row=next(r for r in rows if r["history"][-1]["fact"]["field"]=="occupied_cells")
+        lesson=LocalFailure(self.store,self.pid).record_synthetic_mismatch(fixed_grid_facts,
+            knowledge_id=row["id"],expected_revision=row["history"][-1]["sha256"],value=12,unit="cells")
+        scope={"account":"account","project":self.pid,"conversation":"chat",
+            **receipt,"source":GRID_MEMORY_SOURCE,"fields":["occupied_cells","overlap_cells"]}
+        good=[{"field":"occupied_cells","value":10,"unit":"cells"},
+              {"field":"overlap_cells","value":2,"unit":"cells"}]
+        wrong=[{**good[0],"value":12},good[1]]
+        before=self.store.read()
+        out=select_memory_for_source(self.store,fixed_grid_facts,**scope,claims=wrong)
+        self.assertEqual(out["typed_value_gate"],"HOLD_MISMATCH")
+        self.assertEqual([f["id"] for f in out["failures"]],[lesson["id"]])
+        out=review_typed_candidate(self.store,fixed_grid_facts,scope=scope,claims=wrong,
+                                   reconsider=lambda request:good)
+        self.assertEqual(out["status"],"REVISED_TYPED_VALUES_MATCH")
+        self.assertEqual(out["repair_attempts"],1)
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        self.assertEqual(self.store.read(),before)
+        old_scope={k:v for k,v in scope.items() if k!="source"}
+        out=select_memory_for_source(self.store,fixed_grid_facts,**old_scope,claims=good)
+        self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
+        self.assertEqual(out["failures"],[])
+        self.store.change(lambda s:s["fixed_grid_receipts_v1"][self.pid][receipt["run_id"]]
+                          ["payload"]["measurements"].update(occupied_cells=12))
+        out=select_memory_for_source(self.store,fixed_grid_facts,**scope,claims=good)
+        self.assertEqual(out["typed_value_gate"],"HOLD_UNKNOWN")
+        self.assertEqual(out["failures"],[])
+
+
+    def test_memory_router_mixed_sources_same_run_id_and_isolated_errors(self):
+        from app.foundation_store import (LocalKnowledge,LocalFailure,MemorySourceRouter,
+            GRID_MEMORY_SOURCE,HLT_MEMORY_SOURCE,create_fixed_grid_receipt,
+            fixed_grid_facts,select_memory_for_source)
+        self.store.change(lambda s:s.setdefault("books",{}).update({
+            "account":{"chat":{"settings":{"project":self.pid}}}}))
+        k=LocalKnowledge(self.store,self.pid)
+        receipt=create_fixed_grid_receipt(self.store,self.pid)
+        grid_ids=k.capture(fixed_grid_facts)
+        # Deliberately collide run IDs across distinct source namespaces.
+        fact={"source":HLT_MEMORY_SOURCE,"run_id":receipt["run_id"],
+              "result_sha256":"b"*64,"field":"separate_tail_minutes","value":4,"unit":"minutes"}
+        hlt_id=k.capture(lambda *_:[deepcopy(fact)])[0]
+        hlt_calls=[]
+        def hlt(state,project,rid):
+            hlt_calls.append((project,rid));return [deepcopy(fact)]
+        router=MemorySourceRouter(hlt)
+        before=self.store.read()
+        rows=k.inspect(router)
+        self.assertEqual(len(rows),4)
+        self.assertTrue(all(r["verification"]=="RECEIPT_BOUND" for r in rows))
+        self.assertEqual(hlt_calls,[(self.pid,receipt["run_id"])])
+        self.assertEqual(self.store.read(),before)
+        grid=next(r for r in rows if r["history"][-1]["fact"]["field"]=="overlap_cells")
+        LocalFailure(self.store,self.pid).record_synthetic_mismatch(router,
+            knowledge_id=grid["id"],expected_revision=grid["history"][-1]["sha256"],value=3,unit="cells")
+        hrow=next(r for r in rows if r["id"]==hlt_id)
+        LocalFailure(self.store,self.pid).record_synthetic_mismatch(router,
+            knowledge_id=hlt_id,expected_revision=hrow["history"][-1]["sha256"],value=0,unit="minutes")
+        args={"account":"account","project":self.pid,"conversation":"chat"}
+        hscope={**args,"run_id":fact["run_id"],"result_sha256":fact["result_sha256"],
+                "fields":[fact["field"]]}
+        gscope={**args,**receipt,"source":GRID_MEMORY_SOURCE,"fields":["overlap_cells"]}
+        hlt_calls.clear()
+        gout=select_memory_for_source(self.store,router,**gscope)
+        self.assertEqual(hlt_calls,[])
+        self.assertEqual([f["event"]["observed"]["source"] for f in gout["failures"]],[GRID_MEMORY_SOURCE])
+        hout=select_memory_for_source(self.store,router,**hscope)
+        self.assertEqual([f["event"]["observed"]["source"] for f in hout["failures"]],[HLT_MEMORY_SOURCE])
+        def unavailable(*a):raise ProtocolError("source unavailable")
+        bad=MemorySourceRouter(unavailable)
+        rows=k.inspect(bad)
+        self.assertEqual(next(r for r in rows if r["id"]==hlt_id)["verification"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        self.assertTrue(all(r["verification"]=="RECEIPT_BOUND" for r in rows if r["id"] in grid_ids))
+        fake=MemorySourceRouter(lambda *a:fixed_grid_facts(*a))
+        self.assertEqual(next(r for r in k.inspect(fake) if r["id"]==hlt_id)["verification"],"EVIDENCE_UNAVAILABLE_OR_CHANGED")
+        self.store.change(lambda s:s["fixed_grid_receipts_v1"][self.pid][receipt["run_id"]]
+                          ["payload"]["measurements"].update(overlap_cells=3))
+        rows=k.inspect(router)
+        self.assertEqual(next(r for r in rows if r["id"]==hlt_id)["verification"],"RECEIPT_BOUND")
+        self.assertTrue(all(r["verification"]=="EVIDENCE_UNAVAILABLE_OR_CHANGED" for r in rows if r["id"] in grid_ids))
+
+
+    def test_failure_recurrence_exact_result_current_observation_and_stale_memory(self):
+        from app.foundation_store import (LocalKnowledge,LocalFailure,applicable_failure_memory,
+            HLT_MEMORY_SOURCE)
+        k=LocalKnowledge(self.store,self.pid);f=LocalFailure(self.store,self.pid)
+        fact={"source":HLT_MEMORY_SOURCE,"run_id":"a"*32,"result_sha256":"b"*64,
+              "field":"joined_tail_minutes","value":0,"unit":"minutes"}
+        older={**fact,"run_id":"c"*32,"result_sha256":"d"*64}
+        other={**fact,"run_id":"e"*32,"field":"separate_tail_minutes","value":5}
+        ids=k.capture(lambda *a:[fact,older,other])
+        available=[fact,older,other]
+        calls=[]
+        def adapter(state,project,rid):
+            calls.append(rid);return [deepcopy(x) for x in available if x["run_id"]==rid]
+        rows={r["id"]:r for r in k.inspect(adapter)}
+        for ident,value in zip(ids,[4,4,4]):
+            f.record_synthetic_mismatch(adapter,knowledge_id=ident,
+                expected_revision=rows[ident]["history"][-1]["sha256"],value=value,unit="minutes")
+        args={"source":HLT_MEMORY_SOURCE,"result_sha256":"b"*64,
+              "observed":{"joined_tail_minutes":{"value":0,"unit":"minutes"}},
+              "claims":[{"field":"joined_tail_minutes","value":4,"unit":"minutes"}],
+              "exclude_run_id":"f"*32}
+        before=self.store.read();calls.clear()
+        out=applicable_failure_memory(before,self.pid,adapter,**args)
+        self.assertEqual(out["applicable_fields"],["joined_tail_minutes"])
+        self.assertEqual(out["repeated_fields"],["joined_tail_minutes"])
+        self.assertEqual(out["applicable_lessons"],1)
+        self.assertEqual(calls,["a"*32])
+        self.assertEqual(out["external_egress"],"NOT_AUTHORIZED")
+        correct=applicable_failure_memory(before,self.pid,adapter,**{**args,
+            "claims":[{"field":"joined_tail_minutes","value":0,"unit":"minutes"}]})
+        self.assertEqual(correct["repeated_fields"],[])
+        self.assertEqual(correct["applicable_lessons"],1)
+        excluded=applicable_failure_memory(before,self.pid,adapter,**{**args,"exclude_run_id":"a"*32})
+        self.assertEqual(excluded["applicable_lessons"],0)
+        changed=applicable_failure_memory(before,self.pid,adapter,**{**args,
+            "observed":{"joined_tail_minutes":{"value":1,"unit":"minutes"}}})
+        self.assertEqual(changed["applicable_lessons"],0)
+        available.remove(fact)
+        self.assertEqual(applicable_failure_memory(before,self.pid,adapter,**args)["applicable_lessons"],0)
+        self.assertEqual(self.store.read(),before)
+        available.append(fact)
+        lesson=next(x for x in f.inspect(adapter) if x["record"]["event"]["knowledge_id"]==ids[0])
+        f.disable(lesson["id"],lesson["record"]["event_sha256"])
+        self.assertEqual(applicable_failure_memory(self.store.read(),self.pid,adapter,**args)["applicable_lessons"],0)
+
     def test_short_memory_restores_one_saved_run_without_mutation(self):
         r=self.runtime()
         r.data.update(prompt="目的",last_answer="AIの仮説",error="未確認",phase="checkpoint")

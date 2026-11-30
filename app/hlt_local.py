@@ -514,9 +514,10 @@ class ProviderDecision:
     egress must check the exact provider/model/request against saved consent.
     This adapter does not create permission or select a model from wire data.
     """
-    def __init__(self,ledger,ledger_lock,*,select,template,egress,vault=None,catalog=(),deepseek_client=None):
+    def __init__(self,ledger,ledger_lock,*,select,template,egress,vault=None,catalog=(),deepseek_client=None,typed_analysis=False):
         self.ledger=ledger;self.lock=ledger_lock;self.select=select;self.template=template
         self.egress=egress;self.vault=vault;self.catalog=list(catalog);self.deepseek_client=deepseek_client
+        require(type(typed_analysis) is bool,"HLT_TYPED_ANALYSIS_MODE");self.typed_analysis=typed_analysis
 
     def __call__(self,request,runtime):
         import asyncio
@@ -534,7 +535,33 @@ class ProviderDecision:
         guard()
         template=self.template(request)
         require(type(template) is dict and bool(template),"HLT_TEMPLATE")
-        prompt=acceptance_prompt(request,template)
+        typed=self.typed_analysis and request["stage"]=="ANALYSIS"
+        prevention=None
+        if typed:
+            # Independently validate the current receipt before paying for an
+            # analysis. Prior memory is local diagnostic data only; the prompt
+            # is identical for a given request whether memory exists or not.
+            snapshot=runtime.store.read()
+            expected=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]}
+                      for k,v in template["observed"].items()]
+            receipt_check=verify_hlt_analysis_claims(snapshot,runtime.id,request,expected)
+            require(receipt_check["status"]=="ALL_TYPED_VALUES_MATCH","HLT_TYPED_ANALYSIS_EVIDENCE")
+            prevention={"rule":"RECEIPT_SELF_CHECK_V1","fields_checked":len(expected),
+                        "result_sha256":receipt_check["result_sha256"],
+                        "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}
+            try:
+                from app.foundation_store import applicable_failure_memory,HLT_MEMORY_SOURCE
+                prior=applicable_failure_memory(snapshot,runtime.project,local_knowledge_facts,
+                    source=HLT_MEMORY_SOURCE,result_sha256=receipt_check["result_sha256"],
+                    observed={x["field"]:x["observed"] for x in receipt_check["comparisons"]},
+                    claims=expected,exclude_run_id=runtime.id)
+                rejected=validated_rejected_claim_recurrence(snapshot,runtime.project,receipt_check,
+                    exclude_run_id=runtime.id)
+                prevention["applicable_fields"]=sorted(set(prior["applicable_fields"])|set(rejected["applicable_fields"]))
+                prevention["history_status"]="CHECKED"
+            except Exception:
+                prevention["history_status"]="UNAVAILABLE"
+        prompt=acceptance_prompt(request,template,typed_analysis=typed)
         require(len(prompt)<=30000,"HLT_PROMPT_LIMIT")
         rid=None
         def before():
@@ -549,6 +576,8 @@ class ProviderDecision:
                  "prompt_utf8_bytes":len(prompt.encode("utf-8")),
                  "usage_scope":"PROVIDER_REPORTED_SINGLE_REQUEST_NOT_WORK_TOTAL",
                  "response_validation":"PENDING"})
+            if prevention is not None:
+                runtime.data["hlt_provider_attempts"][-1]["prevention_preflight"]=prevention
             runtime.save()
         def report(response):
             require(rid is not None,"HLT_PROVIDER_ACCOUNTING")
@@ -572,7 +601,30 @@ class ProviderDecision:
             try:
                 require(type(raw) is str and len(raw)<=8192,"HLT_PROVIDER_OUTPUT")
                 original=strict_json(raw.encode("utf-8"))
-                value=assemble_provider_payload(original,template,request)
+                candidate=original
+                if typed:
+                    require(type(original) is dict and "numeric_claims" in original,"HLT_TYPED_CLAIMS_REQUIRED")
+                    candidate={k:v for k,v in original.items() if k!="numeric_claims"}
+                    snapshot=runtime.store.read()
+                    review=verify_hlt_analysis_claims(snapshot,runtime.id,request,original["numeric_claims"])
+                    attempt["numeric_review"]=review
+                    from app.foundation_store import applicable_failure_memory,HLT_MEMORY_SOURCE
+                    # A prior lesson is diagnostic only. Current receipt remains
+                    # authoritative; no previous response or memory enters a prompt.
+                    try:
+                        attempt["failure_recurrence"]=applicable_failure_memory(snapshot,runtime.project,
+                            local_knowledge_facts,source=HLT_MEMORY_SOURCE,result_sha256=review["result_sha256"],
+                            observed={x["field"]:x["observed"] for x in review["comparisons"]},
+                            claims=original["numeric_claims"],exclude_run_id=runtime.id)
+                    except Exception:
+                        attempt["failure_recurrence"]={"status":"UNAVAILABLE","external_egress":"NOT_AUTHORIZED"}
+                    try:
+                        prior=validated_rejected_claim_recurrence(snapshot,runtime.project,review,exclude_run_id=runtime.id)
+                        attempt["rejected_claim_recurrence"]=prior
+                    except Exception:
+                        attempt["rejected_claim_recurrence"]={"status":"UNAVAILABLE","external_egress":"NOT_AUTHORIZED"}
+                    require(review["status"]=="ALL_TYPED_VALUES_MATCH","HLT_TYPED_CLAIM_MISMATCH")
+                value=assemble_provider_payload(candidate,template,request)
                 validate_provider_payload(value,template)
                 validate_acceptance_payload(value,template,request)
             except Exception as exc:
@@ -582,6 +634,15 @@ class ProviderDecision:
                     attempt["rejected_response"]=raw
                     attempt["rejected_sha256"]=hashlib.sha256(raw.encode("utf-8")).hexdigest()
                 runtime.save()
+                if attempt["validation_error"]=="HLT_TYPED_CLAIM_MISMATCH":
+                    # Save only receipt-verified mismatch lessons; never promote
+                    # an incomplete run into successful knowledge or replay it.
+                    try:
+                        attempt["failure_capture"]=capture_rejected_claim_lessons(runtime.store,runtime.project,runtime.id,
+                            attempt["request_sha256"])
+                    except Exception:
+                        attempt["failure_capture"]={"status":"NEEDS_REVIEW","count":0,"external_egress":"NOT_AUTHORIZED"}
+                    runtime.save()
                 raise
             attempt["response_validation"]="VALIDATED"
             attempt["provider_response_sha256"]=hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -669,7 +730,7 @@ def assemble_provider_payload(value,template,request=None):
     return out
 
 
-def acceptance_prompt(request,template):
+def acceptance_prompt(request,template,*,typed_analysis=False):
     stage=request["stage"];cycle=request["cycle"]
     objective=(
         "Purpose: verify this software's end-to-end planning, independent critique, fixed computation and "
@@ -727,8 +788,22 @@ def acceptance_prompt(request,template):
                 "Do not invent a new dataset or calculation. If evidence warrants stopping, decision stop is valid. ")
         else:instruction+="Cycle 2 is the last cycle: finish with decision stop. "
         instruction+="For stop, all four next fields must be empty and both budget values zero."
+    model_template=model_response_template(template,request)
+    if typed_analysis:
+        require(stage=="ANALYSIS" and set(template["observed"])==set(HLT_MEASUREMENT_UNITS),"HLT_TYPED_ANALYSIS_SCOPE")
+        instruction+=(" In numeric_claims, independently state your reading of every observed metric exactly once "
+            "as a field/value/unit object. Use integers and the specified units, not null. Hub checks these "
+            "local claims against the current saved receipt; they are not part of the Lab response. "
+            "Before returning JSON, silently self-check each field/value/unit against the CURRENT "
+            "receipt in context. Check separate and joined windows independently; do not confuse "
+            "discarded tail minutes with cross-boundary bars, complete-bar volume or separate-session "
+            "tails. Correct any mismatch in your draft before answering. This is a single-response "
+            "self-check, not a request for another experiment or tool. Keep interpretation consistent "
+            "with the checked values. Do not claim that this verifies free-text interpretation.")
+        model_template["numeric_claims"]=[{"field":k,"value":None,"unit":HLT_MEASUREMENT_UNITS[k]}
+                                          for k in sorted(HLT_MEASUREMENT_UNITS)]
     return objective+instruction+"\n"+canonical({"stage":stage,"cycle":cycle,
-        "context":request["context"],"response_template":model_response_template(template,request)}).decode("ascii")
+        "context":request["context"],"response_template":model_template}).decode("ascii")
 
 def validate_acceptance_payload(value,template,request):
     """Preflight the existing Lab semantic contract; Lab remains authoritative.
@@ -1026,7 +1101,7 @@ class BoundRun:
             provider=ProviderDecision(self.ledger,self.ledger_lock,select=self.binding.select,
                 template=trading_lab_template,egress=lambda n,m,q:self.authorized() and
                     self.binding.egress(n,m,q,self.now()),vault=self.vault,catalog=self.catalog,
-                deepseek_client=DeepSeekClient(self.deepseek_key) if self.deepseek_key else None)
+                deepseek_client=DeepSeekClient(self.deepseek_key) if self.deepseek_key else None,typed_analysis=True)
             def work():
                 try:
                     with project_lock(root):
@@ -1034,6 +1109,14 @@ class BoundRun:
                             allowed=self.authorized,egress=lambda q:self.authorized(),decide=provider)
                     if result is not None:
                         rt.data["hlt_terminal"]={k:result.get(k) for k in ("state","reason","completed_cycles")}
+                        rt.save()
+                        # Preserve terminal outcome even if local memory capture
+                        # fails. No remote retry, new calculation or new grant.
+                        try:
+                            rt.data["hlt_memory_capture"]=capture_verified_terminal_memory(rt.store,rt.project,rt.id)
+                        except Exception:
+                            rt.data["hlt_memory_capture"]={"status":"NEEDS_REVIEW","count":0,
+                                "reason":"LOCAL_CAPTURE_FAILED","external_egress":"NOT_AUTHORIZED"}
                         rt.save()
                 except Exception:
                     if rt.data["state"]=="queued":rt.state("needs_review")
@@ -1150,6 +1233,53 @@ def local_memory_projection(state, run):
                 "results":measurements,"scientific_evaluation":"NOT_PERFORMED"}}
 
 
+HLT_MEASUREMENT_UNITS={"separate_complete_bars":"bars","separate_tail_minutes":"minutes",
+    "separate_volume":"synthetic_volume_units","joined_complete_bars":"bars",
+    "joined_tail_minutes":"minutes","joined_volume":"synthetic_volume_units","joined_cross_boundary_bars":"bars"}
+
+
+def verify_hlt_analysis_claims(state,run_id,request,claims):
+    """Compare model-supplied typed claims to current validated HLT receipt.
+
+    One local snapshot, reuse the knowledge comparator. No memory write,
+    model retry, source egress or change to the Lab wire contract. Not a
+    proof of prose interpretation or scientific result.
+    """
+    from app.foundation_store import LocalKnowledge
+    r=state.get("runs",{}).get(run_id)
+    require(type(r) is dict and r.get("id")==run_id and request["stage"]=="ANALYSIS","HLT_TYPED_ANALYSIS_SCOPE")
+    view=local_memory_projection(state,r)
+    matches=[x for x in view["measurements"]["results"]
+             if x["cycle"]==request["cycle"] and x["request_sha256"]==request["request_sha256"]]
+    require(len(matches)==1,"HLT_TYPED_ANALYSIS_EVIDENCE")
+    measured=matches[0]
+    require(set(measured["observed"])==set(HLT_MEASUREMENT_UNITS),"HLT_TYPED_ANALYSIS_FIELDS")
+    require(type(claims) is list and len(claims)==len(HLT_MEASUREMENT_UNITS)
+        and all(type(c) is dict and set(c)=={"field","value","unit"}
+                and type(c["field"]) is str and c["field"] in HLT_MEASUREMENT_UNITS
+                and type(c["value"]) is int and 0<=c["value"]<=2**63-1
+                and type(c["unit"]) is str and c["unit"] in ("bars","minutes","synthetic_volume_units")
+                for c in claims)
+        and len({c["field"] for c in claims})==len(HLT_MEASUREMENT_UNITS),"HLT_TYPED_CLAIMS_FORMAT")
+    k=LocalKnowledge(None,r["project"]);comparisons=[]
+    for claim in claims:
+        field=claim["field"]
+        fact={"source":"HLT_FIXED_SYNTHETIC_RECEIPT","run_id":run_id,
+              "result_sha256":measured["result_sha256"],"field":field,
+              "value":measured["observed"][field],"unit":HLT_MEASUREMENT_UNITS[field]}
+        k._validate_fact(fact);ident=k._id(fact)
+        row={"revision":1,"previous":None,"status":"ACTIVE","fact":fact}
+        revision=k._digest(row);row["sha256"]=revision
+        comparison=k._compare_claim({ident:{"history":[row],"verification":"RECEIPT_BOUND"}},
+                                     knowledge_id=ident,expected_revision=revision,**claim)
+        comparisons.append({"field":field,"status":comparison["status"],
+                            "claim":comparison["claim"],"observed":{"value":fact["value"],"unit":fact["unit"]}})
+    status="ALL_TYPED_VALUES_MATCH" if all(x["status"]=="MATCH" for x in comparisons) else "HOLD_MISMATCH"
+    return {"status":status,"receipt_sha256":measured["receipt_sha256"],
+            "result_sha256":measured["result_sha256"],"comparisons":comparisons,
+            "interpretation":"NOT_VERIFIED","authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED"}
+
+
 def local_knowledge_facts(state, project, run_id):
     """Trusted M2 adapter: only typed fixed artificial receipt facts, no AI prose."""
     from app.foundation_store import LocalKnowledge
@@ -1158,10 +1288,7 @@ def local_knowledge_facts(state, project, run_id):
         and type(r.get("conversation")) is str and r["conversation"].startswith("hlt:"),
         "KNOWLEDGE_HLT_SCOPE")
     view=local_memory_projection(state,r)
-    units={"separate_complete_bars":"bars","separate_tail_minutes":"minutes",
-        "separate_volume":"synthetic_volume_units","joined_complete_bars":"bars",
-        "joined_tail_minutes":"minutes","joined_volume":"synthetic_volume_units",
-        "joined_cross_boundary_bars":"bars"}
+    units=HLT_MEASUREMENT_UNITS
     facts={}
     for receipt in view["measurements"]["results"]:
         require(set(receipt["observed"])==set(units),"KNOWLEDGE_HLT_FIELDS")
@@ -1193,3 +1320,136 @@ def capture_local_knowledge(store, project, run_id):
         require(len(facts)==7,"KNOWLEDGE_HLT_NO_EVIDENCE")
         return facts
     return LocalKnowledge(store,project).capture(source)
+
+
+def capture_verified_terminal_memory(store,project,run_id):
+    """Automatic local capture only for a newly verified fixed terminal trial.
+
+    The validated terminal and two bound analysis reviews must agree with
+    their original model answers and current saved receipt. No old trial
+    backfill, no partial failure capture, no new permissions or provider calls.
+    """
+    state=store.read()
+    r=state.get("runs",{}).get(run_id)
+    require(type(r) is dict and r.get("project")==project and r.get("id")==run_id,
+            "KNOWLEDGE_HLT_SCOPE")
+    terminal=r.get("hlt_terminal",{})
+    if (r.get("state") not in ("stopped","completed") or r.get("phase")!="checkpoint"
+            or terminal.get("state") not in ("STOPPED","COMPLETE")
+            or terminal.get("completed_cycles")!=2
+            or terminal.get("reason") not in ("EVALUATOR_STOP","FINITE_CYCLE_BUDGET")):
+        return {"status":"NOT_ELIGIBLE","count":0,"external_egress":"NOT_AUTHORIZED"}
+    attempts=[a for a in r.get("hlt_provider_attempts",[]) if a.get("stage")=="ANALYSIS"]
+    if len(attempts)!=2 or any(a.get("response_validation")!="VALIDATED"
+            or a.get("numeric_review",{}).get("status")!="ALL_TYPED_VALUES_MATCH" for a in attempts):
+        return {"status":"NOT_ELIGIBLE","count":0,"external_egress":"NOT_AUTHORIZED"}
+    sid=r["conversation"][4:]
+    ticks=state["hlt_sessions"][sid]["ticks"]
+    for a,cycle in zip(attempts,(1,2)):
+        require(a["cycle"]==cycle,"HLT_TYPED_CAPTURE_CYCLE")
+        matches=[t["result"]["request"] for t in ticks
+            if (t["result"] or {}).get("request",{}).get("request_sha256")==a["request_sha256"]
+            and t["result"]["request"]["stage"]=="ANALYSIS"
+            and t["result"]["request"]["cycle"]==cycle]
+        require(len(matches)==1,"HLT_TYPED_CAPTURE_CONTEXT")
+        q=matches[0]
+        raw=a.get("provider_response")
+        require(type(raw) is str and len(raw)<=8192
+            and hashlib.sha256(raw.encode("utf-8")).hexdigest()==a["provider_response_sha256"],
+            "HLT_TYPED_CAPTURE_RESPONSE")
+        parsed=strict_json(raw.encode("utf-8"))
+        require(type(parsed) is dict and "numeric_claims" in parsed,"HLT_TYPED_CAPTURE_RESPONSE")
+        verified=verify_hlt_analysis_claims(state,run_id,q,parsed["numeric_claims"])
+        require(verified==a["numeric_review"] and verified["status"]=="ALL_TYPED_VALUES_MATCH",
+                "HLT_TYPED_CAPTURE_REVIEW")
+    ids=capture_local_knowledge(store,project,run_id)
+    return {"status":"CAPTURED","count":len(ids),"knowledge_ids":ids,
+            "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}
+
+
+def _rejected_claim_events(state,project,run_id,request_sha256):
+    """Derive only current, bound numeric mismatch evidence from a saved rejection."""
+    r=state.get("runs",{}).get(run_id)
+    require(type(r) is dict and r.get("id")==run_id and r.get("project")==project
+        and type(r.get("conversation")) is str and r["conversation"].startswith("hlt:"),
+        "HLT_FAILURE_SCOPE")
+    sid=r["conversation"][4:]
+    attempts=[a for a in r.get("hlt_provider_attempts",[])
+              if a.get("stage")=="ANALYSIS" and a.get("request_sha256")==request_sha256]
+    require(len(attempts)==1,"HLT_FAILURE_ATTEMPT")
+    a=attempts[0]
+    require(a.get("response_validation")=="REJECTED" and a.get("validation_error")=="HLT_TYPED_CLAIM_MISMATCH",
+            "HLT_FAILURE_REJECTION")
+    ticks=state["hlt_sessions"][sid]["ticks"]
+    matches=[t["result"]["request"] for t in ticks
+        if (t["result"] or {}).get("request",{}).get("request_sha256")==request_sha256
+        and t["result"]["request"]["stage"]=="ANALYSIS"
+        and t["result"]["request"]["cycle"]==a["cycle"]]
+    require(len(matches)==1,"HLT_FAILURE_CONTEXT")
+    pending=[d for d in state["hlt_decisions"][sid]["decisions"]
+             if d["request_sha256"]==request_sha256 and d["stage"]=="ANALYSIS" and d["cycle"]==a["cycle"]]
+    require(len(pending)==1 and pending[0]["answer"] is None,"HLT_FAILURE_NOT_BLOCKED")
+    raw=a.get("rejected_response")
+    require(type(raw) is str and len(raw)<=8192 and hashlib.sha256(raw.encode("utf-8")).hexdigest()==a.get("rejected_sha256"),
+            "HLT_FAILURE_RESPONSE")
+    parsed=strict_json(raw.encode("utf-8"))
+    require(type(parsed) is dict and "numeric_claims" in parsed,"HLT_FAILURE_RESPONSE")
+    review=verify_hlt_analysis_claims(state,run_id,matches[0],parsed["numeric_claims"])
+    require(review==a.get("numeric_review") and review["status"]=="HOLD_MISMATCH","HLT_FAILURE_REVIEW")
+    events=[]
+    for c in review["comparisons"]:
+        if c["status"] not in ("VALUE_MISMATCH","UNIT_MISMATCH"):continue
+        events.append({"schema":1,"origin":"SAVED_REJECTED_PROVIDER_CLAIM","project":project,
+            "run_id":run_id,"request_sha256":request_sha256,"response_sha256":a["rejected_sha256"],
+            "source":"HLT_FIXED_SYNTHETIC_RECEIPT","receipt_sha256":review["receipt_sha256"],
+            "result_sha256":review["result_sha256"],"field":c["field"],"claim":c["claim"],
+            "observed":c["observed"],"finding":c["status"],"cause":"UNDETERMINED",
+            "prevention":"COMPARE_TYPED_VALUE_WITH_RECEIPT"})
+    require(bool(events),"HLT_FAILURE_REVIEW")
+    return events
+
+
+def capture_rejected_claim_lessons(store,project,run_id,request_sha256):
+    """Separate local failure journal: no successful knowledge from failed trials."""
+    def action(state):
+        events=_rejected_claim_events(state,project,run_id,request_sha256)
+        rows=state.setdefault("hlt_rejected_claim_lessons_v1",{}).setdefault(project,{})
+        require(type(rows) is dict and len(rows)<=2048,"HLT_FAILURE_CAPACITY")
+        ids=[]
+        for e in events:
+            key=digest(e)
+            if key in rows:
+                require(rows[key].get("event")==e and rows[key].get("event_sha256")==key,"HLT_FAILURE_CHANGED")
+            else:
+                require(len(rows)<2048,"HLT_FAILURE_CAPACITY")
+                rows[key]={"event":e,"event_sha256":key,"disabled":False}
+            ids.append(key)
+        return {"status":"RECORDED","count":len(ids),"lesson_ids":ids,
+                "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}
+    return store.change(action)
+
+
+def validated_rejected_claim_recurrence(state,project,review,*,exclude_run_id):
+    """Local recurrence only for identical current result and revalidated historical rejection."""
+    rows=state.get("hlt_rejected_claim_lessons_v1",{}).get(project,{})
+    require(type(rows) is dict and len(rows)<=2048,"HLT_FAILURE_CAPACITY")
+    comparisons={c["field"]:c for c in review["comparisons"]}
+    applicable=set();repeated=set();count=0;cache={}
+    for key,row in rows.items():
+        try:
+            require(type(row) is dict and set(row)=={"event","event_sha256","disabled"}
+                and type(row["disabled"]) is bool,"HLT_FAILURE_FORMAT")
+            e=row["event"];require(type(e) is dict and row["event_sha256"]==key==digest(e),"HLT_FAILURE_CHANGED")
+            field=e["field"]
+            if (row["disabled"] or e["project"]!=project or e["run_id"]==exclude_run_id
+                    or e["result_sha256"]!=review["result_sha256"] or field not in comparisons
+                    or e["observed"]!=comparisons[field]["observed"]):continue
+            binding=(e["run_id"],e["request_sha256"])
+            if binding not in cache:cache[binding]=_rejected_claim_events(state,project,*binding)
+            require(e in cache[binding],"HLT_FAILURE_CHANGED")
+        except (HLTError,ValueError,KeyError,TypeError):
+            continue
+        count+=1;applicable.add(field)
+        if e["claim"]==comparisons[field]["claim"]:repeated.add(field)
+    return {"applicable_fields":sorted(applicable),"repeated_fields":sorted(repeated),
+            "applicable_lessons":count,"external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}

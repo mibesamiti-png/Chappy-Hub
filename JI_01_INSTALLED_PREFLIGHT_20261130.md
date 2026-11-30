@@ -29,3 +29,13 @@ Then batch the fresh finite permission: one trial, 2 cycles, <=10 AI attempts, <
 Lab: calculation/store/recovery through existing host, isolated artificial data only. No duplicate offline tests or new generic code.
 Capture signed result, knowledge/failure memory, usage, app restart and persisted terminal equality; stop on mismatch, uncertainty, limit, permission loss. No automatic retry.
 No changes to shared lease, scientific authority, old PR47, real market/2026, private import or schedules.
+
+## Authorized isolated GUI startup — 2026-11-30 JST
+
+User explicitly approved the proposed isolated Lab first launch. Launched through the existing Explorer GUI; independently observed window "Chappy Trading Lab | Runner 0.8.61 | JI-01 SYNTHETIC ONLY".
+Saved token restored in the app context (masked field populated), no credential copy/export/new key. Resident OFF, no active task, Hub linkage NOT_CONFIGURED, legacy auto-wait stopped, research/2026 LOCKED. Existing original Lab remains idle in a separate window.
+Clicked existing research DB confirmation only (not import); independent read-only SQLite quick_check=ok, terminal rows0. Six exact release-file hashes rechecked, all match. No consent/grant/pairing files in the separate artificial root. Original Lab root still lacks research_store.sqlite; unchanged.
+Hub selected GPT gpt-6.1-terra, existing model catalog/authentication established. Existing DeepSeek settings show a populated masked API-key field; settings closed without modification. Proposed DeepSeek model deepseek-flash. DeepSeek live API acceptance not tested yet.
+System listener inventory was unavailable; sandboxed loopback connect result10035 is UNVERIFIED, not proof of port availability. Existing HLT provision/listener and signed status validation must establish 127.0.0.1:47831 after new finite authorization, before any provider dispatch; fail closed on conflict.
+No actual AI call, new grant, old revocation, pairing, old PR47 command, research/lease/cutover/schedule change. This resolves initial GUI/credential/store preparation, not J5/J6 acceptance.
+Status: PREPARED_AWAITING_FRESH_FINITE_CONSENT. Hub owns next action. Request a single combined approval for fresh isolated HLT grant, fixed synthetic context and measured result to GPT/DeepSeek, DeepSeek paid API use, Lab terminal storage, Hub evidence/memory, app close/reopen and result equality. Limits remain one trial,2 cycles,10 AI attempts,30000 reported tokens,30min,40 mutation ticks,1 calculation,0 duplicate/retry,0 routine owner relay. No previous expired/revoked grant reused.

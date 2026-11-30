@@ -136,22 +136,40 @@ class DesktopIntegrationTests(unittest.TestCase):
     @unittest.skipUnless(os.name=="nt" and os.environ.get("CHAPPY_HUB_REV33_SOURCE"),
                          "requires pinned Rev33 checkout and Windows DPAPI")
     def test_rev33_rev34_real_dpapi_memory_update_and_process_reopen(self):
+        self._real_dpapi_memory_update_and_process_reopen(
+            33,34,"CHAPPY_HUB_REV33_SOURCE","CHAPPY_HUB_REV34_SOURCE",
+            "cc53b443fb3e97fbf63c118bc97f55d8ab4fca03",
+            "58af2a8ab94a295d3acbdb9416abf579c2df5bc3",
+            "8ddf6b7eb2984acbe80f6ac1a67f4f6df3f435d9")
+
+    @unittest.skipUnless(os.name=="nt" and os.environ.get("CHAPPY_HUB_REV34_SOURCE")
+                         and os.environ.get("CHAPPY_HUB_REV35_SOURCE"),
+                         "requires pinned Rev34/35 checkouts and Windows DPAPI")
+    def test_rev34_rev35_real_dpapi_memory_update_and_process_reopen(self):
+        self._real_dpapi_memory_update_and_process_reopen(
+            34,35,"CHAPPY_HUB_REV34_SOURCE","CHAPPY_HUB_REV35_SOURCE",
+            "58af2a8ab94a295d3acbdb9416abf579c2df5bc3",
+            "76389b26a0c381ac09089710a17b3ca93e4c8d02",
+            "16118aec38e9d61330443b411c04a4ce417f1b38")
+
+    def _real_dpapi_memory_update_and_process_reopen(self,previous_rev,published_rev,
+            previous_env,published_env,previous_sha,published_sha,payload_sha):
         import shutil
         import subprocess
         import sys
         from app import integrated_update as u
-        previous=Path(os.environ["CHAPPY_HUB_REV33_SOURCE"]).resolve()
+        previous=Path(os.environ[previous_env]).resolve()
         def git_bytes(root,*args):
             return subprocess.check_output(["git","-C",str(root),*args],timeout=30)
         self.assertEqual(git_bytes(previous,"rev-parse","HEAD").decode().strip(),
-                         "cc53b443fb3e97fbf63c118bc97f55d8ab4fca03")
-        published=Path(os.environ["CHAPPY_HUB_REV34_SOURCE"]).resolve()
+                         previous_sha)
+        published=Path(os.environ[published_env]).resolve()
         self.assertEqual(git_bytes(published,"rev-parse","HEAD").decode().strip(),
-                         "58af2a8ab94a295d3acbdb9416abf579c2df5bc3")
+                         published_sha)
         raw=git_bytes(published,"show","HEAD:integrated-update-manifest.json")
         manifest=u.validate(json.loads(raw))
-        self.assertEqual(manifest["revision"],34)
-        self.assertEqual(manifest["commit"],"8ddf6b7eb2984acbe80f6ac1a67f4f6df3f435d9")
+        self.assertEqual(manifest["revision"],published_rev)
+        self.assertEqual(manifest["commit"],payload_sha)
         files={n:git_bytes(published,"show","HEAD:"+n) for n in u.UPDATE_FILES}
         old={n:git_bytes(previous,"show","HEAD:"+n) for n in u.UPDATE_FILES}
         self.assertEqual({n:hashlib.sha256(b).hexdigest() for n,b in files.items()},manifest["files"])
@@ -230,7 +248,7 @@ print("REOPEN_OK")
             shutil.copytree(previous,root,ignore=shutil.ignore_patterns(".git","__pycache__"))
             (root/"project").mkdir()
             for n,b in old.items():(root/n).write_bytes(b)
-            (root/u.VERSION).write_text("33")
+            (root/u.VERSION).write_text(str(previous_rev))
             env=dict(os.environ,LOCALAPPDATA=str(Path(tmp)/"isolated-localappdata"))
             def child(script,*args):
                 return subprocess.check_output([sys.executable,"-c",script,*args],cwd=root,
@@ -252,12 +270,12 @@ print("REOPEN_OK")
                 u.apply(root,digest,reader=reader,writer=interrupt)
             self.assertTrue((root/u.PENDING).exists())
             self.assertTrue(u.recover(root))
-            self.assertEqual((root/u.VERSION).read_text().strip(),"33")
+            self.assertEqual((root/u.VERSION).read_text().strip(),str(previous_rev))
             self.assertEqual({n:(root/n).read_bytes() for n in u.UPDATE_FILES},old)
             self.assertEqual(vault.read_bytes(),cipher)
             self.assertEqual(child(verify,meta),"REOPEN_OK")
             self.assertTrue(u.apply(root,digest,reader=reader))
-            self.assertEqual((root/u.VERSION).read_text().strip(),"34")
+            self.assertEqual((root/u.VERSION).read_text().strip(),str(published_rev))
             self.assertEqual({n:(root/n).read_bytes() for n in u.UPDATE_FILES},files)
             self.assertEqual(vault.read_bytes(),cipher)
             self.assertEqual(child(verify,meta),"REOPEN_OK")

@@ -168,6 +168,10 @@ class CrossRepositoryTests(unittest.TestCase):
             value=f.answer({"request":q})["payload"]
             if q["stage"]=="ANALYSIS":
                 from app.hlt_local import HLT_MEASUREMENT_UNITS
+                self.assertIn("silently self-check each field/value/unit",prompt)
+                self.assertIn("CURRENT receipt",prompt)
+                self.assertNotIn("applicable_fields",prompt)
+                self.assertNotIn("history_status",prompt)
                 value=dict(value,numeric_claims=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]}
                                                 for k,v in value["observed"].items()])
             return {"output":[{"type":"message","role":"assistant",
@@ -193,6 +197,11 @@ class CrossRepositoryTests(unittest.TestCase):
         self.assertEqual(len(analyses),2)
         self.assertTrue(all(x["numeric_review"]["status"]=="ALL_TYPED_VALUES_MATCH" for x in analyses))
         self.assertTrue(all(len(x["numeric_review"]["comparisons"])==7 for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["rule"]=="RECEIPT_SELF_CHECK_V1" for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["fields_checked"]==7 for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["history_status"]=="CHECKED" for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["applicable_fields"]==[] for x in analyses))
+        self.assertTrue(all(x["prevention_preflight"]["external_egress"]=="NOT_AUTHORIZED" for x in analyses))
         from app.hlt_local import capture_verified_terminal_memory,local_knowledge_facts
         from app.foundation_store import LocalKnowledge
         captured=saved["hlt_memory_capture"]
@@ -562,6 +571,11 @@ class CrossRepositoryTests(unittest.TestCase):
         attempt=run["hlt_provider_attempts"][-1]
         self.assertEqual(attempt["response_validation"],"REJECTED")
         self.assertEqual(attempt["numeric_review"]["status"],"HOLD_MISMATCH")
+        self.assertEqual(attempt["prevention_preflight"]["rule"],"RECEIPT_SELF_CHECK_V1")
+        self.assertEqual(attempt["prevention_preflight"]["fields_checked"],7)
+        self.assertEqual(attempt["prevention_preflight"]["history_status"],"CHECKED")
+        self.assertEqual(attempt["prevention_preflight"]["applicable_fields"],[])
+        self.assertEqual(attempt["prevention_preflight"]["external_egress"],"NOT_AUTHORIZED")
         self.assertEqual(attempt["failure_recurrence"]["repeated_fields"],[])
         self.assertEqual(next(c["status"] for c in attempt["numeric_review"]["comparisons"]
                               if c["field"]=="joined_tail_minutes"),"VALUE_MISMATCH")

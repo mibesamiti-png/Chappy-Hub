@@ -1,0 +1,28 @@
+name: CQ01 isolated validator scope audit
+on:
+  push:
+    branches: ['chappy-work/communication-audit-20261130']
+    paths:
+      - 'dev_cq01_scope_audit_test.py'
+      - '.github/workflows/cq01-scope-audit.yml'
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Trading-Lab
+          ref: '444521fd1eed065cba1f91e1a4d0091253aa6f4f'
+          path: .cq-lab
+          persist-credentials: false
+      - name: Independent reduced closure test
+        env:
+          CHAPPY_HLT_LAB: ${{ github.workspace }}/.cq-lab
+        run: python -m unittest -v dev_cq01_scope_audit_test

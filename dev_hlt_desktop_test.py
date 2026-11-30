@@ -14,6 +14,84 @@ from app.foundation_store import Store
 ROOT=Path(__file__).resolve().parent
 
 class DesktopIntegrationTests(unittest.TestCase):
+
+    def test_qa01_pending_setup_is_invalidated_by_stop_close_and_context_change(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        data={'projects':{'p':{'root':'root-a'}}}
+        owner=NS(store=NS(read=lambda:data),scheduler=NS(jobs={},updating=False),
+            busy=False,lab_open=False,catalog=[{'slug':'gpt-fixture'}],
+            model=NS(current=lambda:0),dsmodel=NS(get=lambda:'deepseek-flash'))
+        link=DesktopLink(owner,h)
+        roles={'PLAN':{'provider':'GPT','model':'gpt-fixture'}}
+        with patch.object(link,'_identity',return_value={'GPT':'fixture'}):
+            generation=link.begin_setup()
+            self.assertTrue(link.busy())
+            self.assertEqual(link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'}),owner.catalog)
+            owner.busy=True
+            with self.assertRaisesRegex(h.HLTError,'HLT_BUSY'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            owner.busy=False
+            data['projects']['p']['root']='root-b'
+            with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            data['projects']['p']['root']='root-a'
+            link.stop_all()
+            self.assertFalse(link.setup_current(generation))
+            with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            newer=link.begin_setup()
+            link.finish_setup(generation)
+            self.assertTrue(link.setup_current(newer))
+            link.shutdown()
+            self.assertFalse(link.setup_current(newer))
+            self.assertFalse(link.busy())
+
+    def test_qa01_probe_completion_defers_while_other_operation_busy(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        owner=NS(store=NS(read=lambda:{}),scheduler=NS(updating=False,jobs={}),busy=True,lab_open=False)
+        link=DesktopLink(owner,h);submitted=[]
+        link.runs['fixture']=NS(submit=lambda:submitted.append(1))
+        link.probes['fixture']=object()
+        link.results.put(('probe','fixture',{'authorized':True,'state':'WAITING'}))
+        link.poll()
+        self.assertEqual(submitted,[])
+        self.assertIn('fixture',link.next_probe)
+        self.assertNotIn('fixture',link.attempted)
+
+    def test_qa01_binding_catalog_atomic_and_expected_root(self):
+        from copy import deepcopy
+        class AtomicFixture:
+            def __init__(self):
+                self.state={'projects':{'p':{'root':'root-a'}}};self.changes=0;self.fail=False
+            def read(self):return deepcopy(self.state)
+            def change(self,action):
+                self.changes+=1
+                value=deepcopy(self.state);result=action(value)
+                if self.fail:raise OSError('fixture write failure')
+                self.state=value;return result
+        store=AtomicFixture()
+        pairing=h.Pairing(12345,'a'*32,'b'*32,b'c'*32,'Chappy-Trading-Lab')
+        roles={stage:dict(provider='GPT',model='gpt-fixture') for stage in h.STAGES}
+        def provision(root='root-a'):
+            return h.SavedProjectBinding.provision(store,'p',pairing,issued=100,deadline=200,
+                max_ticks=40,max_decisions=10,tokens=30000,roles=roles,approved=True,
+                provider_identity={'GPT':'a'*64},catalog=[{'slug':'gpt-fixture'}],expected_root=root)
+        before=store.read()
+        with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):provision('root-b')
+        self.assertEqual(store.read(),before)
+        store.fail=True
+        with self.assertRaises(OSError):provision()
+        self.assertEqual(store.read(),before)
+        store.fail=False
+        count=store.changes
+        provision()
+        self.assertEqual(store.changes,count+1)
+        self.assertIn(pairing.session_id,store.state['hlt_project_bindings'])
+        self.assertEqual(store.state['hlt_catalogs'][pairing.session_id],[{'slug':'gpt-fixture'}])
+
     def test_idle_poll_reads_once_per_second_even_with_four_historical_trials(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace

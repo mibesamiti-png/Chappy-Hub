@@ -104,10 +104,45 @@ class DesktopLink:
         self.window=None
         self.next_probe={}
         self.next_scan=0.0
+        self.setup_generation=0
+        self.pending_setup=None
+        self.setup_worker=None
 
 
     def busy(self):
-        return bool(self.probes) or any(t.is_alive() for t in self.stop_threads)
+        return (bool(self.probes) or self.pending_setup is not None or
+                (self.setup_worker is not None and self.setup_worker.is_alive()) or
+                any(t.is_alive() for t in self.stop_threads))
+
+    def begin_setup(self):
+        self.hlt.require(not self.closing and not self.busy(),'HLT_BUSY')
+        self.setup_generation+=1
+        self.pending_setup=self.setup_generation
+        return self.pending_setup
+
+    def cancel_setup(self):
+        self.setup_generation+=1
+        self.pending_setup=None
+
+    def setup_current(self,generation):
+        return not self.closing and self.pending_setup==generation
+
+    def finish_setup(self,generation):
+        if self.pending_setup==generation:self.pending_setup=None
+
+    def setup_recheck(self,generation,project,root,roles,identity):
+        o=self.o;h=self.hlt
+        h.require(self.setup_current(generation),'HLT_SETUP_STALE')
+        h.require(not (self.active() or self.probes or any(t.is_alive() for t in self.stop_threads)
+            or o.scheduler.jobs or o.scheduler.updating or o.busy or o.lab_open),'HLT_BUSY')
+        row=o.store.read().get('projects',{}).get(project,{})
+        h.require(row.get('root')==root and isinstance(root,str) and bool(root),'HLT_SETUP_STALE')
+        h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL')
+        gm=o.catalog[o.model.current()]['slug']
+        dm=o.dsmodel.get() or o.book.chats.get(o.cid,{}).get('settings',{}).get('dsmodel','')
+        h.require(all(role['model']==(gm if role['provider']=='GPT' else dm) for role in roles.values()),'HLT_SETUP_STALE')
+        h.require(self._identity(roles)==identity,'HLT_PROVIDER_IDENTITY')
+        return list(o.catalog)
 
     def active(self):
         return any(r.runtime is not None and r.runtime.id in self.o.scheduler.jobs for r in self.runs.values())
@@ -180,6 +215,9 @@ class DesktopLink:
             if kind=='probe':
                 self.probes.pop(sid,None)
                 if self.closing or o.scheduler.updating:continue
+                if getattr(o,'busy',False) or getattr(o,'lab_open',False) or self.pending_setup is not None:
+                    self.next_probe[sid]=time.monotonic()+2
+                    continue
                 if value=='HLT_TRANSPORT_UNCERTAIN':
                     self.next_probe[sid]=time.monotonic()+2
                     continue
@@ -207,7 +245,7 @@ class DesktopLink:
         except Exception:
             self.status='保存記録を要確認 / 自動再実行なし'
             raise
-        if not self.closing and not o.scheduler.updating and not o.busy and not o.lab_open:
+        if not self.closing and self.pending_setup is None and not o.scheduler.updating and not o.busy and not o.lab_open:
             for sid,cfg in state.get('hlt_project_bindings',{}).items():
                 saved=state.get('runs',{}).get(cfg.get('run_id'),{})
                 if saved.get('hlt_terminal'):
@@ -260,6 +298,7 @@ class DesktopLink:
 
     def stop_all(self):
         # Local revocation happens before network I/O; no remote success is inferred.
+        self.cancel_setup()
         h=self.hlt
         for sid,cfg in self.o.store.read().get('hlt_project_bindings',{}).items():
             if cfg.get('revoked'):continue
@@ -282,6 +321,7 @@ class DesktopLink:
     def shutdown(self):
         # Normal close preserves finite grants and all checkpoints.
         self.closing=True
+        self.cancel_setup()
         for svc in self.runs.values():
             if svc.runtime is not None:self.o.scheduler.stop(svc.runtime.id)
 
@@ -302,25 +342,36 @@ class DesktopLink:
         summary=tk.StringVar(value='初回設定: 接続情報の選択とAI送信の明示承認。通常運転の操作は不要です。')
         ttk.Label(d,textvariable=summary,wraplength=650,padding=12).pack()
         def setup():
-            if self.active() or self.busy() or o.scheduler.jobs or o.busy:
+            if self.closing or self.active() or self.busy() or o.scheduler.jobs or o.busy or o.scheduler.updating or o.lab_open:
                 raise h.HLTError('HLT_BUSY')
             h.require(0<=chooser.current()<len(ids),'HLT_PROJECT')
             h.require(bool(o.catalog),'HLT_GPT_CATALOG: 認証確認・更新でGPTモデル一覧を取得してください')
             h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL: GPTモデルを選択してください')
             h.require(bool(o.deepseek_key),'HLT_DEEPSEEK_AUTH: DeepSeek接続設定を確認してください')
             project=ids[chooser.current()]
-            filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した hlt_pairing.dpapi',
-                filetypes=[('暗号化された接続情報','hlt_pairing.dpapi')])
-            if not filename:return
-            pairing=import_protected_pairing(h,filename)
-            h.require(pairing.session_id not in o.store.read().get('hlt_project_bindings',{}),'HLT_SETUP_ALREADY_BOUND')
-            gm=o.catalog[o.model.current()]['slug']
-            dm=o.dsmodel.get() or o.book.chats.get(o.cid,{}).get('settings',{}).get('dsmodel','')
-            from app.deepseek_provider import MODELS
-            h.require(dm in MODELS,'HLT_DEEPSEEK_MODEL')
-            roles={stage:dict(provider='DeepSeek',model=dm) if stage in ('CRITIQUE','REASSESS')
-                else dict(provider='GPT',model=gm) for stage in h.STAGES}
-            identity=self._identity(roles)
+            root=o.store.read().get('projects',{}).get(project,{}).get('root')
+            h.require(isinstance(root,str) and bool(root),'HLT_PROJECT_MISSING')
+            generation=self.begin_setup()
+            try:
+                filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した hlt_pairing.dpapi',
+                    filetypes=[('暗号化された接続情報','hlt_pairing.dpapi')])
+                if not filename or not self.setup_current(generation):
+                    self.finish_setup(generation);return
+                pairing=import_protected_pairing(h,filename)
+            except Exception:
+                self.finish_setup(generation);raise
+            try:
+                h.require(pairing.session_id not in o.store.read().get('hlt_project_bindings',{}),'HLT_SETUP_ALREADY_BOUND')
+                gm=o.catalog[o.model.current()]['slug']
+                dm=o.dsmodel.get() or o.book.chats.get(o.cid,{}).get('settings',{}).get('dsmodel','')
+                from app.deepseek_provider import MODELS
+                h.require(dm in MODELS,'HLT_DEEPSEEK_MODEL')
+                roles={stage:dict(provider='DeepSeek',model=dm) if stage in ('CRITIQUE','REASSESS')
+                    else dict(provider='GPT',model=gm) for stage in h.STAGES}
+                identity=self._identity(roles)
+                self.setup_recheck(generation,project,root,roles,identity)
+            except Exception:
+                self.finish_setup(generation);raise
             # Safe metadata query only: no calculation, context or AI request.
             response=queue.Queue()
             def check():
@@ -329,17 +380,25 @@ class DesktopLink:
                         record_intent=lambda *_:False,record_receipt=lambda *_:False)
                     response.put(c.call('status'))
                 except Exception:response.put(None)
-            threading.Thread(target=check,daemon=True).start()
+            self.setup_worker=threading.Thread(target=check,daemon=True)
+            try:self.setup_worker.start()
+            except Exception:
+                self.finish_setup(generation);raise
             summary.set('接続相手と有限権限を確認中…')
             button.configure(state='disabled')
             def ready():
+                if not d.winfo_exists():
+                    self.finish_setup(generation);return
+                if not self.setup_current(generation):
+                    summary.set('設定を取消しました。新規許可なし。')
+                    button.configure(state='normal');return
                 try:remote=response.get_nowait()
                 except queue.Empty:
                     if d.winfo_exists():d.after(100,ready)
                     return
-                if not d.winfo_exists():return
-                button.configure(state='normal')
                 try:
+                    self.setup_recheck(generation,project,root,roles,identity)
+                    h.require(0<=chooser.current()<len(ids) and ids[chooser.current()]==project,'HLT_SETUP_STALE')
                     now=int(time.time())
                     h.require(type(remote) is dict and remote['authorized'] is True
                         and remote['next_seq']==1 and remote['last_receipt'] is None
@@ -352,18 +411,26 @@ class DesktopLink:
                         '\n相手側期限まで最大30分、40変異要求、AI判断10回、API報告トークン30,000。Work総利用量・実請求額の上限ではありません。DeepSeekは有料APIです。'
                         '\n途中の個別操作なし。停止で永続取消します。この範囲を許可しますか？')
                     if not messagebox.askyesno('初回のAI送信・有限予算の承認',msg,parent=d):return
-                    h.require(self._identity(roles)==identity,'HLT_PROVIDER_IDENTITY')
+                    h.require(d.winfo_exists() and 0<=chooser.current()<len(ids) and ids[chooser.current()]==project,'HLT_SETUP_STALE')
+                    catalog=self.setup_recheck(generation,project,root,roles,identity)
                     now=int(time.time());h.require(now<remote['expires'],'HLT_AUTHORITY')
                     binding=h.SavedProjectBinding.provision(o.store,project,pairing,issued=now,
                         deadline=remote['expires'],max_ticks=40,max_decisions=10,tokens=30000,
-                        roles=roles,approved=True,provider_identity=identity)
-                    o.store.change(lambda s:s.setdefault('hlt_catalogs',{}).__setitem__(pairing.session_id,list(o.catalog)))
+                        roles=roles,approved=True,provider_identity=identity,catalog=catalog,expected_root=root)
                     summary.set('設定保存済み。有効な同一設定で自動接続します。')
+                    self.finish_setup(generation)
                     self.poll(force=True)
                 except Exception:
-                    summary.set('接続・権限・保存の照合に失敗。上限や許可は再作成しません。')
+                    if d.winfo_exists():summary.set('接続・権限・保存の照合に失敗。上限や許可は再作成しません。')
+                finally:
+                    self.finish_setup(generation)
+                    if d.winfo_exists():button.configure(state='normal')
             d.after(100,ready)
         button=ttk.Button(d,text='初回接続を設定',command=lambda:o.safe(setup));button.pack(side='left',padx=12,pady=10)
         ttk.Button(d,text='連携を停止・許可取消',command=self.stop_all).pack(side='left',padx=6)
         ttk.Button(d,text='保存済み証拠',command=self.evidence_window).pack(side='left',padx=6)
-        ttk.Button(d,text='閉じる',command=d.destroy).pack(side='right',padx=12)
+        def close_settings():
+            self.cancel_setup()
+            d.destroy()
+        ttk.Button(d,text='閉じる',command=close_settings).pack(side='right',padx=12)
+        d.protocol('WM_DELETE_WINDOW',close_settings)

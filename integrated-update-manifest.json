@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "8ddf6b7eb2984acbe80f6ac1a67f4f6df3f435d9",
-  "revision": 34,
-  "notes": "記憶管理からGPT/DeepSeek単発回答、人工実測値の自動選別・構造化回答照合・再検討候補。外部送信は明示承認の方針と作業指示のみ、実測記憶はローカル照合。自動再送なし、既存CPU対策維持。",
+  "commit": "16118aec38e9d61330443b411c04a4ce417f1b38",
+  "revision": 35,
+  "notes": "Trading Labの固定人工研究に数値・単位照合、分析前自己点検、正常終了時の実測知識自動保存、拒否された数値回答の失敗記憶と再発検出を統合。私有記憶はローカルのみ。追加AI要求・自動再送・権限拡大なし。研究ロック維持。",
   "files": {
-    "app/integrated_ui.py": "9e921d0137f57ea54dace434e013c4657e180bfd17443e76a82c7de34cc52d53",
+    "app/integrated_ui.py": "f22c5b1c019d310b29c03649aa4e7845b5e0753386539e927db0d067331abfe6",
     "app/deepseek_provider.py": "fc4fd002cbaff6fe06a0919d6ae73fa4face1b8536fb00ea5b54c2f291323557",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",
@@ -16,7 +16,7 @@
     "app/github_mcp_bridge.py": "ea294f8697e87f75abaeaa8629daadfa10c061d25bc250fb36b8d19b2675f178",
     "app/github_repository_tools.py": "2f14e62ca4e057f7e9b00f53804ce1e131ebb77c28bc7a18cf85b682aa075f13",
     "app/github_project_write_tools.py": "cde87cfe1b6571d7e0f1dae0ac98ce39973f56b47e35e5192b4e36f273870257",
-    "app/foundation_store.py": "5ffd0fb274e4529d41bc77028041961e55d9ad2d851eb93201a8b8fa30e2a45b",
+    "app/foundation_store.py": "62b61afe7a18d9e4b54c2fcab7153bf75237d680ba482ba72ab141be97ec7500",
     "app/foundation_conversations.py": "42af9815bc7cd815608b915a79aaa0a23145e5a0e0241b72b2443611b6ebdf7b",
     "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
     "app/foundation_python.py": "dcee9516c745788855c484b869c39d12357c5d08015965a402aa1356607e94b8",

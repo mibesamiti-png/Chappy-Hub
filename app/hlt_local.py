@@ -627,6 +627,7 @@ class ProviderDecision:
                 value=assemble_provider_payload(candidate,template,request)
                 validate_provider_payload(value,template)
                 validate_acceptance_payload(value,template,request)
+                validate_review_measurement_boundary(value,request)
             except Exception as exc:
                 attempt["response_validation"]="REJECTED"
                 attempt["validation_error"]=str(exc) if isinstance(exc,HLTError) else "HLT_PROVIDER_RESPONSE_INVALID"
@@ -748,7 +749,9 @@ def acceptance_prompt(request,template,*,typed_analysis=False):
         "The actual grant is finite (at most 30 min, 2 cycles, 10 AI decisions); JSON zero/blank placeholders "
         "are not the grant. Return one JSON object with exactly the keys in response_template, no Markdown. "
         "Hub supplies all fixed IDs, scope, prior_tasks and observed measurements; do not include them in the reply. "
-        "For textual fields use printable single-line text <=300 characters, no surrounding whitespace. ")
+        "For textual fields use printable single-line text <=300 characters, no surrounding whitespace. "
+        "Aim for at most 180 characters per nonempty text field; count characters in the draft before "
+        "returning. Prefer one concise sentence. The 300-character hard limit still applies. ")
     plan_rules=(
         "For a safe usable plan set the JSON field kind to exactly proposal; Hub maps it to synthetic_method. "
         "The only alternative is kind no_proposal. Use budget_minutes 1..30, max_tests 1..3 "
@@ -773,7 +776,15 @@ def acceptance_prompt(request,template,*,typed_analysis=False):
             "according to actual evidence, and provide a nonempty evidence string. Novelty here is distinct "
             "engineering verification, never a claim of unpublished research. Do not invent evidence or "
             "approve a defective plan merely to reach the next stage. ")
-        instruction+=("Provide nonempty improvement." if stage=="CRITIQUE" else "Provide nonempty conclusion.")
+        instruction+=("Provide nonempty improvement. " if stage=="CRITIQUE" else "Provide nonempty conclusion. ")
+        instruction+=("Give one short actionable sentence (aim for 120 characters) in that field. "
+            "Review the proposed method and verification conditions, not numerical results. "
+            "The review context does not contain a verified measurement receipt. Do not calculate, "
+            "estimate, repeat or assert measurement values, even when reviewing the follow-up plan. "
+            "Refer to metric names without values (complete bars, discarded tails, volume and boundary bars). "
+            "Use no numeric characters in review evidence, improvement or conclusion. "
+            "If a quantitative conclusion is needed, leave it to receipt-bound ANALYSIS. "
+            "Do not mark an unsupported claim supported merely to meet the length target.")
     elif stage=="REVISION":
         instruction=("Address each flagged assessment in responses with nonempty evidence; change at least one "
             "proposal text field, keep kind proposal for a continued plan and do not enlarge its budget. "
@@ -854,6 +865,21 @@ def validate_acceptance_payload(value,template,request):
         elif value["decision"]=="propose":
             require(budget(value) and all(txt(value[k]) for k in FOLLOWUP_TEXT),"HLT_PROVIDER_ANALYSIS_NEXT")
         else:raise HLTError("HLT_PROVIDER_ANALYSIS_DECISION")
+
+
+def validate_review_measurement_boundary(value,request):
+    """Provider-only qualitative review guard; no change to legacy wire/replay.
+    CRITIQUE/REASSESS lack the authoritative measured receipt. Reject explicit
+    numeric characters, including Unicode numeric glyphs, rather than guessing
+    their meaning or rewriting the judgment. Spelled-out claims and prose
+    correctness are NOT verified. ANALYSIS retains independent typed checks.
+    """
+    stage=request["stage"]
+    if stage not in ("CRITIQUE","REASSESS"):return
+    texts=[item["evidence"] for item in value["assessments"].values()]
+    texts.append(value["improvement" if stage=="CRITIQUE" else "conclusion"])
+    require(all(not any(ch.isnumeric() for ch in text) for text in texts),
+            "HLT_REVIEW_NUMERIC_TEXT")
 
 
 REVIEW_AXES=("novelty","usefulness","feasibility","scientific_validity","efficiency","stop_conditions")

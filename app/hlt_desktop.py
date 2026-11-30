@@ -122,6 +122,92 @@ def setup_diagnostic(error):
     return code+' / '+SETUP_REASONS[code]
 
 
+PUBLIC_REPORT_TARGET=('mibesamiti-png','Chappy-Hub','chappy-work/qa01-public-reports','main')
+
+
+def public_evidence_report(h,record):
+    """Closed projection: no user/model text, private IDs, local paths or private hashes."""
+    h.require(type(record) is dict and set(record)=={'payload','sha256'}
+        and h.digest(record['payload'])==record['sha256'],'HLT_EVIDENCE_CHANGED')
+    p=record['payload']
+    h.require(type(p) is dict and p.get('schema')==1 and p.get('classification')=='LOCAL_ONLY'
+        and p.get('outcome') in ('COMPLETE_RECEIPT_RECORDED','STOPPED_OR_PARTIAL'),'HLT_EVIDENCE_CHANGED')
+    e=p['evidence'];rt=e['runtime'];usage=e['provider_usage']
+    h.require(e.get('scope')==h.SCOPE,'HLT_EVIDENCE_SCOPE')
+    def number(value,maximum):
+        return value if type(value) is int and 0<=value<=maximum else None
+    def enum(value,allowed):
+        return value if type(value) is str and value in allowed else 'UNKNOWN'
+    terminal=rt.get('hlt_terminal') or {}
+    if type(terminal) is not dict:terminal={}
+    memory=rt.get('hlt_memory_capture') or {}
+    if type(memory) is not dict:memory={}
+    stop=e.get('stop') or {}
+    if type(stop) is not dict:stop={}
+    reason=enum(rt.get('error'),('HLT_PROVIDER_REVIEW_TEXT','HLT_TYPED_CLAIM_MISMATCH',
+        'HLT_PROVIDER_RESPONSE_INVALID','HLT_PROVIDER_ACCOUNTING','HLT_CONTROLLER_AUTHORITY',
+        'HLT_AUTHORITY','HLT_REMOTE_AUTHORITY','HLT_TRANSPORT_UNCERTAIN'))
+    result=dict(schema=1,classification='PUBLIC_FIXED_SYNTHETIC_AGGREGATES',
+        scope='LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY',hub_version='UNVERIFIED',
+        lab_version='UNVERIFIED',outcome=p['outcome'],
+        runtime=enum(rt.get('state'),('completed','stopped','needs_review','budget_reached','interrupted')),
+        local_revocation='REVOKED' if e.get('revoked') is True else 'NOT_RECORDED',
+        peer_stop=enum(stop.get('state'),('STOPPED','UNKNOWN','NOT_REQUESTED')),
+        reason_code=reason,completed_cycles=number(terminal.get('completed_cycles'),2),
+        mutation_intents=number(e.get('mutation_intents'),40),
+        mutation_receipts=number(e.get('mutation_receipts'),40),
+        fixed_computation_receipts=number(e.get('fixed_computation_receipts'),1),
+        provider_requests=number(rt.get('requests'),10),
+        input_tokens=number(rt.get('input_tokens'),10000000),
+        output_tokens=number(rt.get('output_tokens'),10000000),
+        usage_missing=number(rt.get('usage_missing'),10),
+        usage_reconciled=usage.get('runtime_ledger_reconciled') is True,
+        memory_status=enum(memory.get('status'),('CAPTURED','SAVED','NEEDS_REVIEW','NOT_CAPTURED','ALREADY_CAPTURED')),
+        memory_count=number(memory.get('count'),7),lab_db_save='UNVERIFIED',
+        research='LOCKED',holdout='LOCKED')
+    # The only published hash derives from the already-public aggregate itself.
+    return dict(report=result,report_sha256=h.digest(result))
+
+
+def public_report_file(h,record):
+    report=public_evidence_report(h,record)
+    path='chappy-reports/hlt/'+report['report_sha256']+'.json'
+    return path,json.dumps(report,sort_keys=True,ensure_ascii=True,indent=2)+'\n'
+
+
+async def publish_public_evidence(h,record,config,*,approved_path,approved_content,
+                                  allowed,opener=None):
+    """One exact separately-approved report, existing bridge, create-only, readback.
+    No model call, grant, raw evidence transfer, branch creation, or auto retry.
+    """
+    from app.github_project_write_tools import open_project_write_tools,blob_sha
+    path,content=public_report_file(h,record)
+    h.require(type(config) is tuple and len(config)==6 and config[1:5]==PUBLIC_REPORT_TARGET,
+        'HLT_REPORT_TARGET')
+    h.require(path==approved_path and content==approved_content and allowed() is True,
+        'HLT_REPORT_APPROVAL')
+    opener=opener or open_project_write_tools
+    async with opener(*config) as (bridge,invoke):
+        before=await invoke('read_before',{'path':path})
+        expected={'sha':blob_sha(content),'content':content}
+        if before is not None:
+            h.require(before==expected,'HLT_REPORT_EXISTS')
+            return {'state':'ALREADY_VERIFIED','path':path,'blob_sha':expected['sha']}
+        h.require(allowed() is True,'HLT_REPORT_APPROVAL')
+        call={'type':'function_call','namespace':'github','name':'write_project_file',
+              'status':'completed','call_id':'hlt_public_report',
+              'arguments':json.dumps({'path':path,'content':content,'message':'Chappy Hub fixed synthetic aggregate report'})}
+        def approve(name,args):
+            return (allowed() is True and name=='WRITE FILE' and args=={
+                'owner':PUBLIC_REPORT_TARGET[0],'repo':PUBLIC_REPORT_TARGET[1],
+                'branch':PUBLIC_REPORT_TARGET[2],'path':path,'content':content,
+                'message':'Chappy Hub fixed synthetic aggregate report'})
+        receipt=json.loads((await bridge.execute(call,invoke,approve))['output'])
+        h.require(receipt=={'verified':True,'path':path,'blob_sha':expected['sha']},
+                  'HLT_REPORT_READBACK')
+        return {'state':'VERIFIED','path':path,'blob_sha':receipt['blob_sha']}
+
+
 class DesktopLink:
     def __init__(self, owner, hlt):
         self.o,self.hlt=owner,hlt
@@ -141,11 +227,14 @@ class DesktopLink:
         self.setup_worker=None
         self.stop_notice=None
         self.evidence_failures=set()
+        self.report_worker=None
+        self.report_cancel=threading.Event()
 
 
     def busy(self):
         return (bool(self.probes) or self.pending_setup is not None or
                 (self.setup_worker is not None and self.setup_worker.is_alive()) or
+                (self.report_worker is not None and self.report_worker.is_alive()) or
                 any(t.is_alive() for t in self.stop_threads))
 
     def begin_setup(self):
@@ -333,6 +422,7 @@ class DesktopLink:
     def evidence_window(self):
         import tkinter as tk
         from tkinter import ttk
+        from tkinter import messagebox
         d=tk.Toplevel(self.o.root);d.title('保存済み証拠（暗号化ローカル専用）');d.geometry('700x480')
         footer=ttk.Frame(d);footer.pack(side='bottom',fill='x')
         ttk.Button(footer,text='閉じる',command=d.destroy).pack(side='right',padx=6,pady=6)
@@ -363,8 +453,45 @@ class DesktopLink:
             try:self.capture_evidence(sid)
             except Exception:self.evidence_failures.add(sid)
             refresh()
+        def publish():
+            try:
+                o=self.o;h=self.hlt
+                h.require(not(self.closing or self.busy() or self.active() or o.scheduler.jobs or o.busy or o.lab_open or o.scheduler.updating),'HLT_BUSY')
+                h.require(0<=chooser.current()<len(ids),'HLT_REPORT_SELECTION')
+                sid=ids[chooser.current()]
+                record=self.verified_evidence(o.store.read(),sid)
+                h.require(record is not None and sid not in self.evidence_failures,'HLT_EVIDENCE_NOT_FINAL')
+                path,content=public_report_file(h,record)
+                config=o.hlt_report_config()
+                # Display the exact bytes and destination before any external request.
+                if not messagebox.askyesno('公開用集計のGitHub保存',
+                    '公開リポジトリ: '+PUBLIC_REPORT_TARGET[0]+'/'+PUBLIC_REPORT_TARGET[1]+
+                    '\\nブランチ: '+PUBLIC_REPORT_TARGET[2]+'\\n新規ファイル: '+path+
+                    '\\n以下の公開用集計のみを1回保存します。秘密・生回答・私有証拠は送信しません。\\n\\n'+content,parent=d):return
+                h.require(d.winfo_exists() and not(self.closing or self.busy() or self.active() or o.scheduler.jobs or o.busy or o.lab_open or o.scheduler.updating),'HLT_BUSY')
+                h.require(0<=chooser.current()<len(ids) and ids[chooser.current()]==sid,'HLT_REPORT_SELECTION')
+                h.require(o.hlt_report_config()==config and self.verified_evidence(o.store.read(),sid)==record,'HLT_REPORT_STALE')
+                self.report_cancel.clear();results=queue.Queue();info.set('公開用集計を保存・読戻し確認中…')
+                def worker():
+                    import asyncio
+                    try:
+                        receipt=asyncio.run(publish_public_evidence(h,record,config,approved_path=path,
+                            approved_content=content,allowed=lambda:not self.report_cancel.is_set()))
+                        results.put(receipt['state'])
+                    except Exception:results.put('NEEDS_REVIEW')
+                self.report_worker=threading.Thread(target=worker,daemon=False)
+                self.report_worker.start()
+                def done():
+                    if not d.winfo_exists():return
+                    try:value=results.get_nowait()
+                    except queue.Empty:d.after(100,done);return
+                    info.set('GitHub公開集計：'+value+(' / 再投稿なし' if value=='NEEDS_REVIEW' else ' / 読戻し一致'))
+                d.after(100,done)
+            except Exception:
+                if d.winfo_exists():info.set('公開前提・保存証拠・GitHub設定を確認してください。送信・自動再試行なし。')
         ttk.Button(footer,text='証拠を確定・照合',command=save).pack(side='left',padx=6,pady=6)
         ttk.Button(footer,text='表示更新',command=refresh).pack(side='left',padx=6,pady=6)
+        ttk.Button(footer,text='公開集計をGitHubへ',command=publish).pack(side='left',padx=6,pady=6)
         chooser.bind('<<ComboboxSelected>>',lambda _:refresh())
         refresh()
 
@@ -487,6 +614,7 @@ class DesktopLink:
     def stop_all(self):
         # Local revocation happens before network I/O; no remote success is inferred.
         self.cancel_setup()
+        self.report_cancel.set()
         h=self.hlt
         for sid,cfg in self.o.store.read().get('hlt_project_bindings',{}).items():
             if cfg.get('revoked'):continue
@@ -510,6 +638,7 @@ class DesktopLink:
         # Normal close preserves finite grants and all checkpoints.
         self.closing=True
         self.cancel_setup()
+        self.report_cancel.set()
         for svc in self.runs.values():
             if svc.runtime is not None:self.o.scheduler.stop(svc.runtime.id)
 

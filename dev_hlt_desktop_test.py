@@ -15,6 +15,71 @@ ROOT=Path(__file__).resolve().parent
 
 class DesktopIntegrationTests(unittest.TestCase):
 
+    def test_qa01_public_report_closed_projection_and_public_only_digest(self):
+        from app.hlt_desktop import public_evidence_report,public_report_file
+        payload=dict(schema=1,classification='LOCAL_ONLY',outcome='STOPPED_OR_PARTIAL',
+            source_sha256='PRIVATE_HASH_CANARY',evidence=dict(scope=h.SCOPE,session='PRIVATE_SESSION_CANARY',
+                revoked=True,runtime=dict(state='needs_review',error='PRIVATE_RAW_CANARY',requests=5,
+                    input_tokens=4895,output_tokens=1542,hlt_provider_attempts=[{'raw':'SECRET_RESPONSE_CANARY'}]),
+                provider_usage={'runtime_ledger_reconciled':True,'attempts':[{'key':'SECRET_KEY_CANARY'}]},
+                ticks=[{'result':'PRIVATE_RECEIPT_CANARY'}],decisions=[{'answer':'SECRET_ANSWER_CANARY'}],
+                mutation_intents=10,mutation_receipts=10,fixed_computation_receipts=1))
+        record={'payload':payload,'sha256':h.digest(payload)}
+        out=public_evidence_report(h,record);path,content=public_report_file(h,record)
+        self.assertEqual(out['report_sha256'],h.digest(out['report']))
+        self.assertEqual(path,'chappy-reports/hlt/'+out['report_sha256']+'.json')
+        self.assertNotIn('CANARY',content)
+        self.assertEqual(out['report']['provider_requests'],5)
+        self.assertEqual(out['report']['reason_code'],'UNKNOWN')
+        self.assertEqual(out['report']['lab_db_save'],'UNVERIFIED')
+        payload['evidence']['session']='DIFFERENT_PRIVATE_ID'
+        changed={'payload':payload,'sha256':h.digest(payload)}
+        self.assertEqual(public_report_file(h,changed),(path,content))
+        with self.assertRaisesRegex(h.HLTError,'HLT_EVIDENCE_CHANGED'):public_report_file(h,record)
+
+    def test_qa01_public_report_exact_approval_no_overwrite_and_readback(self):
+        import asyncio
+        from contextlib import asynccontextmanager
+        from app.hlt_desktop import public_report_file,publish_public_evidence,PUBLIC_REPORT_TARGET
+        from app.github_project_write_tools import ProjectWriteTools,blob_sha
+        payload=dict(schema=1,classification='LOCAL_ONLY',outcome='STOPPED_OR_PARTIAL',
+            evidence=dict(scope=h.SCOPE,runtime={'state':'stopped'},provider_usage={}))
+        record=dict(payload=payload,sha256=h.digest(payload))
+        path,content=public_report_file(h,record)
+        config=('fixture',*PUBLIC_REPORT_TARGET,'secret-token')
+        remote={};writes=[];calls=[];fault=[False]
+        @asynccontextmanager
+        async def opener(*args):
+            calls.append(args)
+            bridge=ProjectWriteTools(*PUBLIC_REPORT_TARGET);bridge.bound=True
+            async def invoke(name,args):
+                if name=='read_before':return remote.get(args['path'])
+                self.assertEqual(name,'create_or_update_file')
+                self.assertNotIn('sha',args)
+                self.assertEqual(args['path'],path)
+                self.assertEqual(args['content'],content)
+                writes.append(1)
+                remote[path]={'sha':blob_sha(content),'content':content if not fault[0] else 'changed'}
+                return {}
+            yield bridge,invoke
+        def publish(approved=True,expected=content,target=config):
+            return asyncio.run(publish_public_evidence(h,record,target,approved_path=path,
+                approved_content=expected,allowed=lambda:approved,opener=opener))
+        with self.assertRaisesRegex(h.HLTError,'HLT_REPORT_APPROVAL'):publish(False)
+        with self.assertRaisesRegex(h.HLTError,'HLT_REPORT_APPROVAL'):publish(expected='different')
+        with self.assertRaisesRegex(h.HLTError,'HLT_REPORT_TARGET'):publish(target=('fixture','other','repo','branch','main','token'))
+        self.assertEqual(calls,[])
+        self.assertEqual(publish()['state'],'VERIFIED')
+        self.assertEqual(publish()['state'],'ALREADY_VERIFIED')
+        self.assertEqual(len(writes),1)
+        remote[path]={'sha':'wrong','content':'different'}
+        with self.assertRaisesRegex(h.HLTError,'HLT_REPORT_EXISTS'):publish()
+        self.assertEqual(len(writes),1)
+        remote.clear();fault[0]=True
+        with self.assertRaisesRegex(Exception,'readback'):publish()
+        self.assertEqual(len(writes),2)
+
+
     def test_qa01_local_evidence_capture_immutable_restart_and_partial(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace as NS

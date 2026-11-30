@@ -549,13 +549,13 @@ class CrossRepositoryTests(unittest.TestCase):
             self.wait_for_fixture_run(scheduler,store,rid)
         self.assertNotIn(rid,scheduler.jobs)
         state=store.read();run=state["runs"][rid]
-        self.assertEqual(calls,["PLAN","CRITIQUE","ANALYSIS"])
-        self.assertEqual(run["requests"],3)
+        self.assertEqual(calls,["PLAN","CRITIQUE","REVISION","REASSESS","ANALYSIS"])
+        self.assertEqual(run["requests"],5)
         self.assertEqual(run["state"],"needs_review")
         self.assertEqual(run["error"],"HLT_TYPED_CLAIM_MISMATCH")
         self.assertEqual(f.computations,1)
         decisions=state["hlt_decisions"][sid]["decisions"]
-        self.assertEqual(len(decisions),3)
+        self.assertEqual(len(decisions),5)
         self.assertIsNone(decisions[-1]["answer"])
         self.assertEqual(decisions[-1]["stage"],"ANALYSIS")
         self.assertTrue(all(d["cycle"]==1 for d in decisions))
@@ -567,6 +567,40 @@ class CrossRepositoryTests(unittest.TestCase):
                               if c["field"]=="joined_tail_minutes"),"VALUE_MISMATCH")
         self.assertNotIn("hlt_memory_capture",run)
         self.assertEqual(state.get("local_knowledge_v1",{}),{})
+        from app.hlt_local import capture_rejected_claim_lessons,validated_rejected_claim_recurrence,HLTError
+        captured=attempt["failure_capture"]
+        self.assertEqual((captured["status"],captured["count"]),("RECORDED",1))
+        self.assertEqual(captured["external_egress"],"NOT_AUTHORIZED")
+        lessons=state["hlt_rejected_claim_lessons_v1"]["fixture"]
+        self.assertEqual(set(lessons),set(captured["lesson_ids"]))
+        lesson=next(iter(lessons.values()))["event"]
+        self.assertEqual(lesson["field"],"joined_tail_minutes")
+        self.assertEqual(lesson["claim"]["value"],4)
+        self.assertEqual(lesson["observed"]["value"],0)
+        self.assertEqual(lesson["cause"],"UNDETERMINED")
+        self.assertEqual(capture_rejected_claim_lessons(store,"fixture",rid,attempt["request_sha256"]),captured)
+        self.assertEqual(store.read(),state)
+        review=attempt["numeric_review"]
+        result=validated_rejected_claim_recurrence(state,"fixture",review,exclude_run_id="f"*32)
+        self.assertEqual(result["repeated_fields"],["joined_tail_minutes"])
+        self.assertEqual(result["applicable_lessons"],1)
+        self.assertEqual(validated_rejected_claim_recurrence(state,"fixture",review,
+            exclude_run_id=rid)["applicable_lessons"],0)
+        from copy import deepcopy
+        changed=deepcopy(state)
+        changed["runs"][rid]["hlt_provider_attempts"][-1]["rejected_sha256"]="0"*64
+        self.assertEqual(validated_rejected_claim_recurrence(changed,"fixture",review,
+            exclude_run_id="f"*32)["applicable_lessons"],0)
+        changed=deepcopy(state)
+        next(iter(changed["hlt_rejected_claim_lessons_v1"]["fixture"].values()))["disabled"]=True
+        self.assertEqual(validated_rejected_claim_recurrence(changed,"fixture",review,
+            exclude_run_id="f"*32)["applicable_lessons"],0)
+        corrected=deepcopy(review)
+        c=next(c for c in corrected["comparisons"] if c["field"]=="joined_tail_minutes")
+        c["claim"]["value"]=0
+        self.assertEqual(validated_rejected_claim_recurrence(state,"fixture",corrected,
+            exclude_run_id="f"*32)["repeated_fields"],[])
+        self.assertEqual(store.read(),state)
         self.assertTrue(state["hlt_project_bindings"][sid]["revoked"])
         self.assertEqual(state["hlt_stop_observations"][sid]["state"],"STOPPED")
         self.assertTrue((f.root/lc.REVOKED).is_file())

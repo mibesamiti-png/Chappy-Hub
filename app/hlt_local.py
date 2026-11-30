@@ -536,6 +536,31 @@ class ProviderDecision:
         template=self.template(request)
         require(type(template) is dict and bool(template),"HLT_TEMPLATE")
         typed=self.typed_analysis and request["stage"]=="ANALYSIS"
+        prevention=None
+        if typed:
+            # Independently validate the current receipt before paying for an
+            # analysis. Prior memory is local diagnostic data only; the prompt
+            # is identical for a given request whether memory exists or not.
+            snapshot=runtime.store.read()
+            expected=[{"field":k,"value":v,"unit":HLT_MEASUREMENT_UNITS[k]}
+                      for k,v in template["observed"].items()]
+            receipt_check=verify_hlt_analysis_claims(snapshot,runtime.id,request,expected)
+            require(receipt_check["status"]=="ALL_TYPED_VALUES_MATCH","HLT_TYPED_ANALYSIS_EVIDENCE")
+            prevention={"rule":"RECEIPT_SELF_CHECK_V1","fields_checked":len(expected),
+                        "result_sha256":receipt_check["result_sha256"],
+                        "external_egress":"NOT_AUTHORIZED","authority":"NOT_ESTABLISHED"}
+            try:
+                from app.foundation_store import applicable_failure_memory,HLT_MEMORY_SOURCE
+                prior=applicable_failure_memory(snapshot,runtime.project,local_knowledge_facts,
+                    source=HLT_MEMORY_SOURCE,result_sha256=receipt_check["result_sha256"],
+                    observed={x["field"]:x["observed"] for x in receipt_check["comparisons"]},
+                    claims=expected,exclude_run_id=runtime.id)
+                rejected=validated_rejected_claim_recurrence(snapshot,runtime.project,receipt_check,
+                    exclude_run_id=runtime.id)
+                prevention["applicable_fields"]=sorted(set(prior["applicable_fields"])|set(rejected["applicable_fields"]))
+                prevention["history_status"]="CHECKED"
+            except Exception:
+                prevention["history_status"]="UNAVAILABLE"
         prompt=acceptance_prompt(request,template,typed_analysis=typed)
         require(len(prompt)<=30000,"HLT_PROMPT_LIMIT")
         rid=None
@@ -551,6 +576,8 @@ class ProviderDecision:
                  "prompt_utf8_bytes":len(prompt.encode("utf-8")),
                  "usage_scope":"PROVIDER_REPORTED_SINGLE_REQUEST_NOT_WORK_TOTAL",
                  "response_validation":"PENDING"})
+            if prevention is not None:
+                runtime.data["hlt_provider_attempts"][-1]["prevention_preflight"]=prevention
             runtime.save()
         def report(response):
             require(rid is not None,"HLT_PROVIDER_ACCOUNTING")
@@ -767,7 +794,12 @@ def acceptance_prompt(request,template,*,typed_analysis=False):
         instruction+=(" In numeric_claims, independently state your reading of every observed metric exactly once "
             "as a field/value/unit object. Use integers and the specified units, not null. Hub checks these "
             "local claims against the current saved receipt; they are not part of the Lab response. "
-            "Do not claim that this verifies free-text interpretation.")
+            "Before returning JSON, silently self-check each field/value/unit against the CURRENT "
+            "receipt in context. Check separate and joined windows independently; do not confuse "
+            "discarded tail minutes with cross-boundary bars, complete-bar volume or separate-session "
+            "tails. Correct any mismatch in your draft before answering. This is a single-response "
+            "self-check, not a request for another experiment or tool. Keep interpretation consistent "
+            "with the checked values. Do not claim that this verifies free-text interpretation.")
         model_template["numeric_claims"]=[{"field":k,"value":None,"unit":HLT_MEASUREMENT_UNITS[k]}
                                           for k in sorted(HLT_MEASUREMENT_UNITS)]
     return objective+instruction+"\n"+canonical({"stage":stage,"cycle":cycle,

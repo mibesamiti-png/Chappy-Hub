@@ -1,0 +1,19 @@
+{
+  "ai_requests": 0,
+  "new_grant": false,
+  "real_research_assets_used": false,
+  "release": "0.8.61",
+  "release_files_verified": 6,
+  "scope": "JI01_SYNTHETIC_PREPARATION_ONLY",
+  "store": {
+    "artifact_count": 2,
+    "authority": "NONE",
+    "checkpoint": "MATCH",
+    "completion_total": 4,
+    "execution": "LOCKED",
+    "hash_matches": 2,
+    "holdout": "LOCKED",
+    "old_writer_retirement": "UNVERIFIED",
+    "status": "LAB_STORE_IMPORTED_LOCKED"
+  }
+}

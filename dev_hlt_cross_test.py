@@ -144,7 +144,18 @@ class CrossRepositoryTests(unittest.TestCase):
         cancel=threading.Event()
         lab=host.LocalCycleHost(f.root,f.s,key=key,pairing_id=pairid,session_id=sid,now=now,
             pairing_valid=lambda:True,execution_allowed=lambda _:f.allow,context_allowed=lambda _:f.allow,
-            execution_lock=f.lock,cancel=cancel,app_version="0.8.50")
+            execution_lock=f.lock,cancel=cancel,app_version="0.8.61" if os.environ.get("CHAPPY_JI01")=="1" else "0.8.50")
+        ji01=os.environ.get("CHAPPY_JI01")=="1"
+        if ji01:
+            import runner_research_store as lab_store
+            import test_runner_migration_preflight as migration
+            source=migration.PreflightTests("test_lab_owned_store_direct_pair_no_intermediate")
+            source.setUp();self.addCleanup(source.doCleanups)
+            outputs,data=source.output_pair()
+            db_path=f.root/"research_store.sqlite"
+            baseline=lab_store.import_pair(source.path,outputs,db_path,approved=True,approved_artifacts=list(data))
+            storage_binding=lab_store.store_binding(db_path)
+            lab.bind_lab_storage(db_path,storage_allowed=lambda:f.allow,expected_binding=storage_binding)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
         server=lab.listener(port)
@@ -242,6 +253,51 @@ class CrossRepositoryTests(unittest.TestCase):
         # A duplicate submit cannot create a new run or a new model attempt.
         with self.assertRaises(ValueError):service.submit()
         self.assertEqual(len(calls),8)
+        if ji01:
+            # Compare full signed receipt, not the smaller display projection.
+            import contextlib,sqlite3,subprocess
+            ticks=store.read()["hlt_sessions"][sid]["ticks"]
+            terminal=ticks[-1]["result"]
+            self.assertEqual(terminal["completed_cycles"],2)
+            self.assertEqual(lab.lab_storage_state,"SAVED")
+            with contextlib.closing(sqlite3.connect(db_path.as_uri()+"?mode=ro",uri=True)) as db:
+                saved_rows=db.execute("SELECT session_id,raw FROM lab_terminals").fetchall()
+            self.assertEqual([(x,json.loads(y)) for x,y in saved_rows],[(sid,terminal)])
+            self.assertEqual(lab_store.inspect_store(db_path,verify_artifacts=True),baseline)
+            self.assertEqual(lab_store.store_binding(db_path),storage_binding)
+            child="""import json,sqlite3,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import runner_research_store as store
+path=Path(sys.argv[2]).resolve()
+store.inspect_store(path,verify_artifacts=True)
+with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True) as db:
+    print(json.dumps([(sid,json.loads(raw)) for sid,raw in db.execute('SELECT session_id,raw FROM lab_terminals')],sort_keys=True))
+"""
+            reopened=json.loads(subprocess.check_output([sys.executable,"-c",child,str(root/"operations"),str(db_path)],
+                                                        text=True,timeout=30))
+            self.assertEqual(reopened,[[sid,terminal]])
+            committed=db_path.read_bytes()
+            peer_before=lj.status(f.root,pairid,sid)
+            restored=host.LocalCycleHost(f.root,f.s,key=key,pairing_id=pairid,session_id=sid,now=now,
+                pairing_valid=lambda:True,execution_allowed=lambda _:f.allow,context_allowed=lambda _:f.allow,
+                execution_lock=f.lock,cancel=threading.Event(),app_version="0.8.61")
+            restored.bind_lab_storage(db_path,storage_allowed=lambda:f.allow,expected_binding=storage_binding)
+            self.assertEqual(restored.recover_lab_terminal(),"SAVED")
+            self.assertEqual(db_path.read_bytes(),committed)
+            self.assertEqual(lj.status(f.root,pairid,sid),peer_before)
+            self.assertEqual(f.computations,1)
+            self.assertEqual(len(calls),8)
+            self.assertEqual(store.read(),before)
+            f.allow=False
+            self.assertEqual(restored.recover_lab_terminal(),"NEEDS_REVIEW")
+            self.assertEqual(db_path.read_bytes(),committed)
+            self.assertEqual(lj.status(f.root,pairid,sid),peer_before)
+            print("JI01_CROSS_TERMINAL",json.dumps({"cycles":2,"ticks":18,"mock_decisions":8,
+                "computations":1,"typed_facts":7,"lab_terminal_rows":1,
+                "terminal_digest":digest(terminal),"fresh_process_readback":"MATCH",
+                "same_grant_recovery":"IDEMPOTENT","inactive_authority_recovery":"REFUSED",
+                "baseline":"UNCHANGED","real_ai":0},sort_keys=True),flush=True)
 
 
     def test_new_trial_after_uncertain_revoked_legacy_preserves_both_histories(self):

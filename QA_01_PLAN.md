@@ -1,4 +1,4 @@
-# QA-01 — Hub / Trading Lab 共同品質監査・改善計画 Rev.3
+# QA-01 — Hub / Trading Lab 共同品質監査・改善計画 Rev.4
 2026-11-30 JST / AUDIT_IN_PROGRESS。ユーザーの継続指示により監査開始。Hub主担当、Lab独立担当。共同窓口 Issue #10。唯一の計画正本は本書。変更時はrevision・理由・証拠を記録。
 ## 目的と境界
 UIを後工程扱いせず、AI/人間の操作性、状態の正確さ、安全性、証拠取得、資源効率を品質要件に含める。固定開始点 Hub Rev35 9ba41e3289b4af2d1ea65cfb41e0f1167bd99f47（payload 16118aec38e9d61330443b411c04a4ce417f1b38）、Lab v0.8.61 0ca14075bb3c1c818d6d17c1b8190429a72624df、Lab管理9f5349c2e2337413264938cee3688975140c2e54。JI-01 Rev3 J0–4 PASS、J5 FAIL_SAFE_STOP/J6 RECORDED_FAIL、旧許可終了。実機報告 JI_01_INSTALLED_RESULT_20261130.md と Issue10 comment7279624993 を再利用。
@@ -38,3 +38,6 @@ Q1は列挙した14項目の有限監査、各担当は根拠path/line・再現�
 Hub静的監査8/8完了。詳細 QA_01_HUB_AUDIT.md。H03/H07の競合・保存境界は未再現候補、既存安全制御あり。新実行/CI/本体変更なし。Q1L報告後Q2で範囲確定。
 ## Rev.3 — Q2 fixed / Q3A start
 Lab Q1L complete static per Issue10 comment7279955074. 14/14 audit items covered. Q2 fixed in QA_01_IMPLEMENTATION_SCOPE.md: parallel H-A/L-A P0, L04 capacity elevated, Q3B separate bounded evidence/AI contracts after Q3A review. Distinguish synthetic footer vs packaged GUI. No new reproductions yet. JI-01 FAIL unchanged.
+
+## Rev.4 — Q3A candidate CI PASS / Q3B evidence start
+Hub PR37 exact cd7c0bfe9fdb48eefd40ec6358fa852ea7136310 tree42dbe2c640d6dff8005543feb9516ed6de5c7f64 HLT46431311305/Update46431320065 PASS。署名済み監査branch内merge d2de982ced2175a539394acb26be6313fa116103 同一tree確認。正式配信ではない。Lab PR93 exact d7adb6681eec327379f8f2da3adec73b3e4b6eb5 tree5c6c64b0d3d9c76db4d1040365f114c122775615 CI46432775898 Windows/Linux SUCCESS独立確認。Q3A候補CI評価PASS、実機未確認。Lab担当の正式候補状態・mergeはLab自身の管理。Q3B evidence sliceを開始。Hubは既存暗号化Store/ledgerを再利用した選択可能なローカル確定証拠、公開用固定allowlistと別承認・固定新規先・readback。Labは既存DB/journalのローカル証拠選択/保存・固定状態集計、外部投稿はHub担当。ローカル証拠を先に検証し、公開経路は別差分。H06は別限定候補。新AI/新grant/市場/2026/PR47/lease/cutover/私有公開なし。Q4/Q5未着手。

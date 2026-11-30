@@ -14,6 +14,148 @@ from app.foundation_store import Store
 ROOT=Path(__file__).resolve().parent
 
 class DesktopIntegrationTests(unittest.TestCase):
+
+    def test_qa01_current_summary_does_not_hide_active_behind_history(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        data={'hlt_project_bindings':{'a':dict(run_id='r',issued=100,deadline=300,revoked=False),
+            'b':dict(run_id='old',issued=10,deadline=50,revoked=True)},
+            'runs':{'r':{'state':'running'},'old':{'state':'completed','hlt_terminal':{'state':'COMPLETE'}}}}
+        owner=NS(store=NS(read=lambda:data),scheduler=NS(jobs={'r':object()}))
+        link=DesktopLink(owner,h)
+        with patch('app.hlt_desktop.time.time',return_value=200):
+            rows=link.snapshot()
+            summary=link.current_summary(rows)
+            self.assertIn('running',summary)
+            self.assertEqual(summary,link.current_summary(list(reversed(rows))))
+            self.assertEqual(rows[1]['authority'],'REVOKED')
+            self.assertEqual(rows[1]['terminal'],'COMPLETE')
+            link.blocked['b']='fixture review'
+            self.assertEqual(link.snapshot()[1]['authority'],'REVOKED')
+
+    def test_qa01_diagnostic_allowlist_does_not_echo_secret(self):
+        from app.hlt_desktop import setup_diagnostic
+        self.assertIn('HLT_GPT_MODEL',setup_diagnostic('HLT_GPT_MODEL: SECRET_CANARY'))
+        self.assertNotIn('SECRET_CANARY',setup_diagnostic('HLT_GPT_MODEL: SECRET_CANARY'))
+        self.assertEqual(setup_diagnostic('PRIVATE_PATH_SECRET'),setup_diagnostic('HLT_LOCAL_ERROR'))
+        self.assertIn('HLT_TRANSPORT_UNCERTAIN',setup_diagnostic('HLT_TRANSPORT_UNCERTAIN'))
+
+    def test_qa01_actual_settings_geometry_and_read_only_diagnosis(self):
+        import tkinter as tk
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        from app.hlt_desktop import DesktopLink
+        try:root=tk.Tk()
+        except tk.TclError:
+            if os.environ.get('CHAPPY_QA01_TK'):raise
+            self.skipTest('Tk display unavailable; dedicated geometry CI required')
+        root.withdraw()
+        data={'projects':{'p':{'root':'fixture','name':'人工テスト'}},'hlt_project_bindings':{},'runs':{}}
+        owner=NS(root=root,store=NS(read=lambda:deepcopy(data)),scheduler=NS(jobs={},updating=False),
+            busy=False,lab_open=False,catalog=[{'slug':'gpt-fixture'}],model=NS(current=lambda:0),
+            dsmodel=NS(get=lambda:'deepseek-flash'),deepseek_key='fixture')
+        link=DesktopLink(owner,h)
+        try:
+            for count in (0,1,5,16):
+                data['hlt_project_bindings']={str(i):dict(run_id=str(i),revoked=True,issued=10,deadline=20)
+                    for i in range(count)}
+                before=deepcopy(data)
+                link.settings()
+                for size in ('640x480','1000x600','640x480'):
+                    link.window.geometry(size);root.update()
+                    self.assertEqual(len(link.settings_controls),5)
+                    bottom=link.window.winfo_rooty()+link.window.winfo_height()
+                    right=link.window.winfo_rootx()+link.window.winfo_width()
+                    for widget in link.settings_controls:
+                        self.assertTrue(widget.winfo_ismapped())
+                        self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(),bottom)
+                        self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),right)
+                        self.assertGreaterEqual(widget.winfo_rooty(),link.window.winfo_rooty())
+                        self.assertGreaterEqual(widget.winfo_rootx(),link.window.winfo_rootx())
+                    link.settings_controls[3].invoke()
+                self.assertEqual(data,before)
+                link.settings_controls[4].invoke()
+        finally:root.destroy()
+
+
+    def test_qa01_pending_setup_is_invalidated_by_stop_close_and_context_change(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        data={'projects':{'p':{'root':'root-a'}}}
+        owner=NS(store=NS(read=lambda:data),scheduler=NS(jobs={},updating=False),
+            busy=False,lab_open=False,catalog=[{'slug':'gpt-fixture'}],
+            model=NS(current=lambda:0),dsmodel=NS(get=lambda:'deepseek-flash'))
+        link=DesktopLink(owner,h)
+        roles={'PLAN':{'provider':'GPT','model':'gpt-fixture'}}
+        with patch.object(link,'_identity',return_value={'GPT':'fixture'}):
+            generation=link.begin_setup()
+            self.assertTrue(link.busy())
+            self.assertEqual(link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'}),owner.catalog)
+            owner.busy=True
+            with self.assertRaisesRegex(h.HLTError,'HLT_BUSY'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            owner.busy=False
+            data['projects']['p']['root']='root-b'
+            with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            data['projects']['p']['root']='root-a'
+            link.stop_all()
+            self.assertFalse(link.setup_current(generation))
+            with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            newer=link.begin_setup()
+            link.finish_setup(generation)
+            self.assertTrue(link.setup_current(newer))
+            link.shutdown()
+            self.assertFalse(link.setup_current(newer))
+            self.assertFalse(link.busy())
+
+    def test_qa01_probe_completion_defers_while_other_operation_busy(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        owner=NS(store=NS(read=lambda:{}),scheduler=NS(updating=False,jobs={}),busy=True,lab_open=False)
+        link=DesktopLink(owner,h);submitted=[]
+        link.runs['fixture']=NS(submit=lambda:submitted.append(1))
+        link.probes['fixture']=object()
+        link.results.put(('probe','fixture',{'authorized':True,'state':'WAITING'}))
+        link.poll()
+        self.assertEqual(submitted,[])
+        self.assertIn('fixture',link.next_probe)
+        self.assertNotIn('fixture',link.attempted)
+
+    def test_qa01_binding_catalog_atomic_and_expected_root(self):
+        from copy import deepcopy
+        class AtomicFixture:
+            def __init__(self):
+                self.state={'projects':{'p':{'root':'root-a'}}};self.changes=0;self.fail=False
+            def read(self):return deepcopy(self.state)
+            def change(self,action):
+                self.changes+=1
+                value=deepcopy(self.state);result=action(value)
+                if self.fail:raise OSError('fixture write failure')
+                self.state=value;return result
+        store=AtomicFixture()
+        pairing=h.Pairing(12345,'a'*32,'b'*32,b'c'*32,'Chappy-Trading-Lab')
+        roles={stage:dict(provider='GPT',model='gpt-fixture') for stage in h.STAGES}
+        def provision(root='root-a'):
+            return h.SavedProjectBinding.provision(store,'p',pairing,issued=100,deadline=200,
+                max_ticks=40,max_decisions=10,tokens=30000,roles=roles,approved=True,
+                provider_identity={'GPT':'a'*64},catalog=[{'slug':'gpt-fixture'}],expected_root=root)
+        before=store.read()
+        with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):provision('root-b')
+        self.assertEqual(store.read(),before)
+        store.fail=True
+        with self.assertRaises(OSError):provision()
+        self.assertEqual(store.read(),before)
+        store.fail=False
+        count=store.changes
+        provision()
+        self.assertEqual(store.changes,count+1)
+        self.assertIn(pairing.session_id,store.state['hlt_project_bindings'])
+        self.assertEqual(store.state['hlt_catalogs'][pairing.session_id],[{'slug':'gpt-fixture'}])
+
     def test_idle_poll_reads_once_per_second_even_with_four_historical_trials(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace

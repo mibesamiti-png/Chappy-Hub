@@ -920,7 +920,7 @@ class SavedProjectBinding:
         return digest({k:v for k,v in r.items() if k not in ("revoked","run_id")})
 
     @classmethod
-    def provision(cls,store,project,pairing,*,issued,deadline,max_ticks,max_decisions,tokens,roles,approved,provider_identity=None):
+    def provision(cls,store,project,pairing,*,issued,deadline,max_ticks,max_decisions,tokens,roles,approved,provider_identity=None,catalog=None,expected_root=None):
         require(approved is True and integer(issued,1,2**63-1) and integer(deadline,issued+1,issued+1800)
             and integer(max_ticks,1,40) and integer(max_decisions,1,10) and integer(tokens,1,100000)
             and keys(roles,STAGES),"HLT_SETUP")
@@ -939,10 +939,16 @@ class SavedProjectBinding:
         def action(s):
             project_row=s.get("projects",{}).get(project)
             require(type(project_row) is dict and type(project_row.get("root")) is str and bool(project_row["root"]),"HLT_PROJECT_MISSING")
+            require(expected_root is None or project_row["root"]==expected_root,"HLT_SETUP_STALE")
             cfg["project_root_sha256"]=digest(project_row["root"])
             rows=s.setdefault("hlt_project_bindings",{})
             require(pairing.session_id not in rows and len(rows)<16
                 and not any(x["project"]==project and not x["revoked"] and issued<x["deadline"] for x in rows.values()),"HLT_SETUP_ALREADY_BOUND")
+            if catalog is not None:
+                require(type(catalog) is list and all(type(x) is dict for x in catalog),"HLT_GPT_CATALOG")
+                require(all(any(x.get("slug")==role["model"] for x in catalog)
+                    for role in roles.values() if role["provider"]=="GPT"),"HLT_GPT_MODEL")
+                s.setdefault("hlt_catalogs",{})[pairing.session_id]=list(catalog)
             rows[pairing.session_id]=cfg
         store.change(action)
         return cls(store,project,pairing.session_id)

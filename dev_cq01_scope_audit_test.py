@@ -112,3 +112,127 @@ class CQ01ScopeAudit(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"PLAN_TEXT"):
                 old.scope["plan_validate"](json.dumps(v),q["request"]["context"]["record"])
         finally:f.doCleanups()
+
+
+    def test_chained_hub_context_capacity(self):
+        """Candidate-only full chain. No provider, RPC journal, or product changes."""
+        import inspect
+        import textwrap
+        from app import hlt_local as hub
+        sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
+        import cq01_capacity_candidates as audit
+        import test_runner_zip_synthetic_cycles as fixture
+        import runner_synthetic_cycles as cycles
+        import runner_hlt_wire as wire
+
+        # Isolate only candidate text limits; all other semantic checks remain.
+        def candidate_validator(limit, cap):
+            class Limits(ast.NodeTransformer):
+                def visit_Constant(self,node):
+                    if type(node.value) is int and node.value in (300,4096,8192):
+                        return ast.copy_location(ast.Constant(limit if node.value==300 else 65536),node)
+                    return node
+            env=dict(vars(hub))
+            node=ast.parse(textwrap.dedent(inspect.getsource(hub.validate_acceptance_payload)))
+            exec(compile(ast.fix_missing_locations(Limits().visit(node)),"<cq01-only>","exec"),env)
+            check=env["validate_acceptance_payload"]
+            def validate(payload,template,q):
+                if len(wire.canonical(payload))>cap:
+                    raise ValueError("CQ_STAGE_BYTES")
+                check(payload,template,q)
+            return validate
+
+        cases=[("B1000","ascii",1000),("B1000","jp",1000),
+               ("C32K","ascii",600),("C32K","jp",600),
+               ("C32K","supplementary",1000),("C32K","escaped",1000)]
+        reports=[]
+        for profile,alphabet,n in cases:
+            with self.subTest(profile=profile,alphabet=alphabet):
+                f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+                f.setUp()
+                try:
+                    limit,cap=audit.PROFILES[profile]
+                    f.s=audit.experiment_scope(limit,cap)
+                    original=f.s["pilot_compare"]
+                    def compute():
+                        f.computations+=1
+                        return original()
+                    f.s["pilot_compare"]=compute
+                    def once(path,value):
+                        raw=json.dumps(value,sort_keys=True,ensure_ascii=True,allow_nan=False).encode()
+                        if len(raw)>65536:raise ValueError("CQ_RECORD_BYTES")
+                        with path.open("xb") as stream:
+                            stream.write(raw);stream.flush();os.fsync(stream.fileno())
+                    def read(path):
+                        with path.open("rb") as stream:raw=stream.read(65537)
+                        if len(raw)>65536:raise ValueError("CQ_RECORD_BYTES")
+                        return json.loads(raw)
+                    validate=candidate_validator(limit,cap)
+                    steps=[];status="INCOMPLETE";seq=0
+                    with patch.object(cycles,"_once",side_effect=once),patch.object(cycles,"_read",side_effect=read):
+                        for _ in range(40):
+                            out=f.run_tick();seq+=1
+                            if out["state"] in ("STOPPED","COMPLETE"):
+                                self.assertEqual(out["completed_cycles"],2)
+                                self.assertEqual(out["reason"],"EVALUATOR_STOP")
+                                self.assertEqual(f.computations,1)
+                                before={p:p.read_bytes() for p in f.root.rglob("*.json")}
+                                self.assertEqual(f.run_tick(),out)
+                                self.assertEqual(before,{p:p.read_bytes() for p in before})
+                                status="COMPLETE";break
+                            if out["state"]!="NEED_DECISION":continue
+                            q=out["request"];stage=q["stage"];cycle=q["cycle"]
+                            answer=f.answer(out);p=answer["payload"]
+                            for obj,k in audit.fields(p,stage):
+                                # Stage/cycle/field markers preserve distinct questions and revision changes.
+                                marker="%s:%s:%s:"%(cycle,stage,k)
+                                obj[k]=marker+audit.sample(audit.ALPHABETS[alphabet],n-len(marker))
+                            if stage=="PLAN" and cycle==2:
+                                prior=q["context"]["previous"]["response"]
+                                for k in ("question","method","expected_evidence","stop_condition"):
+                                    p[k]=prior["next_"+k]
+                            t=hub.trading_lab_template(q)
+                            prompt=hub.acceptance_prompt(q,t,typed_analysis=(stage=="ANALYSIS"))
+                            model=hub.model_response_template(t,q)
+                            if stage=="PLAN" and cycle==2:
+                                self.assertEqual(hub.assemble_provider_payload(
+                                    {"kind":"proposal","novelty":p["novelty"]},t,q),p)
+                            row=dict(cycle=cycle,stage=stage,context_bytes=len(wire.canonical(q["context"])),
+                                prompt_chars=len(prompt),prompt_utf8_bytes=len(prompt.encode("utf-8")),
+                                payload_bytes=len(wire.canonical(p)),
+                                model_template_bytes=len(wire.canonical(model)),
+                                signed_request_bytes=len(wire.canonical(dict(audit.request(seq,answer),mac="c"*64))),
+                                signed_response_bytes=len(wire.canonical(dict(v=1,kind="response",
+                                    pairing_id="a"*32,session_id="e"*32,request_id="b"*32,
+                                    request_sha256="c"*64,op="tick",seq=seq,body=out,mac="d"*64))))
+                            steps.append(row)
+                            before={x:x.read_bytes() for x in f.root.rglob("*.json")}
+                            # Preflight candidate; current prompt cap measured separately,
+                            # not silently widened or treated as a negotiated limit.
+                            try:
+                                hub.validate_provider_payload(p,t)
+                                validate(p,t,q)
+                                if row["signed_request_bytes"]>wire.LIMIT:
+                                    raise ValueError("CQ_WIRE_BYTES")
+                                if row["signed_response_bytes"]>wire.LIMIT:
+                                    raise ValueError("CQ_CONTEXT_WIRE_BYTES")
+                            except (ValueError,hub.HLTError) as exc:
+                                status="PREFLIGHT_REJECTED";row["reason"]=str(exc)
+                                self.assertEqual(before,{x:x.read_bytes() for x in f.root.rglob("*.json")})
+                                break
+                            self.assertEqual(f.run_tick(answer)["state"],"SAVED")
+                            target=f.root/("synthetic_cycle_%02d"%cycle)/(stage.lower()+".local.json")
+                            saved=read(target)["value"]
+                            self.assertEqual(saved.get("response",saved),p)
+                            row["saved_bytes"]=target.stat().st_size
+                        else:self.fail("finite chain did not stop")
+                    self.assertNotEqual(status,"INCOMPLETE")
+                    if alphabet=="ascii":
+                        self.assertEqual(status,"COMPLETE")
+                        self.assertEqual(len(steps),8)
+                    reports.append(dict(profile=profile,alphabet=alphabet,length=n,status=status,
+                        computations=f.computations,steps=steps))
+                    print("CQ01_CHAIN_HUB "+json.dumps(reports[-1],sort_keys=True),flush=True)
+                finally:f.doCleanups()
+        self.assertEqual(len(reports),len(cases))
+        self.assertTrue(any(r["status"]=="PREFLIGHT_REJECTED" for r in reports))

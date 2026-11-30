@@ -254,3 +254,92 @@ class CQ01ScopeAudit(unittest.TestCase):
                 finally:f.doCleanups()
         self.assertEqual(len(reports),len(cases))
         self.assertTrue(any(r["status"]=="PREFLIGHT_REJECTED" for r in reports))
+
+
+class CQ01BudgetAudit(unittest.TestCase):
+    """Artificial reservation model; not production authorization or token estimation."""
+    def test_existing_accounting_and_candidate_reservation(self):
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_runtime import Runtime, Budget, Control
+        from app.siwc_protocol import text_request
+        from app.deepseek_provider import request_body
+        # Actual existing runtime: last request may cross the configured limit.
+        store=Store(Vault())
+        rt=Runtime(store,"fixture","project",Budget(tokens=100),Control())
+        rt.before_request()
+        rt.on_response({"usage":{"input_tokens":90,"output_tokens":5}})
+        rt.before_request()
+        rt.on_response({"usage":{"input_tokens":10,"output_tokens":10}})
+        self.assertEqual(rt.data["input_tokens"]+rt.data["output_tokens"],115)
+        gpt=text_request("fixture",[{"role":"user","content":"test"}],[{"slug":"fixture"}])
+        deepseek=request_body([],"test","deepseek-flash",max_output=4096)
+        self.assertNotIn("max_output_tokens",gpt)
+        self.assertEqual(deepseek["max_output_tokens"],4096)
+
+        # Prototype using existing transaction interface and a synthetic namespace.
+        # 'input_bound' must be an independently established upper bound; bytes,
+        # guessed token ratios and a model name are NOT such evidence.
+        vault=Vault()
+        ledger=Store(vault)
+        ledger.change(lambda s:s.update(cq_fixture={"rows":{},"blocked":False}))
+        def reserve(store,ident,project,run,input_bound,output_bound):
+            if any(type(v) is not int or v<=0 for v in (input_bound,output_bound)):
+                raise ValueError("UNPROVEN_BOUND")
+            total=input_bound+output_bound
+            def transaction(s):
+                state=s["cq_fixture"];rows=state["rows"]
+                if state["blocked"] or ident in rows:raise ValueError("BLOCKED_OR_REPLAY")
+                def charge(row):
+                    return row["actual"] if row["state"]=="SETTLED" else row["reserved"]
+                for cap,select in ((100,lambda r:r["run"]==run),
+                                   (150,lambda r:r["project"]==project),
+                                   (180,lambda r:True)):
+                    if sum(charge(r) for r in rows.values() if select(r))+total>cap:
+                        raise ValueError("INSUFFICIENT_BUDGET")
+                rows[ident]=dict(project=project,run=run,reserved=total,
+                    input_bound=input_bound,output_bound=output_bound,state="PENDING")
+            store.change(transaction)
+        def settle(store,ident,usage):
+            def transaction(s):
+                state=s["cq_fixture"];row=state["rows"][ident]
+                if row["state"]!="PENDING":raise ValueError("NO_PENDING")
+                if not isinstance(usage,dict) or any(type(usage.get(k)) is not int or usage[k]<0
+                    for k in ("input_tokens","output_tokens")):
+                    row["state"]="UNKNOWN";state["blocked"]=True;return "UNKNOWN"
+                i,o=usage["input_tokens"],usage["output_tokens"]
+                row["actual"]=i+o
+                row["state"]="SETTLED"
+                if i>row["input_bound"] or o>row["output_bound"]:
+                    state["blocked"]=True;return "BOUND_VIOLATION"
+                return "SETTLED"
+            return store.change(transaction)
+        def denied(ident,project,run,i,o,reason):
+            before=ledger.read()
+            with self.assertRaisesRegex(ValueError,reason):reserve(ledger,ident,project,run,i,o)
+            self.assertEqual(before,ledger.read())
+        denied("unknown","p","a",None,40,"UNPROVEN_BOUND")
+        denied("gpt","p","a",40,None,"UNPROVEN_BOUND")
+        reserve(ledger,"a","p","a",30,40)
+        denied("a","p","a",1,1,"BLOCKED_OR_REPLAY")
+        denied("b","p","a",20,20,"INSUFFICIENT_BUDGET")
+        reserve(ledger,"b","p","b",40,40)
+        denied("c","p","c",1,1,"INSUFFICIENT_BUDGET")
+        denied("d","q","d",20,20,"INSUFFICIENT_BUDGET")
+        reopened=Store(vault)
+        self.assertEqual(reopened.read(),ledger.read())
+        self.assertEqual(settle(reopened,"a",{"input_tokens":20,"output_tokens":20}),"SETTLED")
+        reserve(ledger,"c","p","a",10,20)
+        self.assertEqual(settle(ledger,"c",None),"UNKNOWN")
+        denied("e","q","e",1,1,"BLOCKED_OR_REPLAY")
+        self.assertEqual(Store(vault).read()["cq_fixture"]["rows"]["c"]["reserved"],30)
+        # An over-bound response must be recorded, not silently capped or retried.
+        separate=Store(Vault())
+        separate.change(lambda s:s.update(cq_fixture={"rows":{},"blocked":False}))
+        reserve(separate,"x","p","a",20,20)
+        self.assertEqual(settle(separate,"x",{"input_tokens":21,"output_tokens":20}),"BOUND_VIOLATION")
+        self.assertEqual(separate.read()["cq_fixture"]["rows"]["x"]["actual"],41)
+        self.assertTrue(separate.read()["cq_fixture"]["blocked"])
+        print("CQ01_BUDGET "+json.dumps(dict(old_limit=100,old_measured=115,
+            gpt_output_bound="UNPROVEN",deepseek_requested_output_cap=4096,
+            prototype="PASS",actual_tokenizer="UNVERIFIED",real_ai=0),sort_keys=True),flush=True)

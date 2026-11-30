@@ -15,6 +15,80 @@ ROOT=Path(__file__).resolve().parent
 
 class DesktopIntegrationTests(unittest.TestCase):
 
+    def test_qa01_local_evidence_capture_immutable_restart_and_partial(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        class Fixture:
+            def __init__(self):
+                self.data={'hlt_project_bindings':{'s':{'run_id':'r','revoked':True,'key':'SECRET_KEY'}},
+                    'runs':{'r':{'state':'needs_review','requests':1,'input_tokens':5,'output_tokens':2,
+                        'usage_missing':0,'hlt_provider_attempts':[]}},
+                    'hlt_sessions':{'s':{'ticks':[{'seq':1,'request_sha256':'a','result':None}]}}}
+                self.writes=0
+            def read(self):return deepcopy(self.data)
+            def change(self,action):
+                fresh=deepcopy(self.data);out=action(fresh);self.data=fresh;self.writes+=1;return deepcopy(out)
+        store=Fixture();owner=NS(store=store,scheduler=NS(jobs={},updating=False))
+        link=DesktopLink(owner,h)
+        before=store.read();link.auto_capture_evidence(before)
+        self.assertEqual(store.writes,1)
+        rec=link.verified_evidence(store.read(),'s')
+        self.assertEqual(rec['payload']['outcome'],'STOPPED_OR_PARTIAL')
+        self.assertEqual(rec['payload']['lab_db_save'],'UNVERIFIED')
+        self.assertNotIn('SECRET_KEY',json.dumps(rec))
+        self.assertFalse(rec['payload']['evidence']['provider_usage']['runtime_ledger_reconciled'])
+        self.assertEqual({k:v for k,v in store.data.items() if k!='hlt_evidence_snapshots'},before)
+        fresh=DesktopLink(owner,h)
+        self.assertEqual(fresh.capture_evidence('s'),rec)
+        self.assertEqual(store.writes,1)
+        store.data['runs']['r']['error']='changed after capture'
+        self.assertIn('変化',fresh.evidence_status(store.read(),'s'))
+        self.assertEqual(fresh.capture_evidence('s'),rec)
+        store.data['hlt_evidence_snapshots']['s']['payload']['outcome']='FORGED'
+        with self.assertRaisesRegex(h.HLTError,'HLT_EVIDENCE_CHANGED'):fresh.capture_evidence('s')
+        self.assertIn('NEEDS_REVIEW',fresh.evidence_status(store.read(),'s'))
+
+    def test_qa01_evidence_save_failure_no_automatic_repeat_and_stale_rejection(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        state={'hlt_project_bindings':{'s':{'run_id':'r','revoked':True}},
+            'runs':{'r':{'state':'stopped'}},'hlt_sessions':{'s':{'ticks':[]}}}
+        calls=[]
+        def fail(action):calls.append(1);raise OSError('fixture write failure')
+        owner=NS(store=NS(read=lambda:deepcopy(state),change=fail),scheduler=NS(jobs={},updating=False))
+        link=DesktopLink(owner,h)
+        link.auto_capture_evidence(state);link.auto_capture_evidence(state)
+        self.assertEqual(len(calls),1)
+        self.assertIn('NEEDS_REVIEW',link.evidence_status(state,'s'))
+        self.assertNotIn('hlt_evidence_snapshots',state)
+        def stale(action):
+            fresh=deepcopy(state);fresh['runs']['r']['requests']=1
+            return action(fresh)
+        owner.store.change=stale
+        with self.assertRaisesRegex(h.HLTError,'HLT_EVIDENCE_STALE'):link.capture_evidence('s')
+        owner.scheduler.jobs['r']=object()
+        with self.assertRaisesRegex(h.HLTError,'HLT_EVIDENCE_NOT_FINAL'):link.capture_evidence('s')
+        self.assertNotIn('hlt_evidence_snapshots',state)
+
+    def test_qa01_evidence_complete_receipt_not_db_success(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        state={'hlt_project_bindings':{'s':{'run_id':'r','revoked':False}},
+            'runs':{'r':{'state':'completed','hlt_terminal':{'state':'COMPLETE'},
+                'hlt_memory_capture':{'status':'CAPTURED','count':7}}},
+            'hlt_sessions':{'s':{'ticks':[{'seq':1,'result':{'state':'COMPLETE'}}]}}}
+        def change(action):return action(state)
+        owner=NS(store=NS(read=lambda:deepcopy(state),change=change),scheduler=NS(jobs={},updating=False))
+        link=DesktopLink(owner,h)
+        record=link.capture_evidence('s')['payload']
+        self.assertEqual(record['outcome'],'COMPLETE_RECEIPT_RECORDED')
+        self.assertEqual(record['lab_db_save'],'UNVERIFIED')
+        self.assertEqual(record['evidence']['runtime']['hlt_memory_capture']['count'],7)
+
+
     def test_qa01_current_summary_does_not_hide_active_behind_history(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace as NS

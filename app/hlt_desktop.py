@@ -140,6 +140,7 @@ class DesktopLink:
         self.pending_setup=None
         self.setup_worker=None
         self.stop_notice=None
+        self.evidence_failures=set()
 
 
     def busy(self):
@@ -210,44 +211,162 @@ class DesktopLink:
                 reason=run.get('error') or (last or {}).get('reason'),remote_stop=stop.get('state','未要求')))
         return rows
 
-    def evidence(self):
-        """Read only this synthetic link's saved facts; exclude all auth/config."""
-        state=self.o.store.read();out=[]
-        ledger_rows={}
+    def evidence_source(self,state,sid):
+        """Single Store snapshot; local only, deliberately excludes credentials/config."""
+        cfg=state['hlt_project_bindings'][sid]
+        run=state.get('runs',{}).get(cfg.get('run_id'),{})
+        journal=state.get('hlt_sessions',{}).get(sid,{})
+        decisions=state.get('hlt_decisions',{}).get(sid,{})
+        ticks=journal.get('ticks',[])
+        return dict(scope=self.hlt.SCOPE,session=sid,deadline=cfg.get('deadline'),revoked=cfg.get('revoked'),
+            runtime={k:run.get(k) for k in ('state','phase','error','requests','input_tokens',
+                'output_tokens','usage_missing','hlt_provider_attempts','hlt_terminal','hlt_memory_capture')},
+            mutation_intents=len(ticks),mutation_receipts=sum(t.get('result') is not None for t in ticks),
+            authenticated_http_requests=None,
+            fixed_computation_receipts=sum((t.get('result') or {}).get('stage')=='FIXED_COMPUTATION' for t in ticks),
+            ticks=[{k:t.get(k) for k in ('seq','request_sha256','result')} for t in ticks],
+            decisions=[{k:x.get(k) for k in ('cycle','stage','request_sha256','answer','answer_sha256')}
+                for x in decisions.get('decisions',[])],
+            stop={k:state.get('hlt_stop_observations',{}).get(sid,{}).get(k) for k in ('state','reason','at')})
+
+    def evidence_ledger(self):
         try:
             with self.o.ledger_lock:
-                _,ledger_rows=self.o.ledger._rows()
+                _,rows=self.o.ledger._rows()
+                return rows
         except Exception:
-            # Legacy or unreadable ledger: show unavailable, not fabricated zeros.
-            pass
+            return {}
+
+    def evidence(self,session=None):
+        """Live local projection, not an immutable saved snapshot."""
+        state=self.o.store.read();ledger=self.evidence_ledger();out=[]
         for sid,cfg in state.get('hlt_project_bindings',{}).items():
+            if session is not None and sid!=session:continue
+            item=self.evidence_source(state,sid)
             run=state.get('runs',{}).get(cfg.get('run_id'),{})
-            journal=state.get('hlt_sessions',{}).get(sid,{})
-            decisions=state.get('hlt_decisions',{}).get(sid,{})
-            out.append(dict(scope=self.hlt.SCOPE,session=sid,deadline=cfg.get('deadline'),revoked=cfg.get('revoked'),
-                runtime={k:run.get(k) for k in ('state','phase','error','requests','input_tokens',
-                    'output_tokens','usage_missing','hlt_provider_attempts','hlt_terminal')},
-                provider_usage=session_usage(run,ledger_rows),
-                mutation_intents=len(journal.get('ticks',[])),
-                mutation_receipts=sum(t.get('result') is not None for t in journal.get('ticks',[])),
-                authenticated_http_requests=None, # peer journal, not Hub tick count
-                fixed_computation_receipts=sum((t.get('result') or {}).get('stage')=='FIXED_COMPUTATION' for t in journal.get('ticks',[])),
-                ticks=[{k:t.get(k) for k in ('seq','request_sha256','result')} for t in journal.get('ticks',[])],
-                decisions=[{k:d.get(k) for k in ('cycle','stage','request_sha256','answer','answer_sha256')}
-                    for d in decisions.get('decisions',[])],
-                stop={k:state.get('hlt_stop_observations',{}).get(sid,{}).get(k) for k in ('state','reason','at')}))
+            item['provider_usage']=session_usage(run,ledger)
+            out.append(item)
         return out
+
+    def evidence_eligible(self,state,sid):
+        cfg=state.get('hlt_project_bindings',{}).get(sid)
+        if not isinstance(cfg,dict):return False
+        run=state.get('runs',{}).get(cfg.get('run_id'),{})
+        # An expired but unrevoked/incomplete session alone is not a terminal result.
+        return bool(run and sid in state.get('hlt_sessions',{})
+            and (cfg.get('revoked') is True or run.get('hlt_terminal'))
+            and run.get('state') in ('completed','stopped','needs_review','budget_reached','interrupted')
+            and cfg.get('run_id') not in getattr(self.o.scheduler,'jobs',{})
+            and sid not in self.probes and not any(t.is_alive() for t in self.stop_threads))
+
+    def verified_evidence(self,state,sid):
+        record=state.get('hlt_evidence_snapshots',{}).get(sid)
+        if record is None:return None
+        h=self.hlt
+        h.require(type(record) is dict and set(record)=={'payload','sha256'}
+            and type(record['payload']) is dict and record['payload'].get('schema')==1
+            and record['payload'].get('classification')=='LOCAL_ONLY'
+            and record['payload'].get('evidence',{}).get('session')==sid
+            and h.digest(record['payload'])==record['sha256'],'HLT_EVIDENCE_CHANGED')
+        return record
+
+    def capture_evidence(self,sid,state=None):
+        """One immutable snapshot of a quiescent terminal/stopped run, no authority or replay."""
+        h=self.hlt;store=self.o.store
+        if state is None:state=store.read()
+        existing=self.verified_evidence(state,sid)
+        if existing is not None:
+            self.evidence_failures.discard(sid)
+            return existing
+        h.require(self.evidence_eligible(state,sid),'HLT_EVIDENCE_NOT_FINAL')
+        source=self.evidence_source(state,sid)
+        cfg=state['hlt_project_bindings'][sid]
+        usage=session_usage(state['runs'][cfg['run_id']],self.evidence_ledger())
+        terminal=source['runtime']['hlt_terminal']
+        # A successful remote receipt is distinct from local run state and DB persistence.
+        exact=bool(isinstance(terminal,dict) and terminal.get('state')=='COMPLETE'
+            and source['ticks'] and source['ticks'][-1]['result'] is not None
+            and source['ticks'][-1]['result'].get('state')=='COMPLETE'
+            and source['mutation_intents']==source['mutation_receipts'])
+        payload=dict(schema=1,classification='LOCAL_ONLY',captured_at=int(time.time()),
+            outcome='COMPLETE_RECEIPT_RECORDED' if exact else 'STOPPED_OR_PARTIAL',
+            lab_db_save='UNVERIFIED',source_sha256=h.digest(source),
+            evidence=dict(source,provider_usage=usage))
+        h.require(len(h.canonical(payload))<=1024*1024,'HLT_EVIDENCE_SIZE')
+        record=dict(payload=payload,sha256=h.digest(payload))
+        def action(fresh):
+            h.require(self.evidence_eligible(fresh,sid),'HLT_EVIDENCE_NOT_FINAL')
+            h.require(h.digest(self.evidence_source(fresh,sid))==payload['source_sha256'],'HLT_EVIDENCE_STALE')
+            rows=fresh.setdefault('hlt_evidence_snapshots',{})
+            old=self.verified_evidence(fresh,sid)
+            if old is not None:return old
+            h.require(len(rows)<16,'HLT_EVIDENCE_LIMIT')
+            rows[sid]=record
+            return record
+        saved=store.change(action)
+        readback=self.verified_evidence(store.read(),sid)
+        h.require(readback==saved,'HLT_EVIDENCE_READBACK')
+        self.evidence_failures.discard(sid)
+        return readback
+
+    def auto_capture_evidence(self,state):
+        # One bounded new capture per regular scan. Never retry a failed write in a loop.
+        if self.closing or self.o.scheduler.updating:return
+        for sid in state.get('hlt_project_bindings',{}):
+            if sid in self.evidence_failures or sid in state.get('hlt_evidence_snapshots',{}):continue
+            if not self.evidence_eligible(state,sid):continue
+            try:self.capture_evidence(sid,state)
+            except Exception:self.evidence_failures.add(sid)
+            break
+
+    def evidence_status(self,state,sid):
+        try:
+            rec=self.verified_evidence(state,sid)
+            if sid in self.evidence_failures:return 'NEEDS_REVIEW / 証拠保存・読戻し要確認'
+            if rec is not None:
+                return ('SAVED / 元記録は保存時点から変化' if
+                    self.hlt.digest(self.evidence_source(state,sid))!=rec['payload']['source_sha256'] else 'SAVED / SHA256照合済み')
+        except Exception:return 'NEEDS_REVIEW / 証拠照合不一致'
+        if sid in self.evidence_failures:return 'NEEDS_REVIEW / 証拠保存失敗'
+        return '未確定 / 実行終了・停止後に保存'
 
     def evidence_window(self):
         import tkinter as tk
         from tkinter import ttk
-        d=tk.Toplevel(self.o.root);d.title('保存済み証拠（ローカル専用）');d.geometry('700x480')
+        d=tk.Toplevel(self.o.root);d.title('保存済み証拠（暗号化ローカル専用）');d.geometry('700x480')
         footer=ttk.Frame(d);footer.pack(side='bottom',fill='x')
         ttk.Button(footer,text='閉じる',command=d.destroy).pack(side='right',padx=6,pady=6)
+        state=self.o.store.read();ids=list(state.get('hlt_project_bindings',{}))
+        chooser=ttk.Combobox(d,values=ids,state='readonly');chooser.pack(fill='x',padx=6,pady=4)
+        if ids:chooser.current(len(ids)-1)
+        info=tk.StringVar(value='実行を選択してください。公開・AI送信なし。')
+        label=ttk.Label(d,textvariable=info,wraplength=650);label.pack(fill='x',padx=6)
         scroll=ttk.Scrollbar(d);scroll.pack(side='right',fill='y')
         text=tk.Text(d,wrap='word',yscrollcommand=scroll.set);text.pack(fill='both',expand=True)
         scroll.configure(command=text.yview)
-        text.insert('1.0',json.dumps(self.evidence(),ensure_ascii=False,indent=2));text.configure(state='disabled')
+        def refresh():
+            try:
+                if not 0<=chooser.current()<len(ids):return
+                sid=ids[chooser.current()]
+                fresh=self.o.store.read()
+                info.set(self.evidence_status(fresh,sid))
+                rec=self.verified_evidence(fresh,sid)
+                value=rec if rec is not None else {'classification':'LOCAL_ONLY_UNFINALIZED','evidence':self.evidence(sid)}
+                text.configure(state='normal');text.delete('1.0','end')
+                text.insert('1.0',json.dumps(value,ensure_ascii=False,indent=2));text.configure(state='disabled')
+            except Exception:
+                info.set('NEEDS_REVIEW / 証拠読み取り失敗')
+                text.configure(state='normal');text.delete('1.0','end');text.configure(state='disabled')
+        def save():
+            if not 0<=chooser.current()<len(ids):return
+            sid=ids[chooser.current()]
+            try:self.capture_evidence(sid)
+            except Exception:self.evidence_failures.add(sid)
+            refresh()
+        ttk.Button(footer,text='証拠を確定・照合',command=save).pack(side='left',padx=6,pady=6)
+        ttk.Button(footer,text='表示更新',command=refresh).pack(side='left',padx=6,pady=6)
+        chooser.bind('<<ComboboxSelected>>',lambda _:refresh())
+        refresh()
 
     def _identity(self,roles):
         return self.hlt.provider_identity(self.o.vault,self.o.deepseek_key,roles)
@@ -327,8 +446,10 @@ class DesktopLink:
                     self.probes[sid]=t;t.start()
                 except Exception:
                     self.blocked[sid]='認証・保存記録を要確認 / 再許可なし'
+        self.auto_capture_evidence(state)
         rows=self.snapshot(state)
         self.status=self.current_summary(rows)
+        if self.evidence_failures:self.status+=' / 証拠保存要確認'
         if self.window is not None and self.window.winfo_exists():
             info=self.describe(rows)
             if self.info.get()!=info:self.info.set(info)

@@ -463,14 +463,16 @@ class DesktopLink:
                 h.require(record is not None and sid not in self.evidence_failures,'HLT_EVIDENCE_NOT_FINAL')
                 path,content=public_report_file(h,record)
                 config=o.hlt_report_config()
+                generation=self.setup_generation
                 # Display the exact bytes and destination before any external request.
                 if not messagebox.askyesno('公開用集計のGitHub保存',
                     '公開リポジトリ: '+PUBLIC_REPORT_TARGET[0]+'/'+PUBLIC_REPORT_TARGET[1]+
-                    '\\nブランチ: '+PUBLIC_REPORT_TARGET[2]+'\\n新規ファイル: '+path+
-                    '\\n以下の公開用集計のみを1回保存します。秘密・生回答・私有証拠は送信しません。\\n\\n'+content,parent=d):return
+                    '\nブランチ: '+PUBLIC_REPORT_TARGET[2]+'\n新規ファイル: '+path+
+                    '\n以下の公開用集計のみを1回保存します。秘密・生回答・私有証拠は送信しません。\n\n'+content,parent=d):return
                 h.require(d.winfo_exists() and not(self.closing or self.busy() or self.active() or o.scheduler.jobs or o.busy or o.lab_open or o.scheduler.updating),'HLT_BUSY')
                 h.require(0<=chooser.current()<len(ids) and ids[chooser.current()]==sid,'HLT_REPORT_SELECTION')
-                h.require(o.hlt_report_config()==config and self.verified_evidence(o.store.read(),sid)==record,'HLT_REPORT_STALE')
+                h.require(self.setup_generation==generation and o.hlt_report_config()==config
+                    and self.verified_evidence(o.store.read(),sid)==record,'HLT_REPORT_STALE')
                 self.report_cancel.clear();results=queue.Queue();info.set('公開用集計を保存・読戻し確認中…')
                 def worker():
                     import asyncio

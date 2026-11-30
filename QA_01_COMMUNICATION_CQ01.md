@@ -27,3 +27,8 @@ Issue #10 comment 7282023017・ユーザー追加指示を反映。CQ1 Hub 180�
 N1 fixture format: schema=1, protocol=CQ01_NEGOTIATION_FIXTURE, role HUB/LAB, nonce(32hex), profiles=[{id,sha256}] (exact known registry, ordered by id)。固定manifestは wire/schema/serializer/semantic checks/refs/text policy/limits/roles を含む。双方のoffer canonical digestと pairing/session/nonceをtranscriptに固定。ロールごとのHMAC confirmationを別domainで計算、比較時constant-time。HMACは人工鍵fixtureのみ。実接続のfreshness/replay、鍵管理、durable pin、契約変更防止はN2で既存認証/journalと統合。人工HMACがlive authorizationではないことを明記。
 N2 (共同合意後): 新契約ID/version/digestを新規session binding・実行journal・immutable証拠に固定。合意後の再接続/更新/再起動は同契約再確認。途中変更/失効/不明は開始前拒否、既存権限は変更しない。双方の永続confirmationを照合後に初回tick許可、片側commit/通信不確定は停止し確認、再grant/自動再送なし。旧recordはv1読取のみ継続。実装の既知registryとschema/byte実測を根拠にする。N2のwire/容量/事前拒否手順はLabと共同固定後。
 将来はアプリadapter/registry追加を考慮するが、今回HUB/LABのみ、CBDK/GL等の実装なし。独自言語、汎用discovery、無制限交渉、実AI/新grant/市場/2026/PR47/lease/cutover/私有公開は対象外。
+
+
+## N1 CI記録 / N2-P永続化人工試験
+N1 exact 4ebfd64fa679059233cdec3d858a19bc16778730 tree9d24ee00bb8a6c13ddf075e5292f4e97f248d300、CI46444248343 Windows/Linux 4/4各PASS。双方同vector profile sha be3bbe31bca697356a3fd2605c72f43ab212a6a6b4064df0f7c520de3d4aea1e、contract sha 101318a048275eaee24ab8670b5be0d880b999069ad488463e583e1737f55d53。Lab独立実測/照合未受領。
+N2-Pは容量値に依存しない永続化・再接続境界の人工候補。既存Storeインターフェースの人工vaultだけ、実アプリに配線しない。双方の確認済transcriptを各ローカルにinsert-only保存、読戻し・既存契約一致・片側commit/破損/別session拒否。再接続はcallerの新challengeに対応したpeerのロール別HMAC＋同契約hashを双方確認。実ネットワークのfreshness/replay永続化・秘密鍵の保護・二つのプロセスが実際に独立に確認した証明・実ディスク障害は未検証。共有鍵HMACは同鍵保有者のメッセージ認証であって相互独立性の証明ではない。人工pinの一致は決して実行許可ではない。実製品のN2は既存認証/許可を別チェックし、両側pin読戻し確認までtick禁止、stopは阻害しない。片側commitは不確定として表示し、無断で上書き/再grant/計算/AI送信しない。

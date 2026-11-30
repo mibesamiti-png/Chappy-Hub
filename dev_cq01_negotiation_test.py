@@ -43,3 +43,77 @@ class NegotiationFixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"CQ_OFFER"):self.verify(lab=bad)
         p=dict(n.profile(),wire_bytes=1000000)
         with self.assertRaisesRegex(ValueError,"CQ_UNKNOWN_PROFILE"):self.verify(lab=dict(self.l,profiles=[p]))
+
+
+class PinFixtureTests(unittest.TestCase):
+    def setUp(self):
+        NegotiationFixtureTests.setUp(self)
+        from app.foundation_store import Store
+        class Vault:
+            def __init__(self):
+                self.state={"existing_grant":{"revoked":True},"existing_history":[1,2]}
+                self.writes=0;self.fail=False
+            def load(self):return deepcopy(self.state)
+            def save(self,value):
+                self.writes+=1
+                if self.fail:raise OSError("fixture write failure")
+                self.state=deepcopy(value)
+        self.hv=Vault();self.lv=Vault()
+        self.hs=Store(self.hv);self.ls=Store(self.lv)
+        self.bind={k:self.kw[k] for k in ("pairing_id","session_id")}
+    def candidate(self,role,hub=None,lab=None):
+        hub=self.h if hub is None else hub
+        lab=self.l if lab is None else lab
+        transcript=n.select(hub,lab,**self.kw)
+        return n.pin_candidate(self.key,role,hub,lab,**self.kw,
+            hub_confirmation=n.confirmation(self.key,"HUB",transcript),
+            lab_confirmation=n.confirmation(self.key,"LAB",transcript))
+    def persist(self):
+        for role,store in (("HUB",self.hs),("LAB",self.ls)):
+            n.save_pin(store,self.key,role,self.candidate(role),**self.bind)
+    def test_cq01_pin_restart_idempotence_and_independent_authority(self):
+        self.persist()
+        from app.foundation_store import Store
+        self.hs=Store(self.hv);self.ls=Store(self.lv)
+        for role,store,vault in (("HUB",self.hs,self.hv),("LAB",self.ls,self.lv)):
+            self.assertEqual(n.read_pin(store,self.key,role,**self.bind),self.candidate(role))
+            n.save_pin(store,self.key,role,self.candidate(role),**self.bind)
+            self.assertEqual(vault.writes,1)
+            self.assertEqual(vault.state["existing_grant"],{"revoked":True})
+            self.assertEqual(vault.state["existing_history"],[1,2])
+        challenge="3"*32
+        peer=n.reconnect_proof(self.ls,self.key,"LAB",challenge=challenge,**self.bind)
+        out=n.verify_reconnect(self.hs,self.key,"HUB",peer,challenge=challenge,**self.bind)
+        self.assertEqual(out["contract_sha256"],n.digest(self.t))
+        self.assertEqual(out["authority"],"NOT_ESTABLISHED")
+        self.assertIs(out["production_execution"],False)
+    def test_cq01_half_commit_failure_does_not_establish_reconnect(self):
+        self.lv.fail=True
+        n.save_pin(self.hs,self.key,"HUB",self.candidate("HUB"),**self.bind)
+        with self.assertRaises(OSError):
+            n.save_pin(self.ls,self.key,"LAB",self.candidate("LAB"),**self.bind)
+        with self.assertRaisesRegex(ValueError,"CQ_PIN_MISSING"):
+            n.reconnect_proof(self.ls,self.key,"LAB",challenge="3"*32,**self.bind)
+        self.assertEqual(self.lv.writes,1)
+        self.assertEqual(self.lv.state["existing_grant"],{"revoked":True})
+    def test_cq01_reconnect_rejects_stale_reflected_and_changed_contract(self):
+        self.persist()
+        peer=n.reconnect_proof(self.ls,self.key,"LAB",challenge="3"*32,**self.bind)
+        with self.assertRaisesRegex(ValueError,"CQ_RECONNECT_MISMATCH"):
+            n.verify_reconnect(self.hs,self.key,"HUB",peer,challenge="4"*32,**self.bind)
+        reflected=n.reconnect_proof(self.hs,self.key,"HUB",challenge="3"*32,**self.bind)
+        with self.assertRaisesRegex(ValueError,"CQ_RECONNECT_MISMATCH"):
+            n.verify_reconnect(self.hs,self.key,"HUB",reflected,challenge="3"*32,**self.bind)
+        changed=self.candidate("HUB",hub=n.offer("HUB","4"*32))
+        with self.assertRaisesRegex(ValueError,"CQ_PIN_CONFLICT"):
+            n.save_pin(self.hs,self.key,"HUB",changed,**self.bind)
+        self.assertEqual(self.hv.writes,1)
+    def test_cq01_corrupt_pin_and_wrong_session_refuse(self):
+        self.persist()
+        row=self.hv.state[n.PIN_KEY][self.bind["session_id"]]
+        row["body"]["contract"]["production_execution"]=True
+        row["sha256"]=n.digest(row["body"]) # even recomputing unkeyed hash is insufficient
+        with self.assertRaisesRegex(ValueError,"CQ_PIN_CHANGED"):
+            n.reconnect_proof(self.hs,self.key,"HUB",challenge="3"*32,**self.bind)
+        with self.assertRaisesRegex(ValueError,"CQ_PIN_MISSING"):
+            n.read_pin(self.ls,self.key,"LAB",self.bind["pairing_id"],"c"*32)

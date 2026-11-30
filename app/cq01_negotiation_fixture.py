@@ -78,3 +78,84 @@ def verify_pair(key,hub,lab,*,pairing_id,session_id,required_profile,hub_confirm
             "CQ_CONFIRM_MISMATCH")
     return dict(transcript=expected,contract_sha256=digest(expected),
                 state="FIXTURE_CONFIRMED",authority="NOT_ESTABLISHED",production_execution=False)
+
+
+# N2-P: persistence/reconnect experiment only. The Store adapter is a local
+# fixture, not a new runtime permission. Existing HLT v1 remains untouched.
+PIN_KEY="cq01_fixture_pins"
+PIN_LIMIT=16
+
+def pin_candidate(key,role,hub,lab,*,pairing_id,session_id,required_profile,
+                  hub_confirmation,lab_confirmation):
+    require(role in ROLES,"CQ_PIN_ROLE")
+    result=verify_pair(key,hub,lab,pairing_id=pairing_id,session_id=session_id,
+        required_profile=required_profile,hub_confirmation=hub_confirmation,
+        lab_confirmation=lab_confirmation)
+    from copy import deepcopy
+    body=dict(schema=1,role=role,hub=hub,lab=lab,hub_confirmation=hub_confirmation,
+        lab_confirmation=lab_confirmation,contract=result)
+    return {"body":deepcopy(body),"sha256":digest(body)}
+
+def validate_pin(record,key,role,pairing_id,session_id):
+    require(type(record) is dict and set(record)=={"body","sha256"}
+        and hexid(record["sha256"],64) and type(record["body"]) is dict
+        and digest(record["body"])==record["sha256"],"CQ_PIN_CORRUPT")
+    b=record["body"]
+    require(set(b)=={"schema","role","hub","lab","hub_confirmation","lab_confirmation","contract"}
+        and type(b["schema"]) is int and b["schema"]==1 and b["role"]==role,"CQ_PIN_ROLE")
+    expected=pin_candidate(key,role,b["hub"],b["lab"],pairing_id=pairing_id,
+        session_id=session_id,required_profile=profile(),hub_confirmation=b["hub_confirmation"],
+        lab_confirmation=b["lab_confirmation"])
+    require(record==expected,"CQ_PIN_CHANGED")
+    return expected
+
+def read_pin(store,key,role,pairing_id,session_id):
+    state=store.read()
+    rows=state.get(PIN_KEY,{})
+    require(type(rows) is dict and len(rows)<=PIN_LIMIT,"CQ_PIN_STORE")
+    require(session_id in rows,"CQ_PIN_MISSING")
+    return validate_pin(rows[session_id],key,role,pairing_id,session_id)
+
+def save_pin(store,key,role,record,*,pairing_id,session_id):
+    """Insert-only, readback-verified. Failure never grants authority or retries."""
+    candidate=validate_pin(record,key,role,pairing_id,session_id)
+    def update(state):
+        rows=state.setdefault(PIN_KEY,{})
+        require(type(rows) is dict and len(rows)<=PIN_LIMIT,"CQ_PIN_STORE")
+        if session_id in rows:
+            require(validate_pin(rows[session_id],key,role,pairing_id,session_id)==candidate,
+                    "CQ_PIN_CONFLICT")
+            return
+        require(len(rows)<PIN_LIMIT,"CQ_PIN_LIMIT")
+        rows[session_id]=candidate
+    state=store.read()
+    if session_id in state.get(PIN_KEY,{}):
+        require(read_pin(store,key,role,pairing_id,session_id)==candidate,"CQ_PIN_CONFLICT")
+        return candidate
+    store.change(update)
+    require(read_pin(store,key,role,pairing_id,session_id)==candidate,"CQ_PIN_READBACK")
+    return candidate
+
+def reconnect_proof(store,key,role,*,pairing_id,session_id,challenge):
+    """Proof of a verified local pin, bound to a caller's fresh fixture challenge.
+    Real network freshness/replay storage and key lifecycle remain N2 work.
+    """
+    require(hexid(challenge,32),"CQ_CHALLENGE")
+    record=read_pin(store,key,role,pairing_id,session_id)
+    body=dict(domain="CQ01_FIXTURE_RECONNECT_V1",role=role,challenge=challenge,
+              contract_sha256=record["body"]["contract"]["contract_sha256"])
+    return dict(body,mac=hmac.new(key,canonical(body),hashlib.sha256).hexdigest())
+
+def verify_reconnect(store,key,role,peer_proof,*,pairing_id,session_id,challenge):
+    require(role in ROLES and hexid(challenge,32),"CQ_CHALLENGE")
+    local=read_pin(store,key,role,pairing_id,session_id)
+    other="LAB" if role=="HUB" else "HUB"
+    body=dict(domain="CQ01_FIXTURE_RECONNECT_V1",role=other,challenge=challenge,
+              contract_sha256=local["body"]["contract"]["contract_sha256"])
+    mac=hmac.new(key,canonical(body),hashlib.sha256).hexdigest()
+    require(type(peer_proof) is dict and set(peer_proof)==set(body)|{"mac"}
+        and all(peer_proof[k]==v for k,v in body.items())
+        and hexid(peer_proof["mac"],64) and hmac.compare_digest(peer_proof["mac"],mac),
+        "CQ_RECONNECT_MISMATCH")
+    return dict(state="FIXTURE_PIN_MATCHED",contract_sha256=body["contract_sha256"],
+                authority="NOT_ESTABLISHED",production_execution=False)

@@ -48,12 +48,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: '511a3c01bda0bbd4790c7a167a4d536f93c230eb'
+          ref: '0ca14075bb3c1c818d6d17c1b8190429a72624df'
           path: .hlt-lab-latest
           persist-credentials: false
-      - name: Cross-repository compatibility with signed Lab v0.8.59
+      - name: Cross-repository compatibility with signed Lab v0.8.61 (JI-01)
         env:
           CHAPPY_HLT_LAB: ${{ github.workspace }}/.hlt-lab-latest
+          CHAPPY_JI01: "1"
         run: python -m unittest -v dev_hlt_cross_test
 
       - name: Existing DPAPI primitive handoff on Windows

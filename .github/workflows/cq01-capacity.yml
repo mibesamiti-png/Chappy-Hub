@@ -2,6 +2,9 @@ name: CQ01 communication capacity baseline
 on:
   push:
     branches: ['chappy-work/communication-audit-20261130']
+    paths:
+      - 'dev_cq01_capacity_audit_test.py'
+      - '.github/workflows/cq01-capacity.yml'
 permissions:
   contents: read
 jobs:

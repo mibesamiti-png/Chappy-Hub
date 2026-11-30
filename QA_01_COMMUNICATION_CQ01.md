@@ -13,3 +13,17 @@ Cの総量案を優先比較するが、上限は測定結果の最小余裕か�
 ## CQ2 合意・実装の開始条件
 両監査の実測を照合し、stage別/aggregate上限、計測単位、version識別・mixed拒否、旧記録、前claim拒否、受理後不確定停止、token予約/不足停止を共同固定してから実装。既存65536 wire、40tick/10決定/1800秒・既承認token枠、私有データ隔離、研究/2026ロックを維持。旧v1を無断再解釈しない。文字数理由での自動切詰め/修復/再送なし。token予約精度が未証明なら安全側で記録。
 CQ1の停止条件：固定比較表・実stage結果・未測定項目・次設計候補が揃ったら終了。無制限の最適化/実AI再試行なし。
+
+## Rev.2 追加要求 — CQ2-N capability negotiation (2026-11-30)
+Issue #10 comment 7282023017・ユーザー追加指示を反映。CQ1 Hub 180試験成功、60 Hub受理/40 Lab保存/20不一致。Lab容量実測待ち。通信契約の設計を容量測定と並行し、最終容量値はCQ2合意後のみ有効化する。
+現行HLT v1 status は capabilities=4操作の完全一致、app_version は表示情報、署名v=1 exact fields、binding static digestでrevoked/run_idのみ除外。旧記録・旧クライアントを破壊するため statusに自由に新fieldを追加しない。新規明示 negotiation endpoint/envelopeを別設計し、旧v1の署名・sequence・digest/replay維持。既存v1の旧履歴の閲覧・同契約での許可済み復帰は独立、新CQ契約への無断downgradeは不可。
+
+### 二つの独立ゲート
+接続能力契約: 対応wire/schema/serializer/validator/receipt、自然文・型付きclaim・参照解決、実装が検証済みの容量・処理上限・操作、双方一致のprofile。契約だけでは実行できない。
+実行許可: 既存pairing認証、session/project/identity、live/expiry/revoke、read/execute/egress、残予算・排他。能力合意は権限発行/変更/復活ではない。両gateが独立して合格して初めて新契約で開始。stopは既存署名/取消を維持し、契約失敗時でも妨げない。
+
+### N1 最小人工候補
+既知の固定profile manifest hashを双方提示し、ロール付きoffer→決定的な共通profile選択→双方の認証済みtranscript確認。offerは固定enum/整数/既知manifestのみ、未知/重複/不一致/要求品質不充足を明示拒否。任意peer値を信頼した上限変更なし。既存通信の65,536 byte資源境界・40 tick/10決定/1800秒を上限候補として保持するが、これは許可値ではない。Hubがtoken予算管理、Labが受信/保存を検証。N1は人工専用で実行可能profileを一つも登録しない。共通profileがない場合は拒否し、旧300文字へのsilent downgradeを禁止。
+N1 fixture format: schema=1, protocol=CQ01_NEGOTIATION_FIXTURE, role HUB/LAB, nonce(32hex), profiles=[{id,sha256}] (exact known registry, ordered by id)。固定manifestは wire/schema/serializer/semantic checks/refs/text policy/limits/roles を含む。双方のoffer canonical digestと pairing/session/nonceをtranscriptに固定。ロールごとのHMAC confirmationを別domainで計算、比較時constant-time。HMACは人工鍵fixtureのみ。実接続のfreshness/replay、鍵管理、durable pin、契約変更防止はN2で既存認証/journalと統合。人工HMACがlive authorizationではないことを明記。
+N2 (共同合意後): 新契約ID/version/digestを新規session binding・実行journal・immutable証拠に固定。合意後の再接続/更新/再起動は同契約再確認。途中変更/失効/不明は開始前拒否、既存権限は変更しない。双方の永続confirmationを照合後に初回tick許可、片側commit/通信不確定は停止し確認、再grant/自動再送なし。旧recordはv1読取のみ継続。実装の既知registryとschema/byte実測を根拠にする。N2のwire/容量/事前拒否手順はLabと共同固定後。
+将来はアプリadapter/registry追加を考慮するが、今回HUB/LABのみ、CBDK/GL等の実装なし。独自言語、汎用discovery、無制限交渉、実AI/新grant/市場/2026/PR47/lease/cutover/私有公開は対象外。

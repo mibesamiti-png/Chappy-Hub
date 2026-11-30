@@ -469,3 +469,59 @@ class AssignedAcceptanceTests(unittest.TestCase):
             with self.assertRaises(HLTError):assemble_provider_payload(bad,t,q)
         self.assertEqual(assemble_provider_payload(dict(kind="no_proposal",novelty=""),t,q),t)
         self.assertEqual(prior["next_expected_evidence"],"Use the same saved result")
+
+class QA01ReviewBoundaryTests(unittest.TestCase):
+    def fixture(self,stage="CRITIQUE",cycle=2):
+        from app.hlt_local import REVIEW_AXES,trading_lab_template
+        proposal={"method":"Use fixed saved result"}
+        if stage=="CRITIQUE":
+            ctx={"record":{"schema":1,"scope":"REVIEW_ONLY","queue_sha256":"a"*64,
+                "proposal_sha256":digest(proposal)},"proposal":proposal}
+        else:
+            revision={"response":{"proposal":proposal}}
+            ctx={"record":{"schema":1,"scope":"FINAL_REVIEW_ONLY","queue_sha256":"a"*64,
+                "revision_sha256":digest(revision["response"])},"revision":revision}
+        q=dict(cycle=cycle,stage=stage,context=ctx,request_sha256=digest(ctx))
+        template=trading_lab_template(q)
+        value=dict(template,assessments={axis:{"status":"supported","evidence":"Check saved receipt."} for axis in REVIEW_AXES})
+        field="improvement" if stage=="CRITIQUE" else "conclusion"
+        value[field]="Verify the discarded tails against the saved receipt."
+        return q,template,value,field
+
+    def test_qa01_review_length_boundaries_and_prompt_margin(self):
+        from app.hlt_local import acceptance_prompt,validate_acceptance_payload,validate_review_measurement_boundary
+        for stage in ("CRITIQUE","REASSESS"):
+            q,t,v,field=self.fixture(stage)
+            prompt=acceptance_prompt(q,t)
+            self.assertIn("at most 180 characters",prompt)
+            self.assertIn("aim for 120 characters",prompt)
+            self.assertIn("does not contain a verified measurement receipt",prompt)
+            self.assertIn("no numeric characters",prompt)
+            for length in (299,300):
+                candidate=dict(v,**{field:"a"*length})
+                validate_acceptance_payload(candidate,t,q)
+                validate_review_measurement_boundary(candidate,q)
+            with self.assertRaisesRegex(HLTError,"HLT_PROVIDER_REVIEW_TEXT"):
+                validate_acceptance_payload(dict(v,**{field:"a"*301}),t,q)
+
+    def test_qa01_review_no_unverified_numeric_glyphs_or_rewrite(self):
+        from app.hlt_local import validate_acceptance_payload,validate_review_measurement_boundary
+        from copy import deepcopy
+        for stage in ("CRITIQUE","REASSESS"):
+            for cycle in (1,2):
+                q,t,v,field=self.fixture(stage,cycle)
+                before=deepcopy(v)
+                validate_review_measurement_boundary(v,q)
+                self.assertEqual(v,before)
+                for phrase in ("Tail 8 minutes","Tail ８ minutes","Tail Ⅷ minutes"):
+                    candidate=dict(v,**{field:phrase})
+                    validate_acceptance_payload(candidate,t,q) # historical wire acceptance unchanged
+                    with self.assertRaisesRegex(HLTError,"HLT_REVIEW_NUMERIC_TEXT"):
+                        validate_review_measurement_boundary(candidate,q)
+                candidate=deepcopy(v)
+                candidate["assessments"]["efficiency"]["evidence"]="Volume 10."
+                with self.assertRaisesRegex(HLTError,"HLT_REVIEW_NUMERIC_TEXT"):
+                    validate_review_measurement_boundary(candidate,q)
+                # Text is not semantically proven by the glyph guard.
+                validate_review_measurement_boundary(dict(v,**{field:"Tail eight minutes"}),q)
+        validate_review_measurement_boundary({"observed":{"metric":1}},{"stage":"ANALYSIS"})

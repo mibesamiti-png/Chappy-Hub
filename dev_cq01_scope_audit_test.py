@@ -193,12 +193,26 @@ class CQ01ScopeAudit(unittest.TestCase):
                                     p[k]=prior["next_"+k]
                             t=hub.trading_lab_template(q)
                             prompt=hub.acceptance_prompt(q,t,typed_analysis=(stage=="ANALYSIS"))
+                            # Candidate prompt projection: same complete context and instructions,
+                            # not a new wire codec or an active provider prompt.
+                            instruction,encoded=prompt.rsplit("\n",1)
+                            context=json.loads(encoded)
+                            self.assertEqual(context["context"],q["context"])
+                            candidate_json=json.dumps(context,ensure_ascii=False,sort_keys=True,
+                                allow_nan=False,separators=(",",":"))
+                            candidate_prompt=instruction+"\n"+candidate_json
+                            self.assertEqual(json.loads(candidate_json),context)
+                            self.assertEqual(candidate_prompt.rsplit("\n",1)[0],instruction)
                             model=hub.model_response_template(t,q)
                             if stage=="PLAN" and cycle==2:
                                 self.assertEqual(hub.assemble_provider_payload(
                                     {"kind":"proposal","novelty":p["novelty"]},t,q),p)
                             row=dict(cycle=cycle,stage=stage,context_bytes=len(wire.canonical(q["context"])),
                                 prompt_chars=len(prompt),prompt_utf8_bytes=len(prompt.encode("utf-8")),
+                                projected_prompt_chars=len(candidate_prompt),
+                                projected_prompt_utf8_bytes=len(candidate_prompt.encode("utf-8")),
+                                old_prompt_fits=len(prompt)<=30000,
+                                projected_prompt_fits=len(candidate_prompt)<=30000,
                                 payload_bytes=len(wire.canonical(p)),
                                 model_template_bytes=len(wire.canonical(model)),
                                 signed_request_bytes=len(wire.canonical(dict(audit.request(seq,answer),mac="c"*64))),
@@ -230,6 +244,10 @@ class CQ01ScopeAudit(unittest.TestCase):
                     if alphabet=="ascii":
                         self.assertEqual(status,"COMPLETE")
                         self.assertEqual(len(steps),8)
+                    if profile=="C32K" and alphabet=="jp":
+                        self.assertEqual(status,"COMPLETE")
+                        self.assertTrue(any(not row["old_prompt_fits"] for row in steps))
+                        self.assertTrue(all(row["projected_prompt_fits"] for row in steps))
                     reports.append(dict(profile=profile,alphabet=alphabet,length=n,status=status,
                         computations=f.computations,steps=steps))
                     print("CQ01_CHAIN_HUB "+json.dumps(reports[-1],sort_keys=True),flush=True)

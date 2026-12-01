@@ -25,6 +25,12 @@ LAB=os.environ.get("CHAPPY_HLT_LAB")
 @unittest.skipUnless(LAB,"pinned independent Lab candidate required")
 class JointHTTP(unittest.TestCase):
     def test_two_cycles_actual_dispatch_and_sqlite(self):
+        self._joint_fixture(False)
+
+    def test_exact_token_boundary_preserves_decision_without_next_tick(self):
+        self._joint_fixture(True)
+
+    def _joint_fixture(self,exact_boundary):
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
         import cq01_capacity_candidates as capacity
         import runner_hlt_v2_wire as lab_codec
@@ -133,7 +139,8 @@ class JointHTTP(unittest.TestCase):
             identity={"GPT":"1"*64,"DeepSeek":"2"*64}
             consent=provider.ExecutionConsent.provision(hs,p,"fixture",issued=100,deadline=700,
                 roles=roles,provider_identity=identity,catalog=[{"slug":"fixture-gpt"}],
-                current_identity=lambda:identity,approved=True,capability_ready=lambda:True)
+                current_identity=lambda:identity,approved=True,capability_ready=lambda:True,
+                tokens=70 if exact_boundary else 30000)
             def prepare():
                 return provider.prepare_consented_execution(consent,scheduler,Control(),
                     allowed=lambda:True,control_transport=control_transport,
@@ -141,7 +148,7 @@ class JointHTTP(unittest.TestCase):
             link,rt,dj=prepare()
             j=link.journal;c=link.client
             self.assertEqual(hs.read()[provider.EXECUTION_LAUNCHES][sid]["run_id"],rt.id)
-            self.assertEqual(rt.budget.tokens,30000)
+            self.assertEqual(rt.budget.tokens,70 if exact_boundary else 30000)
             def fixture_bound(name,model,body):
                 self.assertIn(dict(provider=name,model=model),roles.values())
                 return dict(input_bound=30,output_bound=40,request_sha256=hashlib.sha256(body).hexdigest(),
@@ -181,7 +188,8 @@ class JointHTTP(unittest.TestCase):
                     request_body=raw,authorized=lambda:consent.egress(role["provider"],role["model"],q,101),
                     bound_adapter=fixture_bound,
                     send=lambda body:dict(text=json.dumps(model,ensure_ascii=False),
-                                          usage=dict(input_tokens=10,output_tokens=15)))
+                                          usage=dict(input_tokens=30,output_tokens=40) if exact_boundary
+                                          else dict(input_tokens=10,output_tokens=15)))
                 assembled=provider.validate_decision_response(q,runtime,response)
                 self.assertEqual(assembled,payload)
                 decisions+=1
@@ -233,6 +241,23 @@ class JointHTTP(unittest.TestCase):
             with self.assertRaisesRegex(provider.BudgetError,"EXECUTION_AUTHORITY"):prepare()
             self.assertEqual(hs.read(),before_terminal)
             print("CQ02_CONSENT_START PASS durable_claim same_run_resume role_bound terminal_revocation",flush=True)
+            if exact_boundary:
+                self.assertEqual(saved["state"],"needs_review")
+                self.assertEqual(saved["phase"],"response_received")
+                self.assertEqual((saved["turns"],saved["tools"],saved["requests"]),(1,1,1))
+                self.assertEqual((saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),(30,40,0))
+                rows=dj.snapshot()["decisions"]
+                self.assertEqual(len(rows),1)
+                self.assertIsNotNone(rows[0]["answer"])
+                self.assertIsNotNone(rows[0]["answer_sha256"])
+                self.assertEqual(len(hs.read()[provider.ROOT]),1)
+                self.assertEqual(next(iter(hs.read()[provider.ROOT].values()))["state"],"SETTLED")
+                self.assertEqual(decisions,1)
+                self.assertEqual(calls.count("tick"),1)
+                self.assertEqual(calls.count("stop"),1)
+                self.assertEqual(f.computations,0)
+                print("CQ02_EXACT_BOUNDARY PASS saved_decision no_extra_tick no_replay",flush=True)
+                return
             self.assertIn(saved["state"],("completed","stopped"))
             self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
             self.assertEqual((saved["turns"],saved["tools"],saved["requests"]), (18,18,8))

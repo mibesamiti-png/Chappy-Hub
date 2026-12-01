@@ -438,8 +438,12 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
              "MEMORY_V2_BINDING")
         runtime.data["hlt_v2_memory_binding"]=binding
         runtime.save()
-    def guard():
-        runtime.check()
+    def guard(*,settled_response=False):
+        # A settled response may reach the token threshold exactly. Preserve
+        # its validated decision locally before checking for any next action.
+        # Never relax cancellation, time, contract or consent checks.
+        if settled_response:runtime.check_authority()
+        else:runtime.check()
         need(allowed() is True and link.current() and capability_ready() is True
              and not journal.snapshot()["stop_latched"]
              and (consent is None or consent.active(link.now())),"EXECUTION_AUTHORITY")
@@ -469,7 +473,7 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
             need(bool(attempts) and attempts[-1].get("reservation_id")==rid
                  and attempts[-1].get("response_validation")=="VALIDATED",
                  "EXECUTION_PROVIDER_VALIDATION")
-        guard()
+        guard(settled_response=True)
         return payload
     def work():
         out=[None]

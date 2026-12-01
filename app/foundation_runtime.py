@@ -121,11 +121,15 @@ class Runtime:
         self.data['log']=(self.data['log']+[{'at':time.time(),'state':state,'turns':self.data['turns']}])[-1000:]
         self.save()
 
-    def check(self):
+    def check_authority(self):
+        # Local cancellation and elapsed time are independent of provider usage.
         self.control.wait()
         elapsed=self.base_seconds+(time.monotonic()-self.started if self.started else 0)
+        if elapsed>=self.budget.seconds:raise ProtocolError('実行時間の上限です')
+
+    def check(self):
+        self.check_authority()
         b=self.budget;d=self.data
-        if elapsed>=b.seconds:raise ProtocolError('実行時間の上限です')
         if d['requests']>=b.requests:raise ProtocolError('リクエスト数の上限です')
         if d['input_tokens']+d['output_tokens']>=b.tokens:raise ProtocolError('APIが返したトークン数が上限に到達しました')
         if d['usage_missing']:raise ProtocolError('API利用量が不明なため、次のリクエストを停止しました')

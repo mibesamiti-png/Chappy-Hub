@@ -576,6 +576,19 @@ assert 'app.hlt_v2_provider' not in sys.modules
         print("CQ02_EXECUTION_CONSENT PASS strict_default_refusal finite_identity expiry revoke no_grant_from_control",flush=True)
 
 
+    def test_installed_host_requires_explicit_consent_and_capability(self):
+        from app.foundation_runtime import Scheduler
+        before=self.store.read()
+        kw=dict(roles={},provider_identity={},current_identity=lambda:{},catalog=[],
+                session_for=lambda:self.fail("session access"),
+                deepseek_client=None,now=lambda:100,allowed=lambda:True)
+        for approved,ready,reason in ((False,True,"EXECUTION_CONSENT"),
+                                      (True,False,"UNSUPPORTED_CAPABILITY")):
+            with self.assertRaisesRegex(g3.BudgetError,reason):
+                g3.start_reported_host(self.store,None,"fixture-project",Scheduler(),Control(),
+                    None,None,approved=approved,capability_ready=lambda:ready,**kw)
+            self.assertEqual(self.store.read(),before)
+
     def test_reported_usage_candidate_records_actual_crossing_and_stops(self):
         import threading
         from app.collaboration_ledger import Ledger

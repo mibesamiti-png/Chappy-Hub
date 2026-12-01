@@ -997,6 +997,43 @@ def prepare_consented_execution(consent,scheduler,control,*,allowed,
         raise
 
 
+def start_reported_host(store,pairing,project,scheduler,control,ledger,ledger_lock,*,
+                        approved,allowed,roles,provider_identity,current_identity,catalog,
+                        session_for,deepseek_client,capability_ready,now,
+                        control_transport=None,data_transport=None,notify=lambda *_:None):
+    """Explicit single fresh finite run. No startup automation or grant renewal.
+    The caller owns the desktop setup/cancellation gate and the peer must
+    independently authorize its fixed synthetic endpoint.
+    """
+    need(approved is True and allowed() is True,"EXECUTION_CONSENT")
+    need(capability_ready() is True,"UNSUPPORTED_CAPABILITY:REPORTED_PROVIDER_ROUTE")
+    issued=now()
+    with scheduler.lock:
+        need(not scheduler.updating and not scheduler.jobs and allowed() is True,
+             "EXECUTION_HOST_BUSY")
+        consent=ExecutionConsent.provision(store,pairing,project,issued=issued,
+            deadline=issued+1800,roles=roles,provider_identity=provider_identity,
+            current_identity=current_identity,catalog=catalog,approved=True,
+            policy=REPORTED_POLICY,reported_capability_ready=capability_ready)
+    link=None
+    try:
+        link,rt,dj=prepare_consented_execution(consent,scheduler,control,allowed=allowed,
+            control_transport=control_transport,data_transport=data_transport,now=now,notify=notify)
+        decide=ReportedProviderDecision(consent,ledger,ledger_lock,catalog=catalog,
+            session_for=session_for,deepseek_client=deepseek_client,now=now)
+        return submit_execution(link,rt,dj,scheduler,allowed=allowed,decide=decide,
+            capability_ready=capability_ready,consent=consent)
+    except BaseException:
+        try:
+            if link is not None:
+                stop_consented_peer(consent,control_transport=link.control.transport,
+                    data_transport=link.data_transport,now=now)
+            else:consent.revoke()
+        finally:
+            if link is not None:link.close()
+        raise
+
+
 EXECUTION_STOPS="hlt_v2_stop_observations"
 
 

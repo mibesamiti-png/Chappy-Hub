@@ -386,6 +386,59 @@ assert 'app.hlt_v2_provider' not in sys.modules
         print("CQ02_EGRESS PASS ordinary_concurrency strict_exclusion both_transports release",flush=True)
 
 
+    def test_accounted_transport_exact_body_single_dispatch(self):
+        """Existing HTTP paths, fake openers; no real authentication or network."""
+        import threading
+        import time
+        from unittest.mock import patch
+        from app.siwc_protocol import ProtocolError,text_request
+        from app.siwc_login import Session
+        from app.siwc_transport import infer_accounted_once,infer_once
+        from app.deepseek_provider import DeepSeekClient,DeepSeekError,request_body
+        from app.collaboration_ledger import Ledger
+        session=Session("fixture","subject","secret","id","refresh",
+                        "resource.invoke chatgpt.tokens.use.direct",time.time()+100)
+        ds=DeepSeekClient("sk-syntheticfixture")
+        ledger=Ledger(FileFixtureVault(Path(self.tmp.name)/"accounted-transport-ledger.json"))
+        lock=threading.RLock()
+        gpt_req=text_request("fixture-gpt",[dict(role="user",content="fixture")],[dict(slug="fixture-gpt")])
+        for name,model,request,call,err,opener,parser in (
+            ("GPT","fixture-gpt",gpt_req,lambda raw:infer_accounted_once(session,raw),ProtocolError,
+             "app.siwc_transport.build_opener","app.siwc_transport.parse_http_response"),
+            ("DeepSeek","deepseek-flash",request_body([],"fixture","deepseek-flash"),ds.accounted_response,
+             DeepSeekError,"app.deepseek_provider.build_opener","app.deepseek_provider.parse_sse")):
+            rt=Runtime(self.store,"fixture-"+name,"fixture-project",Budget(tokens=100),Control())
+            body=json.dumps(request,ensure_ascii=False).encode("utf-8")
+            result=dict(usage=dict(input_tokens=10,output_tokens=15))
+            with patch(opener) as net,patch(parser,return_value=result):
+                net.return_value.open.return_value.__enter__.return_value.headers.get_content_type.return_value="text/event-stream"
+                with self.assertRaisesRegex(err,"ACCOUNTED_DISPATCH_UNAVAILABLE"):call(body)
+                net.assert_not_called()
+                def send(raw):
+                    modified=dict(request,input=[dict(role="user",content="changed")])
+                    with self.assertRaisesRegex(err,"ACCOUNTED_DISPATCH_UNAVAILABLE"):
+                        call(json.dumps(modified,ensure_ascii=False).encode("utf-8"))
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        with self.assertRaisesRegex(err,"ACCOUNTED_DISPATCH_UNAVAILABLE"):
+                            pool.submit(call,raw).result(timeout=5)
+                    with self.assertRaisesRegex(ProtocolError,"STRICT_PROVIDER_EGRESS_BUSY"):
+                        infer_once(session,gpt_req)
+                    with self.assertRaisesRegex(DeepSeekError,"STRICT_PROVIDER_EGRESS_BUSY"):
+                        ds.response([],"fixture")
+                    net.assert_not_called()
+                    actual=call(raw)
+                    with self.assertRaisesRegex(err,"ACCOUNTED_DISPATCH_UNAVAILABLE"):call(raw)
+                    self.assertEqual(net.return_value.open.call_count,1)
+                    self.assertEqual(net.return_value.open.call_args.args[0].data,raw)
+                    return actual
+                g3.execute_reported_request(rt,ledger,lock,provider=name,model=model,
+                    decision_sha256="a"*64,request_body=body,authorized=lambda:True,
+                    approved_policy=g3.REPORTED_POLICY,capability_ready=lambda:True,send=send,day=self.day)
+                self.assertEqual((rt.data["requests"],rt.data["input_tokens"],rt.data["output_tokens"]),(1,10,15))
+                with self.assertRaisesRegex(err,"ACCOUNTED_DISPATCH_UNAVAILABLE"):call(body)
+                self.assertEqual(net.return_value.open.call_count,1)
+        print("CQ02_ACCOUNTED_TRANSPORT PASS two_providers exact_body one_dispatch thread_bound no_ordinary_bypass",flush=True)
+
     def test_settled_invalid_response_is_recorded_without_retry(self):
         import threading
         from app.collaboration_ledger import Ledger
@@ -522,6 +575,19 @@ assert 'app.hlt_v2_provider' not in sys.modules
         self.assertTrue(reopened.read()[g3.EXECUTION_CONSENTS][p.session_id]["revoked"])
         print("CQ02_EXECUTION_CONSENT PASS strict_default_refusal finite_identity expiry revoke no_grant_from_control",flush=True)
 
+
+    def test_installed_host_requires_explicit_consent_and_capability(self):
+        from app.foundation_runtime import Scheduler
+        before=self.store.read()
+        kw=dict(roles={},provider_identity={},current_identity=lambda:{},catalog=[],
+                session_for=lambda:self.fail("session access"),
+                deepseek_client=None,now=lambda:100,allowed=lambda:True)
+        for approved,ready,reason in ((False,True,"EXECUTION_CONSENT"),
+                                      (True,False,"UNSUPPORTED_CAPABILITY")):
+            with self.assertRaisesRegex(g3.BudgetError,reason):
+                g3.start_reported_host(self.store,None,"fixture-project",Scheduler(),Control(),
+                    None,None,approved=approved,capability_ready=lambda:ready,**kw)
+            self.assertEqual(self.store.read(),before)
 
     def test_reported_usage_candidate_records_actual_crossing_and_stops(self):
         import threading

@@ -25,6 +25,23 @@ LAB=os.environ.get("CHAPPY_HLT_LAB")
 @unittest.skipUnless(LAB,"pinned independent Lab candidate required")
 class JointHTTP(unittest.TestCase):
     def test_two_cycles_actual_dispatch_and_sqlite(self):
+        self._joint_fixture("normal")
+
+    def test_exact_token_boundary_preserves_decision_without_next_tick(self):
+        self._joint_fixture("exact")
+
+    def test_reported_threshold_crossing_preserves_decision_without_next_tick(self):
+        self._joint_fixture("reported")
+
+    def test_reported_adapter_two_cycles_with_mocked_provider_http(self):
+        self._joint_fixture("reported_normal")
+
+    def _joint_fixture(self,mode):
+        exact_boundary=mode=="exact"
+        reported_boundary=mode=="reported"
+        reported=mode in ("reported","reported_normal")
+        threshold=100 if reported_boundary else 70 if exact_boundary else 30000
+        policy=provider.REPORTED_POLICY if reported else provider.STRICT_POLICY
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
         import cq01_capacity_candidates as capacity
         import runner_hlt_v2_wire as lab_codec
@@ -130,10 +147,29 @@ class JointHTTP(unittest.TestCase):
             scheduler=Scheduler()
             roles={stage:dict(provider="DeepSeek",model="deepseek-flash") if stage in ("CRITIQUE","REASSESS")
                    else dict(provider="GPT",model="fixture-gpt") for stage in legacy.STAGES}
-            identity={"GPT":"1"*64,"DeepSeek":"2"*64}
+            from app.siwc_login import Session
+            from app.siwc_desktop_core import account_key
+            from app.deepseek_provider import DeepSeekClient
+            from unittest.mock import patch
+            session=Session("fixture","subject","secret","id","refresh",
+                            "resource.invoke chatgpt.tokens.use.direct",time.time()+300)
+            ds=DeepSeekClient("sk-syntheticfixture")
+            identity={"GPT":account_key(session),"DeepSeek":ds.account_identity()}
+            provider_calls=[]
+            if reported:
+                before=hs.read()
+                peer_deadline=client.fresh_execution_deadline(hs,p,"fixture",allowed=lambda:True,
+                    now=lambda:101,control_transport=control_transport,data_transport=transport)
+                self.assertEqual(peer_deadline,f.session["expires"])
+                self.assertEqual(hs.read(),before)
+                self.assertFalse(hs.read().get(client.NAMESPACE))
+                self.assertEqual(calls.count("tick"),0)
+                print("CQ02_PEER_DEADLINE PASS signed read_only no_grant_or_tick",flush=True)
             consent=provider.ExecutionConsent.provision(hs,p,"fixture",issued=100,deadline=700,
                 roles=roles,provider_identity=identity,catalog=[{"slug":"fixture-gpt"}],
-                current_identity=lambda:identity,approved=True,capability_ready=lambda:True)
+                current_identity=lambda:identity,approved=True,capability_ready=lambda:True,
+                tokens=threshold,policy=policy,
+                reported_capability_ready=lambda:reported)
             def prepare():
                 return provider.prepare_consented_execution(consent,scheduler,Control(),
                     allowed=lambda:True,control_transport=control_transport,
@@ -141,7 +177,8 @@ class JointHTTP(unittest.TestCase):
             link,rt,dj=prepare()
             j=link.journal;c=link.client
             self.assertEqual(hs.read()[provider.EXECUTION_LAUNCHES][sid]["run_id"],rt.id)
-            self.assertEqual(rt.budget.tokens,30000)
+            self.assertEqual(rt.budget.tokens,threshold)
+            self.assertEqual(consent.snapshot()["policy"],policy)
             def fixture_bound(name,model,body):
                 self.assertIn(dict(provider=name,model=model),roles.values())
                 return dict(input_bound=30,output_bound=40,request_sha256=hashlib.sha256(body).hexdigest(),
@@ -176,13 +213,33 @@ class JointHTTP(unittest.TestCase):
                     self.assertEqual(provider.verify_analysis(runtime.store.read(),runtime.id,q,wrong)["status"],"HOLD_MISMATCH")
                 raw=prompt.encode("utf-8")
                 role=roles[q["stage"]]
-                response=provider.execute_bounded_request(runtime,ledger,ledger_lock,provider=role["provider"],
-                    model=role["model"],decision_sha256=q["request_sha256"],
-                    request_body=raw,authorized=lambda:consent.egress(role["provider"],role["model"],q,101),
-                    bound_adapter=fixture_bound,
-                    send=lambda body:dict(text=json.dumps(model,ensure_ascii=False),
-                                          usage=dict(input_tokens=10,output_tokens=15)))
-                assembled=provider.validate_decision_response(q,runtime,response)
+                if reported:
+                    response=dict(status="completed",output=[dict(type="message",role="assistant",
+                        content=[dict(type="output_text",text=json.dumps(model,ensure_ascii=False))])],
+                        usage=dict(input_tokens=95,output_tokens=20) if reported_boundary
+                        else dict(input_tokens=10,output_tokens=15))
+                    is_gpt=role["provider"]=="GPT"
+                    opener="app.siwc_transport.build_opener" if is_gpt else "app.deepseek_provider.build_opener"
+                    parser="app.siwc_transport.parse_http_response" if is_gpt else "app.deepseek_provider.parse_sse"
+                    adapter=provider.ReportedProviderDecision(consent,ledger,ledger_lock,
+                        catalog=[{"slug":"fixture-gpt"}],session_for=lambda:session,
+                        deepseek_client=ds,now=lambda:101)
+                    with patch(opener) as net,patch(parser,return_value=response):
+                        net.return_value.open.return_value.__enter__.return_value.headers.get_content_type.return_value="text/event-stream"
+                        assembled=adapter(q,runtime)
+                        self.assertEqual(net.return_value.open.call_count,1)
+                        sent=json.loads(net.return_value.open.call_args.args[0].data)
+                        self.assertEqual(sent["input"],[dict(role="user",content=prompt)])
+                        self.assertEqual(sent["model"],role["model"])
+                        provider_calls.append(role["provider"])
+                else:
+                    response=provider.execute_bounded_request(runtime,ledger,ledger_lock,provider=role["provider"],
+                        model=role["model"],decision_sha256=q["request_sha256"],
+                        request_body=raw,authorized=lambda:consent.egress(role["provider"],role["model"],q,101),
+                        send=lambda body:dict(text=json.dumps(model,ensure_ascii=False),
+                            usage=dict(input_tokens=30,output_tokens=40) if exact_boundary
+                            else dict(input_tokens=10,output_tokens=15)),bound_adapter=fixture_bound)
+                    assembled=provider.validate_decision_response(q,runtime,response)
                 self.assertEqual(assembled,payload)
                 decisions+=1
                 return assembled
@@ -200,7 +257,7 @@ class JointHTTP(unittest.TestCase):
             link.close()
             hs=Store(FileFixtureVault(root/"hub.json"))
             consent=provider.ExecutionConsent(hs,p,"fixture",current_identity=lambda:identity,
-                capability_ready=lambda:True)
+                capability_ready=lambda:True,policy=policy,reported_capability_ready=lambda:reported)
             previous_run=rt.id
             link,rt,dj=prepare()
             j=link.journal
@@ -233,6 +290,30 @@ class JointHTTP(unittest.TestCase):
             with self.assertRaisesRegex(provider.BudgetError,"EXECUTION_AUTHORITY"):prepare()
             self.assertEqual(hs.read(),before_terminal)
             print("CQ02_CONSENT_START PASS durable_claim same_run_resume role_bound terminal_revocation",flush=True)
+            if exact_boundary or reported_boundary:
+                self.assertEqual(saved["state"],"needs_review")
+                self.assertEqual(saved["phase"],"response_received")
+                self.assertEqual((saved["turns"],saved["tools"],saved["requests"]),(1,1,1))
+                self.assertEqual((saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),
+                                 (95,20,0) if reported_boundary else (30,40,0))
+                rows=dj.snapshot()["decisions"]
+                self.assertEqual(len(rows),1)
+                self.assertIsNotNone(rows[0]["answer"])
+                self.assertIsNotNone(rows[0]["answer_sha256"])
+                self.assertEqual(len(hs.read()[provider.ROOT]),1)
+                self.assertEqual(next(iter(hs.read()[provider.ROOT].values()))["state"],"SETTLED")
+                self.assertEqual(decisions,1)
+                self.assertEqual(calls.count("tick"),1)
+                self.assertEqual(calls.count("stop"),1)
+                self.assertEqual(f.computations,0)
+                if reported_boundary:
+                    row=next(iter(hs.read()[provider.ROOT].values()))
+                    self.assertTrue(row["threshold_reached"])
+                    self.assertEqual(row["budget_policy"],policy)
+                    self.assertEqual(provider_calls,["GPT"])
+                    print("CQ02_REPORTED_BOUNDARY PASS actual_115_over_100 saved_decision no_extra_tick",flush=True)
+                else:print("CQ02_EXACT_BOUNDARY PASS saved_decision no_extra_tick no_replay",flush=True)
+                return
             self.assertIn(saved["state"],("completed","stopped"))
             self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
             self.assertEqual((saved["turns"],saved["tools"],saved["requests"]), (18,18,8))
@@ -241,6 +322,11 @@ class JointHTTP(unittest.TestCase):
             self.assertEqual(len(hs.read()[provider.ROOT]),8)
             self.assertTrue(all(x["state"]=="SETTLED" for x in hs.read()[provider.ROOT].values()))
             self.assertEqual(decisions,8)
+            if reported:
+                self.assertEqual(provider_calls.count("GPT"),5)
+                self.assertEqual(provider_calls.count("DeepSeek"),3)
+                self.assertTrue(all(x["budget_policy"]==policy for x in hs.read()[provider.ROOT].values()))
+                print("CQ02_REPORTED_ADAPTER PASS two_cycles actual_transport_entry mocked_http GPT5 DeepSeek3",flush=True)
             from app.foundation_store import LocalKnowledge
             self.assertEqual(saved["hlt_memory_capture"]["status"],"CAPTURED")
             self.assertEqual(saved["hlt_memory_capture"]["count"],7)

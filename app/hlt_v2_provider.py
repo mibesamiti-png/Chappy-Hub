@@ -8,7 +8,7 @@ import json
 import re
 from app import hlt_local as old
 from app import hlt_v2_codec as codec
-from app.siwc_protocol import strict_provider_egress
+from app.siwc_protocol import strict_provider_egress, accounted_provider_dispatch
 
 from app.foundation_runtime import (STRICT_ROOT as ROOT, STRICT_MODE as ACCOUNTING_MODE,
     BudgetError, legacy_accounting_guard, sync_strict_runtime as sync_runtime,
@@ -162,7 +162,7 @@ class Reservations:
             need(type(run) is dict and run.get("id")==run_id and
                  run.get("phase")=="checkpoint" and run.get("state") in ("queued","running"),
                  "RUN_NOT_CHECKPOINT")
-            if run.get("provider_accounting")==ACCOUNTING_MODE:
+            if "provider_budget_policy" in run or run.get("provider_accounting")==ACCOUNTING_MODE:
                 need(run.get("provider_budget_policy",STRICT_POLICY)==self.policy,
                      "EXECUTION_BUDGET_POLICY_CHANGED")
             elif self.policy==REPORTED_POLICY:
@@ -283,7 +283,8 @@ def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
     """Shared durable reservation/dispatch/settlement lifecycle.
     Internal accounting marker means this lifecycle, not a hard-cap claim;
     explicit persisted policy distinguishes reported and strict requests.
-    Current real transports remain ordinary-only; neither candidate is live.
+    Explicit accounted transport entry points are one-shot; the installed
+    host still has no proven capability or execution route.
     """
     from datetime import datetime,timezone
     runtime.check()
@@ -314,7 +315,10 @@ def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
             runtime.store.change(link)
             sync_runtime(runtime)
         need(current(),"UNAUTHORIZED")
-        response=send(request_body)
+        if provider in ("GPT","DeepSeek"):
+            with accounted_provider_dispatch(provider,request_body,current):
+                response=send(request_body)
+        else:response=send(request_body)
         usage=response.get("usage") if type(response) is dict else None
         with runtime.store.lock:
             outcome=reservations.settle(rid,usage)
@@ -415,16 +419,20 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
     need(b.requests==d["max_decisions"]+1 and b.tools==b.turns==r["max_ticks"]
          and b.seconds<=1800 and b.tokens<=30000 and not b.early_done
          and not b.end_text and not b.objective_path,"EXECUTION_RUNTIME_LIMIT")
+    policy=STRICT_POLICY
     if consent is not None:
         need(type(consent) is ExecutionConsent and consent.store is runtime.store
              and consent.pairing==link.pairing and consent.project==runtime.project
              and consent.active(link.now()),"EXECUTION_CONSENT_BINDING")
         cfg=consent.snapshot()
+        policy=cfg["policy"]
         claim=runtime.store.read().get(EXECUTION_LAUNCHES,{}).get(journal.sid)
         need(claim==dict(consent_sha256=consent.identity,state="BOUND",run_id=runtime.id)
              and b.tokens==cfg["tokens"] and b.seconds==cfg["deadline"]-cfg["issued"]
              and b.tools==cfg["max_ticks"] and d["deadline"]==cfg["deadline"]
              and d["max_decisions"]==cfg["max_decisions"],"EXECUTION_CONSENT_LIMITS")
+    need(runtime.data.get("provider_budget_policy",STRICT_POLICY)==policy,
+         "EXECUTION_BUDGET_POLICY_CHANGED")
     root=str(validate_root(link.root))
     from app import hlt_v2_contract as contract
     def bind_memory():
@@ -438,8 +446,12 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
              "MEMORY_V2_BINDING")
         runtime.data["hlt_v2_memory_binding"]=binding
         runtime.save()
-    def guard():
-        runtime.check()
+    def guard(*,settled_response=False):
+        # A settled response may reach the token threshold exactly. Preserve
+        # its validated decision locally before checking for any next action.
+        # Never relax cancellation, time, contract or consent checks.
+        if settled_response:runtime.check_authority()
+        else:runtime.check()
         need(allowed() is True and link.current() and capability_ready() is True
              and not journal.snapshot()["stop_latched"]
              and (consent is None or consent.active(link.now())),"EXECUTION_AUTHORITY")
@@ -453,14 +465,14 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
         payload=decide(q,rt)
         need(rt.data["requests"]==before+1
              and rt.data.get("provider_accounting")==ACCOUNTING_MODE
-             and rt.data.get("provider_budget_policy",STRICT_POLICY)==STRICT_POLICY,
+             and rt.data.get("provider_budget_policy",STRICT_POLICY)==policy,
              "STRICT_PROVIDER_ACCOUNTING")
         state=rt.store.read()
         rid=rt.data.get("strict_reservation_id")
         row=state.get(ROOT,{}).get(rid)
         need(type(row) is dict and row.get("state")=="SETTLED"
              and row.get("run_id")==rt.id and row.get("decision_sha256")==q["request_sha256"]
-             and row.get("budget_policy",STRICT_POLICY)==STRICT_POLICY,
+             and row.get("budget_policy",STRICT_POLICY)==policy,
              "STRICT_PROVIDER_RECEIPT")
         if consent is not None:
             need(consent.egress(row["provider"],row["model"],q,link.now()),
@@ -469,7 +481,7 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
             need(bool(attempts) and attempts[-1].get("reservation_id")==rid
                  and attempts[-1].get("response_validation")=="VALIDATED",
                  "EXECUTION_PROVIDER_VALIDATION")
-        guard()
+        guard(settled_response=True)
         return payload
     def work():
         out=[None]
@@ -491,6 +503,10 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
                         answer=decisions.resolve(prev["request"],
                             allowed=lambda _:allowed() is True and link.current(),
                             now=link.now,decide=bounded_decide)
+                        if policy==REPORTED_POLICY:
+                            settled=rt.store.read()[ROOT][rt.data["strict_reservation_id"]]
+                            need(settled.get("threshold_reached") is False,
+                                 "REPORTED_USAGE_THRESHOLD_REACHED")
                     guard()
                     rt.on_tool()
                     out[0]=link.tick(answer)
@@ -637,6 +653,76 @@ def validate_decision_response(request,runtime,response):
             sync_runtime(runtime)
 
 
+class ReportedProviderDecision:
+    """Fixed HLT text-only adapter. Host still must establish capability and
+    explicit finite consent; construction alone does not enable execution.
+    The legacy provider adapter and strict default remain unchanged.
+    """
+    def __init__(self,consent,ledger,ledger_lock,*,catalog,session_for,deepseek_client,now):
+        self.consent=consent;self.ledger=ledger;self.lock=ledger_lock
+        self.catalog=list(catalog);self.session_for=session_for
+        self.deepseek_client=deepseek_client;self.now=now
+
+    def __call__(self,request,runtime):
+        from app.siwc_protocol import text_request
+        from app.siwc_desktop_core import account_key
+        from app.siwc_transport import infer_accounted_once,answer_text as gpt_text
+        from app.deepseek_provider import request_body,answer_text as ds_text
+        c=self.consent
+        need(type(c) is ExecutionConsent and c.policy==REPORTED_POLICY
+             and c.active(self.now()) and c.store is runtime.store
+             and c.project==runtime.project
+             and runtime.data.get("provider_budget_policy")==REPORTED_POLICY,
+             "EXECUTION_AUTHORITY")
+        cfg=c.snapshot()
+        claim=runtime.store.read().get(EXECUTION_LAUNCHES,{}).get(c.pairing.session_id)
+        need(claim==dict(consent_sha256=c.identity,state="BOUND",run_id=runtime.id),
+             "EXECUTION_CONSENT_BINDING")
+        old.validate_tick(dict(state="NEED_DECISION",request=request,
+                               completed_cycles=request["cycle"]-1))
+        role=cfg["roles"][request["stage"]];name=role["provider"];model=role["model"]
+        def authorized():
+            return not runtime.control.stop.is_set() and c.egress(name,model,request,self.now())
+        runtime.check()
+        need(authorized(),"EXECUTION_AUTHORITY")
+        template=old.trading_lab_template(request)
+        typed=request["stage"]=="ANALYSIS"
+        if typed:
+            expected=[dict(field=k,value=v,unit=old.HLT_MEASUREMENT_UNITS[k])
+                      for k,v in template["observed"].items()]
+            check=verify_analysis(runtime.store.read(),runtime.id,request,expected)
+            need(check["status"]=="ALL_TYPED_VALUES_MATCH","TYPED_EVIDENCE")
+        prompt=prepare_prompt(request,template,typed_analysis=typed)
+        if name=="GPT":
+            session=self.session_for()
+            need(account_key(session)==cfg["provider_identity"][name],"EXECUTION_PROVIDER_IDENTITY")
+            body=text_request(model,[dict(role="user",content=prompt)],self.catalog)
+            send=lambda raw:infer_accounted_once(session,raw,stopped=lambda:not authorized())
+            extract=gpt_text
+        else:
+            ds=self.deepseek_client
+            need(ds is not None and ds.account_identity()==cfg["provider_identity"][name],
+                 "EXECUTION_PROVIDER_IDENTITY")
+            body=request_body([],prompt,model,effort="none",max_output=4096,stream=True)
+            send=lambda raw:ds.accounted_response(raw,stopped=lambda:not authorized())
+            extract=ds_text
+        response=execute_reported_request(runtime,self.ledger,self.lock,
+            provider=name,model=model,decision_sha256=request["request_sha256"],
+            request_body=json.dumps(body,ensure_ascii=False).encode("utf-8"),
+            authorized=authorized,send=send,approved_policy=REPORTED_POLICY,
+            capability_ready=c.capability_ready)
+        raw=None
+        try:
+            if (response.get("status")=="completed" and type(response.get("output")) is list
+                    and all(type(x) is dict and x.get("type") in ("message","reasoning")
+                            for x in response["output"])):
+                raw=extract(response)
+        except Exception:
+            # Usage is already settled; persist invalid text without retry.
+            raw=None
+        return validate_decision_response(request,runtime,{"text":raw})
+
+
 def knowledge_facts(state,project,run_id):
     run=state.get("runs",{}).get(run_id)
     need(type(run) is dict and run.get("project")==project,"MEMORY_V2_SCOPE")
@@ -711,9 +797,13 @@ class ExecutionConsent:
     No automatic renewal, fallback, peer grant, Runtime or API call.
     The pairing key remains in its protected pairing record.
     """
-    def __init__(self,store,pairing,project,*,current_identity,capability_ready=unsupported_execution_capability):
+    def __init__(self,store,pairing,project,*,current_identity,capability_ready=unsupported_execution_capability,
+                 policy=STRICT_POLICY,reported_capability_ready=unsupported_execution_capability):
+        need(policy in (STRICT_POLICY,REPORTED_POLICY),"EXECUTION_BUDGET_POLICY")
         self.store=store;self.pairing=pairing;self.project=project
-        self.current_identity=current_identity;self.capability_ready=capability_ready
+        self.policy=policy
+        self.current_identity=current_identity
+        self.capability_ready=capability_ready if policy==STRICT_POLICY else reported_capability_ready
         self.identity=self._static(self.snapshot())
 
     @staticmethod
@@ -760,18 +850,20 @@ class ExecutionConsent:
     @classmethod
     def provision(cls,store,pairing,project,*,issued,deadline,roles,provider_identity,catalog,
                   current_identity,approved,policy=STRICT_POLICY,max_ticks=40,max_decisions=10,
-                  tokens=30000,capability_ready=unsupported_execution_capability):
+                  tokens=30000,capability_ready=unsupported_execution_capability,
+                  reported_capability_ready=unsupported_execution_capability):
         from copy import deepcopy
         need(approved is True,"EXECUTION_CONSENT")
-        need(policy==STRICT_POLICY,"EXECUTION_BUDGET_POLICY")
-        need(capability_ready() is True,"UNSUPPORTED_CAPABILITY:PROVIDER_HARD_TOKEN_BOUND")
+        need(policy in (STRICT_POLICY,REPORTED_POLICY),"EXECUTION_BUDGET_POLICY")
+        ready=capability_ready if policy==STRICT_POLICY else reported_capability_ready
+        need(ready() is True,"UNSUPPORTED_CAPABILITY:PROVIDER_ROUTE")
         need(old.integer(issued,1,2**63-1) and old.integer(deadline,issued+1,issued+1800)
              and old.integer(max_ticks,1,40) and old.integer(max_decisions,1,10)
              and old.integer(tokens,1,30000),"EXECUTION_LIMITS")
         cls._roles(roles,provider_identity,catalog)
         need(current_identity()==provider_identity,"EXECUTION_PROVIDER_IDENTITY")
         def tx(state):
-            need(capability_ready() is True and current_identity()==provider_identity,
+            need(ready() is True and current_identity()==provider_identity,
                  "EXECUTION_SETUP_CHANGED")
             binding=cls._binding(state,pairing,project)
             sid=pairing.session_id
@@ -784,7 +876,8 @@ class ExecutionConsent:
                 max_ticks=max_ticks,max_decisions=max_decisions,tokens=tokens,
                 roles=deepcopy(roles),provider_identity=dict(provider_identity),revoked=False)
         store.change(tx)
-        return cls(store,pairing,project,current_identity=current_identity,capability_ready=capability_ready)
+        return cls(store,pairing,project,current_identity=current_identity,capability_ready=capability_ready,
+                   policy=policy,reported_capability_ready=reported_capability_ready)
 
     def snapshot(self):
         state=self.store.read()
@@ -793,7 +886,7 @@ class ExecutionConsent:
         need(old.keys(row,tuple(binding)+("schema","policy","issued","deadline","max_ticks",
                     "max_decisions","tokens","roles","provider_identity","revoked"))
              and type(row["schema"]) is int and row["schema"]==1
-             and all(row[k]==v for k,v in binding.items()) and row["policy"]==STRICT_POLICY
+             and all(row[k]==v for k,v in binding.items()) and row["policy"]==self.policy
              and old.integer(row["issued"],1,2**63-1)
              and old.integer(row["deadline"],row["issued"]+1,row["issued"]+1800)
              and old.integer(row["max_ticks"],1,40) and old.integer(row["max_decisions"],1,10)
@@ -875,10 +968,15 @@ def prepare_consented_execution(consent,scheduler,control,*,allowed,
             approved=True,authorized=current,max_ticks=cfg["max_ticks"],
             control_transport=control_transport or client.control_post,
             data_transport=data_transport or client.loopback_post,now=now)
-        need(current(),"EXECUTION_AUTHORITY")
+        need(current() and cfg["deadline"]<=link.peer_expires,"EXECUTION_PEER_DEADLINE")
         budget=Budget(turns=cfg["max_ticks"],tools=cfg["max_ticks"],requests=cfg["max_decisions"]+1,
                       tokens=cfg["tokens"],seconds=cfg["deadline"]-cfg["issued"],interval=0,early_done=False)
         rt=Runtime(store,"hlt-v2:"+sid,consent.project,budget,control,notify,run_id=rid)
+        if rid is None and cfg["policy"]==REPORTED_POLICY:
+            rt.data["provider_budget_policy"]=REPORTED_POLICY
+            rt.save()
+        need(rt.data.get("provider_budget_policy",STRICT_POLICY)==cfg["policy"],
+             "EXECUTION_BUDGET_POLICY_CHANGED")
         dj=DecisionJournal(link.journal,rt,create=True,max_decisions=cfg["max_decisions"],
                            deadline=cfg["deadline"]) if rid is None else DecisionJournal(link.journal,rt)
         need(rt.budget==budget and dj.snapshot()["deadline"]==cfg["deadline"]
@@ -896,6 +994,52 @@ def prepare_consented_execution(consent,scheduler,control,*,allowed,
     except BaseException:
         if link is not None:link.close()
         consent.revoke()
+        raise
+
+
+def start_reported_host(store,pairing,project,scheduler,control,ledger,ledger_lock,*,
+                        approved,allowed,roles,provider_identity,current_identity,catalog,
+                        session_for,deepseek_client,capability_ready,now,
+                        control_transport=None,data_transport=None,notify=lambda *_:None):
+    """Explicit single fresh finite run. No startup automation or grant renewal.
+    The caller owns the desktop setup/cancellation gate and the peer must
+    independently authorize its fixed synthetic endpoint.
+    """
+    need(approved is True and allowed() is True,"EXECUTION_CONSENT")
+    need(capability_ready() is True,"UNSUPPORTED_CAPABILITY:REPORTED_PROVIDER_ROUTE")
+    from app import hlt_v2_client as client
+    with scheduler.lock:
+        need(not scheduler.updating and not scheduler.jobs and allowed() is True,
+             "EXECUTION_HOST_BUSY")
+    peer_expires=client.fresh_execution_deadline(store,pairing,project,allowed=allowed,now=now,
+        control_transport=control_transport or client.control_post,
+        data_transport=data_transport or client.loopback_post)
+    issued=now()
+    deadline=min(issued+1800,peer_expires)
+    need(issued<deadline,"EXECUTION_PEER_DEADLINE")
+    with scheduler.lock:
+        need(not scheduler.updating and not scheduler.jobs and allowed() is True,
+             "EXECUTION_HOST_BUSY")
+        consent=ExecutionConsent.provision(store,pairing,project,issued=issued,
+            deadline=deadline,roles=roles,provider_identity=provider_identity,
+            current_identity=current_identity,catalog=catalog,approved=True,
+            policy=REPORTED_POLICY,reported_capability_ready=capability_ready)
+    link=None
+    try:
+        link,rt,dj=prepare_consented_execution(consent,scheduler,control,allowed=allowed,
+            control_transport=control_transport,data_transport=data_transport,now=now,notify=notify)
+        decide=ReportedProviderDecision(consent,ledger,ledger_lock,catalog=catalog,
+            session_for=session_for,deepseek_client=deepseek_client,now=now)
+        return submit_execution(link,rt,dj,scheduler,allowed=allowed,decide=decide,
+            capability_ready=capability_ready,consent=consent)
+    except BaseException:
+        try:
+            if link is not None:
+                stop_consented_peer(consent,control_transport=link.control.transport,
+                    data_transport=link.data_transport,now=now)
+            else:consent.revoke()
+        finally:
+            if link is not None:link.close()
         raise
 
 

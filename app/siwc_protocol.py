@@ -32,6 +32,8 @@ import threading
 _egress_lock=threading.Lock()
 _ordinary_in_flight=0
 _strict_in_flight=False
+_strict_owner=None
+_dispatch_permit=None
 
 @contextmanager
 def ordinary_provider_egress():
@@ -45,14 +47,49 @@ def ordinary_provider_egress():
 
 @contextmanager
 def strict_provider_egress():
-    global _strict_in_flight
+    global _strict_in_flight,_strict_owner
     with _egress_lock:
         if _strict_in_flight or _ordinary_in_flight:
             raise ProtocolError("PROVIDER_EGRESS_BUSY")
         _strict_in_flight=True
+        _strict_owner=threading.get_ident()
     try:yield
     finally:
-        with _egress_lock:_strict_in_flight=False
+        with _egress_lock:
+            _strict_in_flight=False
+            _strict_owner=None
+
+
+@contextmanager
+def accounted_provider_dispatch(provider,body,authorized):
+    """Internal one-shot permit after durable accounting claim, not a grant."""
+    global _dispatch_permit
+    if provider not in ("GPT","DeepSeek") or type(body) is not bytes:
+        raise ProtocolError("ACCOUNTED_DISPATCH_BINDING")
+    if authorized() is not True:raise ProtocolError("ACCOUNTED_DISPATCH_DENIED")
+    permit=dict(provider=provider,digest=hashlib.sha256(body).digest(),
+                authorized=authorized,used=False)
+    with _egress_lock:
+        if not _strict_in_flight or _strict_owner!=threading.get_ident() or _dispatch_permit is not None:
+            raise ProtocolError("ACCOUNTED_DISPATCH_UNAVAILABLE")
+        _dispatch_permit=permit
+    try:yield
+    finally:
+        with _egress_lock:
+            if _dispatch_permit is permit:_dispatch_permit=None
+
+
+def consume_accounted_dispatch(provider,body):
+    """Consume on owning thread before opening the existing transport."""
+    with _egress_lock:
+        permit=_dispatch_permit
+        if (not _strict_in_flight or _strict_owner!=threading.get_ident()
+                or permit is None or permit["used"] or permit["provider"]!=provider
+                or type(body) is not bytes
+                or not hmac.compare_digest(permit["digest"],hashlib.sha256(body).digest())):
+            raise ProtocolError("ACCOUNTED_DISPATCH_UNAVAILABLE")
+        permit["used"]=True
+    if permit["authorized"]() is not True:raise ProtocolError("ACCOUNTED_DISPATCH_DENIED")
 
 
 

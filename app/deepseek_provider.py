@@ -5,7 +5,7 @@ import re
 import time
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
-from app.siwc_protocol import ordinary_provider_egress, ProtocolError
+from app.siwc_protocol import ordinary_provider_egress, ProtocolError, consume_accounted_dispatch
 
 MODELS=("deepseek-flash","deepseek-v4-pro")
 EFFORTS=("none","low","high","max")
@@ -102,6 +102,11 @@ def parse_sse(stream,*,stopped=lambda:False,on_delta=lambda _:None,timeout=180):
 class DeepSeekClient:
     def __init__(self,key):
         self._key=normalize_key(key)
+    def account_identity(self):
+        # Local consent binding only; never include in model requests or exports.
+        import hashlib
+        return hashlib.sha256(b"HLT-DEEPSEEK-KEY-V1\0"+self._key.encode("utf-8")).hexdigest()
+
     def _request(self,path,body=None):
         if path not in ("/responses","/user/balance"):raise DeepSeekError("未許可の接続先")
         data=None if body is None else json.dumps(body,ensure_ascii=False).encode("utf-8")
@@ -130,6 +135,22 @@ class DeepSeekClient:
                 return r
         except HTTPError as exc:raise DeepSeekError("DeepSeek HTTP "+str(exc.code)) from None
         except (URLError,OSError):raise DeepSeekError("DeepSeek通信エラー。自動再送はしません") from None
+    def accounted_response(self,body,*,stopped=lambda:False):
+        if type(body) is not bytes or len(body)>MAX_BODY:raise DeepSeekError("ACCOUNTED_REQUEST")
+        try:
+            data=json.loads(body.decode("utf-8"))
+            if type(data) is not dict or type(data["input"]) is not list or len(data["input"])!=1:
+                raise ValueError()
+            expected=request_body([],data["input"][0]["content"],data["model"],
+                data["reasoning"]["effort"],data["max_output_tokens"],True)
+            if json.dumps(expected,ensure_ascii=False).encode("utf-8")!=body:raise ValueError()
+        except (ValueError,UnicodeError,KeyError,TypeError,DeepSeekError):
+            raise DeepSeekError("ACCOUNTED_REQUEST") from None
+        if stopped():raise DeepSeekError("ACCOUNTED_DISPATCH_DENIED")
+        try:consume_accounted_dispatch("DeepSeek",body)
+        except ProtocolError as exc:raise DeepSeekError(str(exc)) from None
+        return self._call_network("/responses",expected,stopped=stopped)
+
     def balance(self):
         r=self._call("/user/balance")
         if type(r.get("is_available")) is not bool or not isinstance(r.get("balance_infos"),list):

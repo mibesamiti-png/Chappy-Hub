@@ -152,7 +152,12 @@ def validate_response(raw,key,req,app):
     require(type(res["v"]) is int and res["v"]==1 and res["kind"]=="response","HLT_VERSION")
     require(all(res[k]==req[k] and type(res[k]) is type(req[k]) for k in ("pairing_id","session_id","request_id","op","seq"))
         and hexstr(res["request_sha256"],64) and hmac.compare_digest(res["request_sha256"],digest(req)),"HLT_BINDING")
-    body=res["body"];op=req["op"]
+    return validate_response_body(res["body"],req,app)
+
+
+def validate_response_body(body,req,app):
+    """Existing semantic checks, independent of the outer transport digest."""
+    op=req["op"]
     if op=="status":validate_status(body,app)
     elif op=="tick":validate_tick(body)
     elif op=="receipt":
@@ -355,6 +360,14 @@ class DecisionJournal:
     Decisions and provider attempts are stored in the private Store only.
     Trusted host must supply separate per-request egress/authority checks.
     """
+    namespace="hlt_decisions"
+    def answer_digest(self,answer):return digest(answer)
+    def record_bytes(self,row):return canonical(row)
+    def validate_saved_answer(self,answer):return decision(answer)
+    def validate_answer(self,answer):
+        decision(answer)
+        require(len(canonical(answer))<=MAX_BYTES-1024,"HLT_DECISION_SIZE")
+        return answer
     def __init__(self,journal,runtime,*,create=False,max_decisions=None,deadline=None):
         self.j=journal;self.rt=runtime
         require(runtime.store is journal.store and runtime.project==journal.binding["project"],"HLT_RUNTIME_PROJECT")
@@ -366,7 +379,7 @@ class DecisionJournal:
                 require(not transport["ticks"] and not transport["stop_latched"]
                     and runtime.data["requests"]==runtime.data["tools"]==runtime.data["turns"]==0
                     and runtime.data["state"]=="queued","HLT_DECISION_INITIAL_STATE")
-                rows=s.setdefault("hlt_decisions",{})
+                rows=s.setdefault(self.namespace,{})
                 require(journal.sid not in rows,"HLT_DECISION_ALREADY_BOUND")
                 rows[journal.sid]={"binding":self.binding,"max_decisions":max_decisions,
                     "deadline":deadline,"last_clock":0,"decisions":[]}
@@ -375,7 +388,7 @@ class DecisionJournal:
         self.snapshot()
     def _row(self,s):
         self.j._row(s)
-        r=s.get("hlt_decisions",{}).get(self.j.sid)
+        r=s.get(self.namespace,{}).get(self.j.sid)
         require(keys(r,("binding","max_decisions","deadline","last_clock","decisions"))
             and r["binding"]==self.binding and integer(r["max_decisions"],1,10)
             and integer(r["deadline"],1,2**63-1) and integer(r["last_clock"],0,r["deadline"])
@@ -384,15 +397,15 @@ class DecisionJournal:
         for i,d in enumerate(r["decisions"]):
             require(keys(d,("cycle","stage","request_sha256","answer","answer_sha256"))
                 and integer(d["cycle"],1,2) and d["stage"] in STAGES
-                and hexstr(d["request_sha256"],64) and len(canonical(d))<=131072,"HLT_DECISION_JOURNAL")
+                and hexstr(d["request_sha256"],64) and len(self.record_bytes(d))<=131072,"HLT_DECISION_JOURNAL")
             identity=(d["cycle"],d["stage"])
             require(identity not in seen,"HLT_DECISION_DUPLICATE");seen.add(identity)
             if d["answer"] is None:
                 require(i==len(r["decisions"])-1 and d["answer_sha256"] is None,"HLT_DECISION_PENDING")
             else:
-                decision(d["answer"])
+                self.validate_saved_answer(d["answer"])
                 require(all(d["answer"][k]==d[k] for k in ("cycle","stage","request_sha256"))
-                    and d["answer_sha256"]==digest(d["answer"]),"HLT_DECISION_CHANGED")
+                    and d["answer_sha256"]==self.answer_digest(d["answer"]),"HLT_DECISION_CHANGED")
         return r
     def snapshot(self):return self._row(self.j.store.read())
     def clock(self,now):
@@ -432,14 +445,13 @@ class DecisionJournal:
         payload=decide(request,rt)
         require(rt.data["requests"]==before+1 and rt.data["usage_missing"]==0
             and rt.data["phase"]=="response_received","HLT_PROVIDER_ACCOUNTING")
-        answer=decision(dict(identity,payload=payload))
-        require(len(canonical(answer))<=MAX_BYTES-1024,"HLT_DECISION_SIZE")
+        answer=self.validate_answer(dict(identity,payload=payload))
         self.clock(now())
         require(allowed(request) is True,"HLT_EGRESS_DENIED")
         def commit(s):
             r=self._row(s);d=r["decisions"][-1]
             require(all(d[k]==v for k,v in identity.items()) and d["answer"] is None,"HLT_DECISION_CHANGED")
-            d.update(answer=answer,answer_sha256=digest(answer))
+            d.update(answer=answer,answer_sha256=self.answer_digest(answer))
         self.j.store.change(commit)
         return answer
 
@@ -805,14 +817,19 @@ def acceptance_prompt(request,template,*,typed_analysis=False):
     return objective+instruction+"\n"+canonical({"stage":stage,"cycle":cycle,
         "context":request["context"],"response_template":model_template}).decode("ascii")
 
-def validate_acceptance_payload(value,template,request):
+def validate_acceptance_payload(value,template,request,*,communication_profile=None):
     """Preflight the existing Lab semantic contract; Lab remains authoritative.
     Reject before tick mutation, without repair, fallback or automatic retry.
     """
     stage=request["stage"];ctx=request["context"]
-    require(len(json.dumps(value,ensure_ascii=False))<=(4096 if stage=="PLAN" else 8192),"HLT_PROVIDER_SIZE")
+    if communication_profile is None:
+        require(len(json.dumps(value,ensure_ascii=False))<=(4096 if stage=="PLAN" else 8192),"HLT_PROVIDER_SIZE")
+    else:
+        from app.hlt_v2_codec import PROFILE_SHA256, PAYLOAD_BYTES, canonical as v2_canonical
+        require(communication_profile==PROFILE_SHA256,"HLT_PROVIDER_PROFILE")
+        require(len(v2_canonical(value))<=PAYLOAD_BYTES,"HLT_PROVIDER_SIZE")
     def txt(v,needed=True):
-        return type(v) is str and len(v)<=300 and v==v.strip() and all(c.isprintable() for c in v) and (bool(v) or not needed)
+        return type(v) is str and (communication_profile is not None or len(v)<=300) and v==v.strip() and all(c.isprintable() for c in v) and (bool(v) or not needed)
     def budget(obj,lo=1):
         return integer(obj.get("budget_minutes"),lo,30 if lo else 0) and integer(obj.get("max_tests"),lo,3 if lo else 0)
     def plan(p,t):
@@ -920,7 +937,7 @@ class SavedProjectBinding:
         return digest({k:v for k,v in r.items() if k not in ("revoked","run_id")})
 
     @classmethod
-    def provision(cls,store,project,pairing,*,issued,deadline,max_ticks,max_decisions,tokens,roles,approved,provider_identity=None):
+    def provision(cls,store,project,pairing,*,issued,deadline,max_ticks,max_decisions,tokens,roles,approved,provider_identity=None,catalog=None,expected_root=None):
         require(approved is True and integer(issued,1,2**63-1) and integer(deadline,issued+1,issued+1800)
             and integer(max_ticks,1,40) and integer(max_decisions,1,10) and integer(tokens,1,100000)
             and keys(roles,STAGES),"HLT_SETUP")
@@ -939,10 +956,16 @@ class SavedProjectBinding:
         def action(s):
             project_row=s.get("projects",{}).get(project)
             require(type(project_row) is dict and type(project_row.get("root")) is str and bool(project_row["root"]),"HLT_PROJECT_MISSING")
+            require(expected_root is None or project_row["root"]==expected_root,"HLT_SETUP_STALE")
             cfg["project_root_sha256"]=digest(project_row["root"])
             rows=s.setdefault("hlt_project_bindings",{})
             require(pairing.session_id not in rows and len(rows)<16
                 and not any(x["project"]==project and not x["revoked"] and issued<x["deadline"] for x in rows.values()),"HLT_SETUP_ALREADY_BOUND")
+            if catalog is not None:
+                require(type(catalog) is list and all(type(x) is dict for x in catalog),"HLT_GPT_CATALOG")
+                require(all(any(x.get("slug")==role["model"] for x in catalog)
+                    for role in roles.values() if role["provider"]=="GPT"),"HLT_GPT_MODEL")
+                s.setdefault("hlt_catalogs",{})[pairing.session_id]=list(catalog)
             rows[pairing.session_id]=cfg
         store.change(action)
         return cls(store,project,pairing.session_id)
@@ -1180,7 +1203,11 @@ def local_memory_projection(state, run):
     pairing=Pairing(cfg["port"],cfg["pairing_id"],sid,bytes.fromhex(cfg["key"]),cfg["app"])
     j=StoreJournal(snapshot,pairing,project)
     d=DecisionJournal(j,SimpleNamespace(store=snapshot,project=project,id=rid))
-    ticks=j.snapshot()["ticks"];decisions=d.snapshot()["decisions"]
+    return project_saved_hlt(j.snapshot()["ticks"],d.snapshot()["decisions"])
+
+
+def project_saved_hlt(ticks,decisions,*,communication_profile=None):
+    """Shared saved receipt/decision projection; caller validates journal identity."""
     contexts={};measurements=[];compute=0
     for t in ticks:
         result=t["result"]
@@ -1221,7 +1248,7 @@ def local_memory_projection(state, run):
         q=contexts[identity];p=entry["answer"]["payload"]
         template=trading_lab_template(q)
         validate_provider_payload(p,template)
-        validate_acceptance_payload(p,template,q)
+        validate_acceptance_payload(p,template,q,communication_profile=communication_profile)
         last={"provenance":"SAVED_DECISION_UNVERIFIED_CLAIM","status":"SAVED",
             "cycle":entry["cycle"],"stage":entry["stage"],"answer_sha256":entry["answer_sha256"],
             "payload":p}
@@ -1248,7 +1275,13 @@ def verify_hlt_analysis_claims(state,run_id,request,claims):
     from app.foundation_store import LocalKnowledge
     r=state.get("runs",{}).get(run_id)
     require(type(r) is dict and r.get("id")==run_id and request["stage"]=="ANALYSIS","HLT_TYPED_ANALYSIS_SCOPE")
-    view=local_memory_projection(state,r)
+    return compare_hlt_analysis_claims(r,request,claims,local_memory_projection(state,r))
+
+
+def compare_hlt_analysis_claims(r,request,claims,view):
+    """Shared typed comparison with a validated version-specific projection."""
+    from app.foundation_store import LocalKnowledge
+    run_id=r["id"]
     matches=[x for x in view["measurements"]["results"]
              if x["cycle"]==request["cycle"] and x["request_sha256"]==request["request_sha256"]]
     require(len(matches)==1,"HLT_TYPED_ANALYSIS_EVIDENCE")

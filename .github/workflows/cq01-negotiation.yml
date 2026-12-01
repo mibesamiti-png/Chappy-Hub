@@ -1,0 +1,23 @@
+name: CQ01 N1 contract fixture
+on:
+  push:
+    branches: ['chappy-work/communication-audit-20261130']
+    paths:
+      - 'app/cq01_negotiation_fixture.py'
+      - 'dev_cq01_negotiation_test.py'
+      - '.github/workflows/cq01-negotiation.yml'
+permissions:
+  contents: read
+jobs:
+  negotiation:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest -v dev_cq01_negotiation_test

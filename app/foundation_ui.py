@@ -323,6 +323,22 @@ class FoundationApp(BaseApp):
         self.streams.pop(cid,None)
         self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit,objective),root)
 
+    def memory_evidence_projection(self,state,run):
+        link=getattr(self,"hlt_link",None)
+        if link and run["conversation"].startswith("hlt:"):
+            return link.hlt.local_memory_projection(state,run)
+        return {}
+
+    def memory_knowledge_facts(self,state,project,run_id):
+        link=getattr(self,"hlt_link",None)
+        if not link:return []
+        return link.hlt.local_knowledge_facts(state,project,run_id)
+
+    def memory_capture_knowledge(self,project,run_id):
+        link=getattr(self,"hlt_link",None)
+        if not link:raise ProtocolError('知識の取得元がありません')
+        return link.hlt.capture_local_knowledge(self.store,project,run_id)
+
     def runs_dialog(self):
         if self.run_view and self.run_view.winfo_exists():self.run_view.lift();return
         d=tk.Toplevel(self.root);d.title('実行状況・API利用量');d.geometry('920x650');self.run_view=d
@@ -337,7 +353,7 @@ class FoundationApp(BaseApp):
             rid=simpledialog.askstring('再開','再開する実行ID。未確定の通信・ツール操作は再送しません。',parent=d)
             runs=self.store.read().get('runs',{})
             if rid in runs:
-                if runs[rid].get('memory_policy_only') or runs[rid].get('provider') in ('Debug','Joint','DeepSeek','Batch'):
+                if runs[rid].get('conversation','').startswith('hlt-v2:') or runs[rid].get('memory_policy_only') or runs[rid].get('provider') in ('Debug','Joint','DeepSeek','Batch'):
                     raise ProtocolError('この実行の自動再開は未対応です。保存済み成果を確認してください')
                 self.cid=runs[rid]['conversation'];self.book.select(self.cid);self.reload_sessions()
                 self.prompt.delete('1.0','end');self.prompt.insert('1.0',runs[rid].get('prompt','続けてください'))
@@ -358,7 +374,7 @@ class FoundationApp(BaseApp):
             if not r:raise ProtocolError('実行が見つかりません')
             link=getattr(self,"hlt_link",None)
             value=local_run_memory(self.store,rid,project=r['project'],conversation=r['conversation'],
-                evidence_projector=link.hlt.local_memory_projection if link else None)
+                evidence_projector=self.memory_evidence_projection)
             w=tk.Toplevel(d);w.title('保存済み短期メモリ・外部送信なし');w.geometry('780x560')
             view=tk.Text(w,wrap='word');view.pack(fill='both',expand=True)
             view.insert('1.0',json.dumps(value,ensure_ascii=False,indent=2))
@@ -382,7 +398,7 @@ class FoundationApp(BaseApp):
                 if i<0:raise ProtocolError('プロジェクトを選択してください')
                 return ids[i]
             def refresh():
-                rows=LocalKnowledge(self.store,selected()).inspect(link.hlt.local_knowledge_facts)
+                rows=LocalKnowledge(self.store,selected()).inspect(self.memory_knowledge_facts)
                 text.configure(state='normal');text.delete('1.0','end')
                 text.insert('1.0',json.dumps(rows,ensure_ascii=False,indent=2))
                 text.configure(state='disabled')
@@ -391,13 +407,13 @@ class FoundationApp(BaseApp):
                 rid=simpledialog.askstring('保存済み人工結果を記憶','完了したHLT実行ID（外部送信なし）',parent=w)
                 if not rid:return
                 if not messagebox.askyesno('ローカル保存','固定人工実測値7項目を選択したプロジェクトに記憶します。AI送信・再実行・許可付与は行いません。',parent=w):return
-                link.hlt.capture_local_knowledge(self.store,p,rid)
+                self.memory_capture_knowledge(p,rid)
                 refresh()
             def disable():
                 p=selected();kb=LocalKnowledge(self.store,p)
                 key=simpledialog.askstring('知識の無効化','知識ID（元の証拠と履歴は保持）',parent=w)
                 if not key:return
-                row=next((x for x in kb.inspect(link.hlt.local_knowledge_facts) if x['id']==key),None)
+                row=next((x for x in kb.inspect(self.memory_knowledge_facts) if x['id']==key),None)
                 if not row or row['history'][-1]['status']!='ACTIVE':
                     raise ProtocolError('有効な知識が見つかりません')
                 if messagebox.askyesno('無効化','この知識を無効化しますか？',parent=w):
@@ -436,7 +452,7 @@ class FoundationApp(BaseApp):
                 raise ProtocolError('MEMORY_MODEL_REVIEW_SCOPE')
             link=getattr(self,'hlt_link',None)
             if link is None:raise ProtocolError('知識の取得元がありません')
-            adapter=link.hlt.local_knowledge_facts
+            adapter=self.memory_knowledge_facts
             review_scope={'account':scope['account'],'project':pid,'conversation':cid,**deepcopy(review_source)}
             prompt=model_review_prompt(prompt,review_scope['fields'])
             view=select_memory_for_source(self.store,adapter,**review_scope)
@@ -605,7 +621,7 @@ class FoundationApp(BaseApp):
                 link=getattr(self,'hlt_link',None)
                 if not link:raise ProtocolError('知識の取得元がありません')
                 groups={}
-                for row in LocalKnowledge(self.store,project).inspect(link.hlt.local_knowledge_facts):
+                for row in LocalKnowledge(self.store,project).inspect(self.memory_knowledge_facts):
                     fact=row['history'][-1]['fact']
                     if row['verification']=='RECEIPT_BOUND' and fact['field'] in MODEL_REVIEW_FIELDS:
                         groups.setdefault((fact['run_id'],fact['result_sha256']),set()).add(fact['field'])
@@ -634,7 +650,7 @@ class FoundationApp(BaseApp):
         def refresh_failures():
             scope();flist.delete(*flist.get_children());frows.clear()
             link=getattr(self,'hlt_link',None)
-            adapter=link.hlt.local_knowledge_facts if link else lambda *args:[]
+            adapter=self.memory_knowledge_facts
             for row in failures.inspect(adapter):
                 e=row['record']['event'];fact=e['observed'];iid=row['id'];frows[iid]=row
                 flist.insert('','end',iid=iid,values=(fact['field'],e['asserted_value'],fact['value'],fact['unit'],row['verification']))

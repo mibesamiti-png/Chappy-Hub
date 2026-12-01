@@ -14,6 +14,349 @@ from app.foundation_store import Store
 ROOT=Path(__file__).resolve().parent
 
 class DesktopIntegrationTests(unittest.TestCase):
+
+    def test_qa01_public_report_closed_projection_and_public_only_digest(self):
+        from app.hlt_desktop import public_evidence_report,public_report_file
+        payload=dict(schema=1,classification='LOCAL_ONLY',outcome='STOPPED_OR_PARTIAL',
+            source_sha256='PRIVATE_HASH_CANARY',evidence=dict(scope=h.SCOPE,session='PRIVATE_SESSION_CANARY',
+                revoked=True,runtime=dict(state='needs_review',error='PRIVATE_RAW_CANARY',requests=5,
+                    input_tokens=4895,output_tokens=1542,hlt_provider_attempts=[{'raw':'SECRET_RESPONSE_CANARY'}]),
+                provider_usage={'runtime_ledger_reconciled':True,'attempts':[{'key':'SECRET_KEY_CANARY'}]},
+                ticks=[{'result':'PRIVATE_RECEIPT_CANARY'}],decisions=[{'answer':'SECRET_ANSWER_CANARY'}],
+                mutation_intents=10,mutation_receipts=10,fixed_computation_receipts=1))
+        record={'payload':payload,'sha256':h.digest(payload)}
+        out=public_evidence_report(h,record);path,content=public_report_file(h,record)
+        self.assertEqual(out['report_sha256'],h.digest(out['report']))
+        self.assertEqual(path,'chappy-reports/hlt/'+out['report_sha256']+'.json')
+        self.assertNotIn('CANARY',content)
+        self.assertEqual(out['report']['provider_requests'],5)
+        self.assertEqual(out['report']['reason_code'],'UNKNOWN')
+        self.assertEqual(out['report']['lab_db_save'],'UNVERIFIED')
+        payload['evidence']['session']='DIFFERENT_PRIVATE_ID'
+        changed={'payload':payload,'sha256':h.digest(payload)}
+        self.assertEqual(public_report_file(h,changed),(path,content))
+        with self.assertRaisesRegex(h.HLTError,'HLT_EVIDENCE_CHANGED'):public_report_file(h,record)
+
+    def test_qa01_public_report_exact_approval_no_overwrite_and_readback(self):
+        import asyncio
+        from contextlib import asynccontextmanager
+        from app.hlt_desktop import public_report_file,publish_public_evidence,PUBLIC_REPORT_TARGET
+        from app.github_project_write_tools import ProjectWriteTools,blob_sha
+        payload=dict(schema=1,classification='LOCAL_ONLY',outcome='STOPPED_OR_PARTIAL',
+            evidence=dict(scope=h.SCOPE,runtime={'state':'stopped'},provider_usage={}))
+        record=dict(payload=payload,sha256=h.digest(payload))
+        path,content=public_report_file(h,record)
+        config=('fixture',*PUBLIC_REPORT_TARGET,'secret-token')
+        remote={};writes=[];calls=[];fault=[False]
+        @asynccontextmanager
+        async def opener(*args):
+            calls.append(args)
+            bridge=ProjectWriteTools(*PUBLIC_REPORT_TARGET);bridge.bound=True
+            async def invoke(name,args):
+                if name=='read_before':return remote.get(args['path'])
+                self.assertEqual(name,'create_or_update_file')
+                self.assertNotIn('sha',args)
+                self.assertEqual(args['path'],path)
+                self.assertEqual(args['content'],content)
+                writes.append(1)
+                remote[path]={'sha':blob_sha(content),'content':content if not fault[0] else 'changed'}
+                return {}
+            yield bridge,invoke
+        def publish(approved=True,expected=content,target=config):
+            return asyncio.run(publish_public_evidence(h,record,target,approved_path=path,
+                approved_content=expected,allowed=lambda:approved,opener=opener))
+        with self.assertRaisesRegex(h.HLTError,'HLT_REPORT_APPROVAL'):publish(False)
+        with self.assertRaisesRegex(h.HLTError,'HLT_REPORT_APPROVAL'):publish(expected='different')
+        with self.assertRaisesRegex(h.HLTError,'HLT_REPORT_TARGET'):publish(target=('fixture','other','repo','branch','main','token'))
+        self.assertEqual(calls,[])
+        self.assertEqual(publish()['state'],'VERIFIED')
+        self.assertEqual(publish()['state'],'ALREADY_VERIFIED')
+        self.assertEqual(len(writes),1)
+        remote[path]={'sha':'wrong','content':'different'}
+        with self.assertRaisesRegex(h.HLTError,'HLT_REPORT_EXISTS'):publish()
+        self.assertEqual(len(writes),1)
+        remote.clear();fault[0]=True
+        with self.assertRaisesRegex(Exception,'readback'):publish()
+        self.assertEqual(len(writes),2)
+
+
+    def test_qa01_local_evidence_capture_immutable_restart_and_partial(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        class Fixture:
+            def __init__(self):
+                self.data={'hlt_project_bindings':{'s':{'run_id':'r','revoked':True,'key':'SECRET_KEY'}},
+                    'runs':{'r':{'state':'needs_review','requests':1,'input_tokens':5,'output_tokens':2,
+                        'usage_missing':0,'hlt_provider_attempts':[]}},
+                    'hlt_sessions':{'s':{'ticks':[{'seq':1,'request_sha256':'a','result':None}]}}}
+                self.writes=0
+            def read(self):return deepcopy(self.data)
+            def change(self,action):
+                fresh=deepcopy(self.data);out=action(fresh);self.data=fresh;self.writes+=1;return deepcopy(out)
+        store=Fixture();owner=NS(store=store,scheduler=NS(jobs={},updating=False))
+        link=DesktopLink(owner,h)
+        before=store.read();link.auto_capture_evidence(before)
+        self.assertEqual(store.writes,1)
+        rec=link.verified_evidence(store.read(),'s')
+        self.assertEqual(rec['payload']['outcome'],'STOPPED_OR_PARTIAL')
+        self.assertEqual(rec['payload']['lab_db_save'],'UNVERIFIED')
+        self.assertNotIn('SECRET_KEY',json.dumps(rec))
+        self.assertFalse(rec['payload']['evidence']['provider_usage']['runtime_ledger_reconciled'])
+        self.assertEqual({k:v for k,v in store.data.items() if k!='hlt_evidence_snapshots'},before)
+        fresh=DesktopLink(owner,h)
+        self.assertEqual(fresh.capture_evidence('s'),rec)
+        self.assertEqual(store.writes,1)
+        store.data['runs']['r']['error']='changed after capture'
+        self.assertIn('変化',fresh.evidence_status(store.read(),'s'))
+        self.assertEqual(fresh.capture_evidence('s'),rec)
+        store.data['hlt_evidence_snapshots']['s']['payload']['outcome']='FORGED'
+        with self.assertRaisesRegex(h.HLTError,'HLT_EVIDENCE_CHANGED'):fresh.capture_evidence('s')
+        self.assertIn('NEEDS_REVIEW',fresh.evidence_status(store.read(),'s'))
+
+    def test_qa01_evidence_save_failure_no_automatic_repeat_and_stale_rejection(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        state={'hlt_project_bindings':{'s':{'run_id':'r','revoked':True}},
+            'runs':{'r':{'state':'stopped'}},'hlt_sessions':{'s':{'ticks':[]}}}
+        calls=[]
+        def fail(action):calls.append(1);raise OSError('fixture write failure')
+        owner=NS(store=NS(read=lambda:deepcopy(state),change=fail),scheduler=NS(jobs={},updating=False))
+        link=DesktopLink(owner,h)
+        link.auto_capture_evidence(state);link.auto_capture_evidence(state)
+        self.assertEqual(len(calls),1)
+        self.assertIn('NEEDS_REVIEW',link.evidence_status(state,'s'))
+        self.assertNotIn('hlt_evidence_snapshots',state)
+        def stale(action):
+            fresh=deepcopy(state);fresh['runs']['r']['requests']=1
+            return action(fresh)
+        owner.store.change=stale
+        with self.assertRaisesRegex(h.HLTError,'HLT_EVIDENCE_STALE'):link.capture_evidence('s')
+        owner.scheduler.jobs['r']=object()
+        with self.assertRaisesRegex(h.HLTError,'HLT_EVIDENCE_NOT_FINAL'):link.capture_evidence('s')
+        self.assertNotIn('hlt_evidence_snapshots',state)
+
+    def test_qa01_evidence_complete_receipt_not_db_success(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        state={'hlt_project_bindings':{'s':{'run_id':'r','revoked':False}},
+            'runs':{'r':{'state':'completed','hlt_terminal':{'state':'COMPLETE'},
+                'hlt_memory_capture':{'status':'CAPTURED','count':7}}},
+            'hlt_sessions':{'s':{'ticks':[{'seq':1,'result':{'state':'COMPLETE'}}]}}}
+        def change(action):return action(state)
+        owner=NS(store=NS(read=lambda:deepcopy(state),change=change),scheduler=NS(jobs={},updating=False))
+        link=DesktopLink(owner,h)
+        record=link.capture_evidence('s')['payload']
+        self.assertEqual(record['outcome'],'COMPLETE_RECEIPT_RECORDED')
+        self.assertEqual(record['lab_db_save'],'UNVERIFIED')
+        self.assertEqual(record['evidence']['runtime']['hlt_memory_capture']['count'],7)
+
+
+    def test_v2_existing_desktop_stop_and_history_local_only(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        from unittest.mock import patch
+        data={'cq02_v2_setup_intents':{
+                's':dict(project='p',state='CONFIRMED',private='SECRET_CANARY'),
+                'other':dict(project='p',state='CONFIRMED')},
+            'hlt_v2_execution_consents':{'s':dict(revoked=False,deadline=300,max_ticks=40,
+                max_decisions=10,tokens=30000)},
+            'hlt_v2_execution_launches':{'s':dict(run_id='r')},
+            'hlt_v2_sessions':{'s':dict(schema=2,stop_latched=False,ticks=[])},
+            'runs':{'r':dict(state='running',requests=1,input_tokens=10,output_tokens=15)}}
+        stopped=[]
+        class Store:
+            def read(self):return deepcopy(data)
+            def change(self,fn):
+                fresh=deepcopy(data);fn(fresh);data.clear();data.update(fresh)
+        owner=NS(store=Store(),scheduler=NS(jobs={'r':(NS(cid='hlt-v2:s'),None,None),
+            'normal':(NS(cid='chat'),None,None)},stop=lambda rid:stopped.append(rid)))
+        link=DesktopLink(owner,h)
+        with patch('app.hlt_desktop.time.time',return_value=200):
+            before=deepcopy(data)
+            rows=link.snapshot()
+            self.assertEqual(data,before)
+            self.assertEqual(rows[0]['authority'],'LOCAL_ONLY')
+            self.assertEqual(rows[1]['authority'],'NOT_ESTABLISHED')
+            self.assertNotIn('SECRET_CANARY',str(rows))
+            self.assertTrue(link.active())
+            self.assertIn('running',link.current_summary(rows))
+            link.stop_all()
+            self.assertEqual(stopped,['r'])
+            self.assertTrue(data['hlt_v2_execution_consents']['s']['revoked'])
+            self.assertTrue(data['hlt_v2_sessions']['s']['stop_latched'])
+            self.assertEqual(data['cq02_v2_setup_intents'],before['cq02_v2_setup_intents'])
+            self.assertEqual(link.stop_notice,'UNKNOWN')
+            self.assertEqual(link.snapshot()[0]['authority'],'REVOKED')
+            self.assertEqual(link.snapshot()[1]['authority'],'NOT_ESTABLISHED')
+            self.assertFalse(link.stop_threads)
+            self.assertIn('normal',owner.scheduler.jobs)
+        print("CQ02_DESKTOP_STOP PASS local_revocation existing_controls history_no_live_claim",flush=True)
+
+    def test_qa01_current_summary_does_not_hide_active_behind_history(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        data={'hlt_project_bindings':{'a':dict(run_id='r',issued=100,deadline=300,revoked=False),
+            'b':dict(run_id='old',issued=10,deadline=50,revoked=True)},
+            'runs':{'r':{'state':'running'},'old':{'state':'completed','hlt_terminal':{'state':'COMPLETE'}}}}
+        owner=NS(store=NS(read=lambda:data),scheduler=NS(jobs={'r':object()}))
+        link=DesktopLink(owner,h)
+        with patch('app.hlt_desktop.time.time',return_value=200):
+            rows=link.snapshot()
+            summary=link.current_summary(rows)
+            self.assertIn('running',summary)
+            self.assertEqual(summary,link.current_summary(list(reversed(rows))))
+            self.assertEqual(rows[1]['authority'],'REVOKED')
+            self.assertEqual(rows[1]['terminal'],'COMPLETE')
+            link.blocked['b']='fixture review'
+            self.assertEqual(link.snapshot()[1]['authority'],'REVOKED')
+
+    def test_qa01_diagnostic_allowlist_does_not_echo_secret(self):
+        from app.hlt_desktop import setup_diagnostic
+        self.assertIn('HLT_GPT_MODEL',setup_diagnostic('HLT_GPT_MODEL: SECRET_CANARY'))
+        self.assertNotIn('SECRET_CANARY',setup_diagnostic('HLT_GPT_MODEL: SECRET_CANARY'))
+        self.assertEqual(setup_diagnostic('PRIVATE_PATH_SECRET'),setup_diagnostic('HLT_LOCAL_ERROR'))
+        self.assertIn('HLT_TRANSPORT_UNCERTAIN',setup_diagnostic('HLT_TRANSPORT_UNCERTAIN'))
+
+    def test_qa01_actual_settings_geometry_and_read_only_diagnosis(self):
+        import tkinter as tk
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        from app.hlt_desktop import DesktopLink
+        try:root=tk.Tk()
+        except tk.TclError:
+            if os.environ.get('CHAPPY_QA01_TK'):raise
+            self.skipTest('Tk display unavailable; dedicated geometry CI required')
+        root.withdraw()
+        data={'projects':{'p':{'root':'fixture','name':'人工テスト'}},'hlt_project_bindings':{},'runs':{}}
+        owner=NS(root=root,store=NS(read=lambda:deepcopy(data)),scheduler=NS(jobs={},updating=False),
+            busy=False,lab_open=False,catalog=[{'slug':'gpt-fixture'}],model=NS(current=lambda:0),
+            dsmodel=NS(get=lambda:'deepseek-flash'),deepseek_key='fixture')
+        link=DesktopLink(owner,h)
+        try:
+            for count in (0,1,5,16):
+                data['hlt_project_bindings']={str(i):dict(run_id=str(i),revoked=True,issued=10,deadline=20)
+                    for i in range(count)}
+                before=deepcopy(data)
+                link.settings()
+                for size in ('640x480','1000x600','640x480'):
+                    link.window.geometry(size);root.update()
+                    self.assertEqual(len(link.settings_controls),5)
+                    bottom=link.window.winfo_rooty()+link.window.winfo_height()
+                    right=link.window.winfo_rootx()+link.window.winfo_width()
+                    for widget in link.settings_controls:
+                        self.assertTrue(widget.winfo_ismapped())
+                        self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(),bottom)
+                        self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),right)
+                        self.assertGreaterEqual(widget.winfo_rooty(),link.window.winfo_rooty())
+                        self.assertGreaterEqual(widget.winfo_rootx(),link.window.winfo_rootx())
+                    link.settings_controls[3].invoke()
+                self.assertEqual(data,before)
+                link.settings_controls[4].invoke()
+        finally:root.destroy()
+
+
+    def test_qa01_pending_setup_is_invalidated_by_stop_close_and_context_change(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        data={'projects':{'p':{'root':'root-a'}}}
+        owner=NS(store=NS(read=lambda:data),scheduler=NS(jobs={},updating=False),
+            busy=False,lab_open=False,catalog=[{'slug':'gpt-fixture'}],
+            model=NS(current=lambda:0),dsmodel=NS(get=lambda:'deepseek-flash'))
+        link=DesktopLink(owner,h)
+        roles={'PLAN':{'provider':'GPT','model':'gpt-fixture'}}
+        with patch.object(link,'_identity',return_value={'GPT':'fixture'}):
+            generation=link.begin_setup()
+            self.assertTrue(link.busy())
+            self.assertEqual(link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'}),owner.catalog)
+            owner.busy=True
+            with self.assertRaisesRegex(h.HLTError,'HLT_BUSY'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            owner.busy=False
+            data['projects']['p']['root']='root-b'
+            with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            data['projects']['p']['root']='root-a'
+            link.stop_all()
+            self.assertFalse(link.setup_current(generation))
+            with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):
+                link.setup_recheck(generation,'p','root-a',roles,{'GPT':'fixture'})
+            newer=link.begin_setup()
+            link.finish_setup(generation)
+            self.assertTrue(link.setup_current(newer))
+            link.shutdown()
+            self.assertFalse(link.setup_current(newer))
+            self.assertFalse(link.busy())
+
+    def test_v2_launch_cancel_and_submission_handoff(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        link=DesktopLink(NS(),h)
+        generation=link.begin_setup()
+        cancel=link.begin_v2_start(generation)
+        self.assertFalse(cancel.is_set())
+        link.cancel_setup()
+        self.assertTrue(cancel.is_set())
+        self.assertFalse(link.setup_current(generation))
+        newer=link.begin_setup()
+        active=link.begin_v2_start(newer)
+        link.finish_v2_start(generation,cancel)
+        self.assertIs(link.v2_start_cancel,active)
+        self.assertTrue(link.setup_current(newer))
+        link.finish_v2_start(newer,active)
+        link.cancel_setup()
+        self.assertFalse(active.is_set())
+        self.assertFalse(link.busy())
+
+    def test_qa01_probe_completion_defers_while_other_operation_busy(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        owner=NS(store=NS(read=lambda:{}),scheduler=NS(updating=False,jobs={}),busy=True,lab_open=False)
+        link=DesktopLink(owner,h);submitted=[]
+        link.runs['fixture']=NS(submit=lambda:submitted.append(1))
+        link.probes['fixture']=object()
+        link.results.put(('probe','fixture',{'authorized':True,'state':'WAITING'}))
+        link.poll()
+        self.assertEqual(submitted,[])
+        self.assertIn('fixture',link.next_probe)
+        self.assertNotIn('fixture',link.attempted)
+
+    def test_qa01_binding_catalog_atomic_and_expected_root(self):
+        from copy import deepcopy
+        class AtomicFixture:
+            def __init__(self):
+                self.state={'projects':{'p':{'root':'root-a'}}};self.changes=0;self.fail=False
+            def read(self):return deepcopy(self.state)
+            def change(self,action):
+                self.changes+=1
+                value=deepcopy(self.state);result=action(value)
+                if self.fail:raise OSError('fixture write failure')
+                self.state=value;return result
+        store=AtomicFixture()
+        pairing=h.Pairing(12345,'a'*32,'b'*32,b'c'*32,'Chappy-Trading-Lab')
+        roles={stage:dict(provider='GPT',model='gpt-fixture') for stage in h.STAGES}
+        def provision(root='root-a'):
+            return h.SavedProjectBinding.provision(store,'p',pairing,issued=100,deadline=200,
+                max_ticks=40,max_decisions=10,tokens=30000,roles=roles,approved=True,
+                provider_identity={'GPT':'a'*64},catalog=[{'slug':'gpt-fixture'}],expected_root=root)
+        before=store.read()
+        with self.assertRaisesRegex(h.HLTError,'HLT_SETUP_STALE'):provision('root-b')
+        self.assertEqual(store.read(),before)
+        store.fail=True
+        with self.assertRaises(OSError):provision()
+        self.assertEqual(store.read(),before)
+        store.fail=False
+        count=store.changes
+        provision()
+        self.assertEqual(store.changes,count+1)
+        self.assertIn(pairing.session_id,store.state['hlt_project_bindings'])
+        self.assertEqual(store.state['hlt_catalogs'][pairing.session_id],[{'slug':'gpt-fixture'}])
+
     def test_idle_poll_reads_once_per_second_even_with_four_historical_trials(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace

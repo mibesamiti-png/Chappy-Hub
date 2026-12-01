@@ -102,6 +102,8 @@ class Runtime:
                    'phase':'checkpoint','last_answer':'','error':'','log':[], 'day':datetime.now(timezone.utc).astimezone().date().isoformat()}
         if run_id:
             self.data=store.read()['runs'][run_id]
+            if self.data.get('conversation','').startswith('hlt-v2:') and not (cid==self.data['conversation'] and project==self.data['project']):
+                raise ProtocolError('HLT_V2_RUNTIME_SCOPE')
             if self.data.get('memory_policy_only'):raise ProtocolError('MEMORY_POLICY_NO_RESUME')
             if self.data['state'] not in ('stopped','paused','interrupted'):raise ProtocolError('この実行は再開できません')
             if self.data['phase']!='checkpoint':raise ProtocolError('処理結果が不確定です。ファイルと履歴を確認し、新規実行してください')
@@ -321,7 +323,7 @@ def local_run_memory(store, run_id, *, project, conversation, evidence_projector
         "measurements":{"status":"NOT_PROJECTED","source":"EXISTING_RESULT_JOURNAL"},
         "authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED",
     }
-    if conversation.startswith("hlt:") and evidence_projector is not None:
+    if conversation.startswith(("hlt:","hlt-v2:")) and evidence_projector is not None:
         # Trusted installed adapter, never a callable from AI or stored text.
         view.update(evidence_projector(state, r))
     return view

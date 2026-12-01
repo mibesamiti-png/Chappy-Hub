@@ -716,10 +716,16 @@ class DesktopLink:
             h.require(isinstance(root,str) and bool(root),'HLT_PROJECT_MISSING')
             generation=self.begin_setup()
             try:
-                filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した hlt_pairing.dpapi',
-                    filetypes=[('暗号化された接続情報','hlt_pairing.dpapi')])
+                filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した暗号化接続情報',
+                    filetypes=[('既存通信 v1','hlt_pairing.dpapi'),('新通信 v2（準備確認のみ）','hlt_v2_pairing.dpapi')])
                 if not filename or not self.setup_current(generation):
                     self.finish_setup(generation);summary.set('接続ファイル選択を取消しました。');return
+                if Path(filename).name=='hlt_v2_pairing.dpapi':
+                    # Explicit versioned selection. Never feed this file into v1,
+                    # create a grant, save a binding, or probe either endpoint.
+                    o.hlt_v2_setup_diagnose(filename,project)
+                    summary.set('v2 接続情報の形式・対象を確認済み。契約認証・予算保証の受入待ち。実行許可なし。')
+                    self.finish_setup(generation);return
                 pairing=import_protected_pairing(h,filename)
             except Exception:
                 self.finish_setup(generation);raise

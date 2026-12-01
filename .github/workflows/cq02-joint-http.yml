@@ -1,7 +1,7 @@
 name: CQ02 G4 joint HTTP fixture
 on:
   push:
-    branches: ['chappy-work/communication-audit-20261130']
+    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202']
     paths:
       - 'dev_cq02_joint_http_test.py'
       - '.github/workflows/cq02-joint-http.yml'

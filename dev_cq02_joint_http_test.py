@@ -228,9 +228,9 @@ class JointHTTP(unittest.TestCase):
                 cls.body=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in methods]
                 if name=="FoundationApp":cls.bases=[]
                 return cls
-            calls=[]
+            loader_calls=[]
             def load_v2():
-                calls.append("v2")
+                loader_calls.append("v2")
                 return {"v2_provider":provider}
             ns=dict(hlt_v2_modules=load_v2,ProtocolError=ProtocolError)
             tree=ast.Module(body=[select_class("app/foundation_ui.py","FoundationApp"),
@@ -247,7 +247,7 @@ class JointHTTP(unittest.TestCase):
             self.assertEqual(owner.memory_knowledge_facts(before_view,"fixture","a"*32),[])
             self.assertEqual(owner.memory_evidence_projection(before_view,{"conversation":"hlt:legacy"}),{"legacy":True})
             self.assertEqual(old_calls,["facts","view"])
-            self.assertEqual(calls,[])
+            self.assertEqual(loader_calls,[])
             view=local_run_memory(reopened,rt.id,project="fixture",conversation="hlt-v2:"+sid,
                                   evidence_projector=owner.memory_evidence_projection)
             self.assertEqual(view["measurements"]["status"],"RECEIPT_BOUND")

@@ -267,8 +267,15 @@ class DesktopLink:
         h.require(self._identity(roles)==identity,'HLT_PROVIDER_IDENTITY')
         return list(o.catalog)
 
+    def v2_job_ids(self):
+        # Scheduler jobs are tuples; do not load optional v2 modules or
+        # inspect credentials in the existing GUI refresh loop.
+        return [rid for rid,job in list(self.o.scheduler.jobs.items())
+                if isinstance(job,tuple) and job and
+                getattr(job[0],"cid","").startswith("hlt-v2:")]
+
     def active(self):
-        return any(r.runtime is not None and r.runtime.id in self.o.scheduler.jobs for r in self.runs.values())
+        return bool(self.v2_job_ids()) or any(r.runtime is not None and r.runtime.id in self.o.scheduler.jobs for r in self.runs.values())
 
     def snapshot(self,state=None):
         # Redacted local GUI view; never return the pairing key/config record.
@@ -298,6 +305,27 @@ class DesktopLink:
                 max_decisions=cfg.get('max_decisions'),tokens=run.get('input_tokens',0)+run.get('output_tokens',0),
                 token_limit=cfg.get('tokens'),cycles=(last or {}).get('completed_cycles'),
                 reason=run.get('error') or (last or {}).get('reason'),remote_stop=stop.get('state','未要求')))
+        # Local v2 contract history only; never infer live authority from it.
+        for sid,intent in state.get('cq02_v2_setup_intents',{}).items():
+            cfg=state.get('hlt_v2_execution_consents',{}).get(sid,{})
+            launch=state.get('hlt_v2_execution_launches',{}).get(sid,{})
+            rid=launch.get('run_id')
+            run=state.get('runs',{}).get(rid,{})
+            ticks=state.get('hlt_v2_sessions',{}).get(sid,{}).get('ticks',[])
+            last=(ticks[-1].get('result') or {}) if ticks else {}
+            authority=('REVOKED' if cfg.get('revoked') is True else
+                'EXPIRED' if type(cfg.get('deadline')) is int and now>=cfg['deadline'] else
+                'LOCAL_ONLY' if cfg else 'NOT_ESTABLISHED')
+            terminal=run.get('hlt_terminal') or {}
+            rows.append(dict(session='v2:'+sid,project=intent.get('project'),deadline=cfg.get('deadline'),
+                authority=authority,runtime=run.get('state','NOT_STARTED'),terminal=terminal.get('state'),
+                scheduled=rid in jobs,blocked='v2 実AI有効化未承認' if not cfg.get('revoked') else None,
+                state=intent.get('state','UNKNOWN'),ticks=len(ticks),max_ticks=cfg.get('max_ticks'),
+                requests=run.get('requests',0),max_decisions=cfg.get('max_decisions'),
+                tokens=run.get('input_tokens',0)+run.get('output_tokens',0),token_limit=cfg.get('tokens'),
+                cycles=last.get('completed_cycles'),reason=None,
+                remote_stop=('STOPPED' if state.get('hlt_v2_stop_observations',{}).get(sid,{}).get('state')=='STOPPED'
+                             else '未確認（v2）')))
         return rows
 
     def evidence_source(self,state,sid):
@@ -613,12 +641,42 @@ class DesktopLink:
             '\n人工サイクル: {cycles}/2  理由: {reason} / 要確認: {blocked}'
             '\n研究・2026: ロック中'.format(**r) for r in rows)
 
+    def stop_v2_local(self,state):
+        """Revoke v2 consent independently of pin/root/provider readiness.
+        Current installed UI has no v2 execution transport/key after setup.
+        Never claim remote stop from local cancellation.
+        """
+        o=self.o
+        jobs=self.v2_job_ids()
+        # Stop any queued or active v2 worker even if the saved consent
+        # cannot be written. No generic chat job is affected.
+        for rid in jobs:
+            o.scheduler.stop(rid)
+        rows=state.get('hlt_v2_execution_consents',{})
+        if not any(isinstance(cfg,dict) and cfg.get('revoked') is not True for cfg in rows.values()):
+            return
+        def revoke(fresh):
+            for sid,cfg in fresh.get('hlt_v2_execution_consents',{}).items():
+                if isinstance(cfg,dict):
+                    cfg['revoked']=True
+                    j=fresh.get('hlt_v2_sessions',{}).get(sid)
+                    if isinstance(j,dict) and j.get('schema')==2:
+                        j['stop_latched']=True
+        try:
+            o.store.change(revoke)
+            self.stop_notice='UNKNOWN'
+        except Exception:
+            self.stop_notice='UNKNOWN'
+            for sid in rows:self.blocked['v2:'+sid]='取消保存要確認'
+
     def stop_all(self):
         # Local revocation happens before network I/O; no remote success is inferred.
         self.cancel_setup()
         self.report_cancel.set()
         h=self.hlt
-        for sid,cfg in self.o.store.read().get('hlt_project_bindings',{}).items():
+        state=self.o.store.read()
+        self.stop_v2_local(state)
+        for sid,cfg in state.get('hlt_project_bindings',{}).items():
             if cfg.get('revoked'):continue
             try:
                 svc=self.runs.get(sid)
@@ -643,6 +701,7 @@ class DesktopLink:
         self.report_cancel.set()
         for svc in self.runs.values():
             if svc.runtime is not None:self.o.scheduler.stop(svc.runtime.id)
+        for rid in self.v2_job_ids():self.o.scheduler.stop(rid)
 
     def settings(self):
         import tkinter as tk
@@ -694,8 +753,20 @@ class DesktopLink:
                     ('別処理なし',not(self.active() or self.busy() or o.scheduler.jobs or o.busy or o.scheduler.updating or o.lab_open))]
                 lines=[name+'：'+('設定あり' if ok else '要確認') for name,ok in checks]
                 lines+=['GPT/DeepSeekの実認証・Lab接続先・有限許可：接続設定時に照合',
-                        '接続情報：Lab側で保存した hlt_pairing.dpapi を選択',
+                        '接続情報：Lab側で保存した v1 または v2 の暗号化ファイルを選択',
                         'AI送信：別途明示承認（この診断では送信・許可作成なし）']
+                if project_ok and hasattr(o,'hlt_v2_readiness'):
+                    v2=o.hlt_v2_readiness(ids[chooser.current()])
+                    labels={
+                        'PROVIDER_HARD_TOKEN_BOUND_UNPROVEN':'実AIの送信前トークン総量保証が未証明',
+                        'INSTALLED_EXECUTION_GRANT_UNAVAILABLE':'v2 実行許可の製品経路が未有効',
+                        'NO_CONFIRMED_LOCAL_CONTRACT':'保存済み契約なし',
+                        'CONTROL_STATE_NEEDS_REVIEW':'契約記録の確認が必要',
+                        'STRICT_ACCOUNTING_NEEDS_REVIEW':'予算記録の確認が必要'}
+                    lines+=['','新通信 v2：実行不可（契約確認は可能）',
+                            '保存済み契約：'+str(v2['local_confirmed_contracts'])+'件（現在の接続は未確認）']
+                    lines+=['・'+labels.get(code,'要確認') for code in v2['blockers']]
+                    lines+=['実行許可・AI送信・予算方針の変更は行いません。']
                 render(prep_text,'\n'.join(lines))
             except Exception:render(prep_text,setup_diagnostic('HLT_LOCAL_ERROR'))
         chooser.bind('<<ComboboxSelected>>',lambda _:diagnose())
@@ -708,18 +779,54 @@ class DesktopLink:
             if self.closing or self.active() or self.busy() or o.scheduler.jobs or o.busy or o.scheduler.updating or o.lab_open:
                 raise h.HLTError('HLT_BUSY')
             h.require(0<=chooser.current()<len(ids),'HLT_PROJECT')
-            h.require(bool(o.catalog),'HLT_GPT_CATALOG: 認証確認・更新でGPTモデル一覧を取得してください')
-            h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL: GPTモデルを選択してください')
-            h.require(bool(o.deepseek_key),'HLT_DEEPSEEK_AUTH: DeepSeek接続設定を確認してください')
             project=ids[chooser.current()]
             root=o.store.read().get('projects',{}).get(project,{}).get('root')
             h.require(isinstance(root,str) and bool(root),'HLT_PROJECT_MISSING')
             generation=self.begin_setup()
             try:
-                filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した hlt_pairing.dpapi',
-                    filetypes=[('暗号化された接続情報','hlt_pairing.dpapi')])
+                filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した暗号化接続情報',
+                    filetypes=[('既存通信 v1','hlt_pairing.dpapi'),('新通信 v2（契約確認のみ）','hlt_v2_pairing.dpapi')])
                 if not filename or not self.setup_current(generation):
                     self.finish_setup(generation);summary.set('接続ファイル選択を取消しました。');return
+                if Path(filename).name=='hlt_v2_pairing.dpapi':
+                    # Control-plane setup is explicitly approved, independent
+                    # of AI model configuration and execution authority.
+                    exchange,mode=o.hlt_v2_prepare_control(filename,project)
+                    if not messagebox.askyesno('v2 通信契約の確認',
+                            '対象プロジェクトとの通信契約だけを認証・保存します。AI送信・研究実行・新規実行許可は行いません。続行しますか？',parent=d):
+                        self.finish_setup(generation);summary.set('通信契約の確認を取消しました。');return
+                    h.require(self.setup_current(generation) and d.winfo_exists()
+                        and 0<=chooser.current()<len(ids) and ids[chooser.current()]==project,'HLT_SETUP_STALE')
+                    def current():
+                        return (self.setup_current(generation) and not self.active() and not o.scheduler.jobs
+                            and not o.scheduler.updating and not o.busy and not o.lab_open)
+                    h.require(current(),'HLT_BUSY')
+                    response=queue.Queue()
+                    def check_control():
+                        try:response.put(exchange(approved=True,allowed=current))
+                        except Exception:response.put(None)
+                    self.setup_worker=threading.Thread(target=check_control,daemon=True)
+                    self.setup_worker.start()
+                    button.configure(state='disabled')
+                    summary.set('v2 通信契約を確認中…')
+                    def control_ready():
+                        if not d.winfo_exists():
+                            self.finish_setup(generation);return
+                        if not self.setup_current(generation):
+                            summary.set('契約確認を取消しました。実行許可なし。')
+                            button.configure(state='normal');return
+                        try:result=response.get_nowait()
+                        except queue.Empty:
+                            d.after(100,control_ready);return
+                        self.finish_setup(generation)
+                        button.configure(state='normal')
+                        summary.set('v2 契約認証完了。実行許可なし・AI予算保証未確認。'
+                            if type(result) is dict and result.get('state')=='CONTROL_CONFIRMED'
+                            else 'v2 契約状態を要確認。自動再試行・旧版への切替なし。実行許可なし。')
+                    d.after(100,control_ready);return
+                h.require(bool(o.catalog),'HLT_GPT_CATALOG: 認証確認・更新でGPTモデル一覧を取得してください')
+                h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL: GPTモデルを選択してください')
+                h.require(bool(o.deepseek_key),'HLT_DEEPSEEK_AUTH: DeepSeek接続設定を確認してください')
                 pairing=import_protected_pairing(h,filename)
             except Exception:
                 self.finish_setup(generation);raise

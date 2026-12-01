@@ -3,7 +3,7 @@ import json
 import time
 from urllib.request import Request, build_opener
 from urllib.error import HTTPError, URLError
-from app.siwc_protocol import RESPONSES, ProtocolError, has_plan_grant
+from app.siwc_protocol import RESPONSES, ProtocolError, has_plan_grant, ordinary_provider_egress
 from app.siwc_login import NoRedirect
 
 MAX_LINE = 2 * 1024 * 1024
@@ -138,6 +138,7 @@ def parse_http_response(stream, deadline, on_delta=lambda _:None, stopped=lambda
     raise ProtocolError("missing Content-Type; body=" + detail)
 
 
+@ordinary_provider_egress()
 def infer_once(session, request, on_delta=lambda _:None, stopped=lambda:False):
     if time.time() >= session.expires_at or not has_plan_grant(session.scope):
         raise ProtocolError("session expired or permission missing")

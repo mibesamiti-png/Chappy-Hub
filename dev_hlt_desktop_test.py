@@ -154,6 +154,48 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(record['evidence']['runtime']['hlt_memory_capture']['count'],7)
 
 
+    def test_v2_existing_desktop_stop_and_history_local_only(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        from unittest.mock import patch
+        data={'cq02_v2_setup_intents':{
+                's':dict(project='p',state='CONFIRMED',private='SECRET_CANARY'),
+                'other':dict(project='p',state='CONFIRMED')},
+            'hlt_v2_execution_consents':{'s':dict(revoked=False,deadline=300,max_ticks=40,
+                max_decisions=10,tokens=30000)},
+            'hlt_v2_execution_launches':{'s':dict(run_id='r')},
+            'hlt_v2_sessions':{'s':dict(schema=2,stop_latched=False,ticks=[])},
+            'runs':{'r':dict(state='running',requests=1,input_tokens=10,output_tokens=15)}}
+        stopped=[]
+        class Store:
+            def read(self):return deepcopy(data)
+            def change(self,fn):
+                fresh=deepcopy(data);fn(fresh);data.clear();data.update(fresh)
+        owner=NS(store=Store(),scheduler=NS(jobs={'r':(NS(cid='hlt-v2:s'),None,None),
+            'normal':(NS(cid='chat'),None,None)},stop=lambda rid:stopped.append(rid)))
+        link=DesktopLink(owner,h)
+        with patch('app.hlt_desktop.time.time',return_value=200):
+            before=deepcopy(data)
+            rows=link.snapshot()
+            self.assertEqual(data,before)
+            self.assertEqual(rows[0]['authority'],'LOCAL_ONLY')
+            self.assertEqual(rows[1]['authority'],'NOT_ESTABLISHED')
+            self.assertNotIn('SECRET_CANARY',str(rows))
+            self.assertTrue(link.active())
+            self.assertIn('running',link.current_summary(rows))
+            link.stop_all()
+            self.assertEqual(stopped,['r'])
+            self.assertTrue(data['hlt_v2_execution_consents']['s']['revoked'])
+            self.assertTrue(data['hlt_v2_sessions']['s']['stop_latched'])
+            self.assertEqual(data['cq02_v2_setup_intents'],before['cq02_v2_setup_intents'])
+            self.assertEqual(link.stop_notice,'UNKNOWN')
+            self.assertEqual(link.snapshot()[0]['authority'],'REVOKED')
+            self.assertEqual(link.snapshot()[1]['authority'],'NOT_ESTABLISHED')
+            self.assertFalse(link.stop_threads)
+            self.assertIn('normal',owner.scheduler.jobs)
+        print("CQ02_DESKTOP_STOP PASS local_revocation existing_controls history_no_live_claim",flush=True)
+
     def test_qa01_current_summary_does_not_hide_active_behind_history(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace as NS

@@ -7,6 +7,58 @@ import uuid
 from app.siwc_protocol import ProtocolError
 from app.foundation_projects import project_lock
 
+# Keep the shared Runtime independently usable by older installed packages.
+# These are persisted accounting identifiers, not optional HLT imports.
+STRICT_ROOT = "cq02_provider_reservations_v1"
+STRICT_MODE = "HLT_V2_STRICT"
+
+class BudgetError(ValueError):
+    pass
+
+def legacy_accounting_guard(state,run_id):
+    if state.get("runs",{}).get(run_id,{}).get("provider_accounting")==STRICT_MODE:
+        raise BudgetError("STRICT_RUNTIME_NO_LEGACY_ACCOUNTING")
+    if any(r.get("state")=="PENDING" for r in state.get(STRICT_ROOT,{}).values()):
+        raise BudgetError("STRICT_RESERVATION_IN_FLIGHT")
+
+def sync_strict_runtime(runtime):
+    saved=runtime.store.read()["runs"][runtime.id]
+    for field in ("requests","input_tokens","output_tokens","usage_missing",
+                  "phase","request_day","provider_accounting","provider_budget_policy","strict_reservation_id",
+                  "hlt_provider_attempts"):
+        if field in saved:runtime.data[field]=saved[field]
+
+def mark_strict_failure(runtime):
+    """Preserve the persisted request identity and count uncertainty once.
+
+    Uses only the shared Store schema, even if the optional v2 adapter is
+    absent. Never settle a different reservation or replay an uncertain call.
+    """
+    import re
+    with runtime.store.lock:
+        def tx(state):
+            run=state["runs"][runtime.id]
+            rid=run.get("strict_reservation_id")
+            row=state.get(STRICT_ROOT,{}).get(rid) if type(rid) is str else None
+            if not (run.get("provider_accounting")==STRICT_MODE
+                    and type(rid) is str and re.fullmatch("[0-9a-f]{64}",rid)
+                    and type(row) is dict and row.get("run_id")==runtime.id
+                    and row.get("state") in ("PENDING","UNKNOWN","BOUND_VIOLATION","SETTLED")):
+                raise BudgetError("STRICT_RUNTIME_BINDING")
+            if row["state"]!="PENDING":return
+            day=row["day"];project=row["project"]
+            if not (run["phase"]=="request_in_flight" and run.get("request_day")==day
+                    and run["project"]==project):
+                raise BudgetError("STRICT_RUNTIME_BINDING")
+            totals=(run,state["usage_daily"][day],state["usage_project_daily"][day+" / "+project])
+            if any(type(t.get("usage_missing")) is not int or t["usage_missing"]<0 for t in totals):
+                raise BudgetError("ACCOUNTING_CORRUPT")
+            for target in totals:target["usage_missing"]+=1
+            row["state"]="UNKNOWN"
+        runtime.store.change(tx)
+        sync_strict_runtime(runtime)
+
+
 @dataclass
 class Budget:
     turns: int = 3
@@ -50,6 +102,8 @@ class Runtime:
                    'phase':'checkpoint','last_answer':'','error':'','log':[], 'day':datetime.now(timezone.utc).astimezone().date().isoformat()}
         if run_id:
             self.data=store.read()['runs'][run_id]
+            if self.data.get('conversation','').startswith('hlt-v2:') and not (cid==self.data['conversation'] and project==self.data['project']):
+                raise ProtocolError('HLT_V2_RUNTIME_SCOPE')
             if self.data.get('memory_policy_only'):raise ProtocolError('MEMORY_POLICY_NO_RESUME')
             if self.data['state'] not in ('stopped','paused','interrupted'):raise ProtocolError('この実行は再開できません')
             if self.data['phase']!='checkpoint':raise ProtocolError('処理結果が不確定です。ファイルと履歴を確認し、新規実行してください')
@@ -80,6 +134,7 @@ class Runtime:
         self.check()
         # Reserve request capacity atomically across parallel sessions.
         def reserve(s):
+            legacy_accounting_guard(s,self.id)
             limits=s.get('usage_limits',{})
             day=datetime.now(timezone.utc).astimezone().date().isoformat()
             project_key=day+' / '+self.project
@@ -101,6 +156,9 @@ class Runtime:
         self.notify('run',self.id)
 
     def on_response(self,response):
+        # Check the durable marker in the same accounting transaction below.
+        if self.data.get('provider_accounting')==STRICT_MODE:
+            raise BudgetError('STRICT_RUNTIME_NO_LEGACY_ACCOUNTING')
         usage=response.get('usage')
         measured={'input_tokens':0,'output_tokens':0,'usage_missing':0}
         if not isinstance(usage,dict) or any(type(usage.get(k))is not int or usage[k]<0 for k in ('input_tokens','output_tokens')):
@@ -111,6 +169,8 @@ class Runtime:
             measured.update(input_tokens=usage['input_tokens'],output_tokens=usage['output_tokens'])
         self.data['phase']='response_received'
         def record(s):
+            if s['runs'][self.id].get('provider_accounting')==STRICT_MODE:
+                raise BudgetError('STRICT_RUNTIME_NO_LEGACY_ACCOUNTING')
             day=self.data['request_day']
             for total in [s['usage_daily'][day],s['usage_project_daily'][day+' / '+self.project]]:
                 for k,v in measured.items():total[k]+=v
@@ -143,7 +203,10 @@ class Runtime:
             self.state('stopped' if self.control.stop.is_set() else 'budget_reached')
         except Exception as exc:
             # Only reviewed checkpoints may resume. No automatic replay of ambiguous tool effects.
-            if self.data['phase']=='request_in_flight':
+            if self.data.get('provider_accounting')==STRICT_MODE:
+                # Already recorded strict uncertainty or settle it exactly once.
+                mark_strict_failure(self)
+            elif self.data['phase']=='request_in_flight':
                 self.data['usage_missing']+=1
                 def missing(s):
                     day=self.data.get('request_day')
@@ -260,7 +323,7 @@ def local_run_memory(store, run_id, *, project, conversation, evidence_projector
         "measurements":{"status":"NOT_PROJECTED","source":"EXISTING_RESULT_JOURNAL"},
         "authority":"NOT_ESTABLISHED","external_egress":"NOT_AUTHORIZED",
     }
-    if conversation.startswith("hlt:") and evidence_projector is not None:
+    if conversation.startswith(("hlt:","hlt-v2:")) and evidence_projector is not None:
         # Trusted installed adapter, never a callable from AI or stored text.
         view.update(evidence_projector(state, r))
     return view

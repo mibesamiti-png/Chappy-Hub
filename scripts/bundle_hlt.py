@@ -2,16 +2,21 @@
 The old updater's exact allowlist stays valid; no bootstrap migration is required.
 """
 import argparse
+import json
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
 START='# BEGIN REVIEWED HLT BUNDLE\n'
 END='# END REVIEWED HLT BUNDLE\n'
-NAMES={'local':'app/hlt_local.py','desktop':'app/hlt_desktop.py'}
+NAMES={'local':'app/hlt_local.py','desktop':'app/hlt_desktop.py',
+       'v2_codec':'app/hlt_v2_codec.py','v2_contract':'app/hlt_v2_contract.py',
+       'v2_client':'app/hlt_v2_client.py','v2_provider':'app/hlt_v2_provider.py'}
+
+V2_LOADER="\ndef hlt_v2_modules():\n    \"\"\"Explicit lazy load of the reviewed bundle; not execution authority.\n    No external files, negotiation, provider call, grant or scheduler action.\n    The host must separately select v2 and enforce all runtime gates.\n    \"\"\"\n    import _imp\n    import hashlib\n    import importlib\n    import sys\n    import types\n    names=(('local','app.hlt_local'),('v2_codec','app.hlt_v2_codec'),\n           ('v2_contract','app.hlt_v2_contract'),('v2_client','app.hlt_v2_client'),\n           ('v2_provider','app.hlt_v2_provider'))\n    sources={name:HLT_SOURCES[key] for key,name in names}\n    digests={name:hashlib.sha256(source.encode('utf-8')).hexdigest()\n             for name,source in sources.items()}\n    _imp.acquire_lock()\n    created=[]\n    try:\n        app=importlib.import_module('app')\n        present=[name in sys.modules or hasattr(app,name.rsplit('.',1)[1]) for _,name in names]\n        if any(present):\n            if not all(present):\n                raise RuntimeError('HLT_V2_BUNDLE_PARTIAL_MODULES')\n            for _,name in names:\n                m=sys.modules.get(name)\n                if (m is None or getattr(app,name.rsplit('.',1)[1],None) is not m\n                        or getattr(m,'__reviewed_hlt_source_sha256__',None)!=digests[name]):\n                    raise RuntimeError('HLT_V2_BUNDLE_MODULE_CONFLICT')\n            return {key:sys.modules[name] for key,name in names}\n        for _,name in names:\n            m=types.ModuleType(name)\n            m.__package__='app'\n            m.__file__='<reviewed-hlt/'+name+'>'\n            sys.modules[name]=m\n            setattr(app,name.rsplit('.',1)[1],m)\n            created.append((name,m))\n            exec(compile(sources[name],m.__file__,'exec'),m.__dict__)\n            m.__reviewed_hlt_source_sha256__=digests[name]\n        return {key:sys.modules[name] for key,name in names}\n    except BaseException:\n        for name,m in reversed(created):\n            if sys.modules.get(name) is m:del sys.modules[name]\n            attr=name.rsplit('.',1)[1]\n            if getattr(app,attr,None) is m:delattr(app,attr)\n        raise\n    finally:\n        _imp.release_lock()\n\n"
 
 def block():
     sources={name:(ROOT/path).read_text(encoding='utf-8') for name,path in NAMES.items()}
-    return START+'HLT_SOURCES = '+repr(sources)+'\n'+END
+    return START+'HLT_SOURCES = '+json.dumps(sources,ensure_ascii=False,separators=(',',':'))+'\n'+V2_LOADER+END
 
 def main():
     parser=argparse.ArgumentParser()
@@ -29,7 +34,8 @@ def hlt_modules():
     # Signed/pinned application source only. No sys.path installation or model code.
     import types
     modules={}
-    for name,source in HLT_SOURCES.items():
+    for name in ('local','desktop'):
+        source=HLT_SOURCES[name]
         module=types.ModuleType('app._bundled_hlt_'+name)
         exec(compile(source,'<reviewed-hlt/'+name+'>','exec'),module.__dict__)
         modules[name]=module

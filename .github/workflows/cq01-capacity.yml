@@ -1,0 +1,29 @@
+name: CQ01 communication capacity baseline
+on:
+  push:
+    branches: ['chappy-work/communication-audit-20261130']
+    paths:
+      - 'dev_cq01_capacity_audit_test.py'
+      - '.github/workflows/cq01-capacity.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Trading-Lab
+          ref: 'a610b44b0643dd7e2a81d18cee47e01915528ee2'
+          path: .cq-lab
+          persist-credentials: false
+      - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
+      - name: Existing stage validators, kernel and file wrappers
+        env:
+          CHAPPY_HLT_LAB: ${{ github.workspace }}/.cq-lab
+        run: python -m unittest -v dev_cq01_capacity_audit_test

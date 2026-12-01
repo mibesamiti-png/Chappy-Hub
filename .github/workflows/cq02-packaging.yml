@@ -1,7 +1,7 @@
 name: CQ02 integrated distribution compatibility
 on:
   push:
-    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202', 'chappy-work/cq02-ux-recovery-20261202']
+    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202', 'chappy-work/cq02-ux-recovery-20261202', 'chappy-work/rcv01-recovery-20261202']
     paths:
       - 'scripts/bundle_hlt.py'
       - 'app/integrated_ui.py'
@@ -37,7 +37,7 @@ jobs:
               return subprocess.check_output(["git","show",f"{ref}:{name}"])
           commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
           official=json.loads(blob("HEAD","integrated-update-manifest.json"))
-          assert official["revision"] in (35,36) and official["channel"]==CHANNEL
+          assert official["revision"] in (35,36,37) and official["channel"]==CHANNEL
           files={}
           for name in UPDATE_FILES:
               data=blob(commit,name)

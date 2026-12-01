@@ -413,6 +413,66 @@ def recovery_assessment(state,run,ledger_rows,decisions=()):
         reservations=items)
 
 
+def reconcile_saved_ledger(store,ledger,ledger_lock,*,run_id,reservation_id,quiescent):
+    """Isolated RCV-01 candidate for the local accounting/ledger gap.
+
+    Only a retained, digest-checked response with already-settled usage may
+    repair its existing linked ledger row. No new request, quota adjustment,
+    consent, journal mutation, provider call, or runtime restart. The caller
+    must hold the exclusive project/scheduler maintenance gate throughout.
+    No installed call site: historical stopped trials are not migrated.
+    """
+    from app.deepseek_provider import usage_summary,estimate_usd
+    need(callable(quiescent) and quiescent() is True,"RECOVERY_BUSY")
+    with store.lock:
+        with ledger_lock:
+            need(quiescent() is True,"RECOVERY_BUSY")
+            state=store.read()
+            run=state.get("runs",{}).get(run_id)
+            need(type(run) is dict and run.get("state") in
+                 ("needs_review","interrupted","stopped","budget_reached","completed"),
+                 "RECOVERY_NOT_QUIESCENT")
+            ledger_state,ledger_rows=ledger._rows()
+            assessment=recovery_assessment(state,run,ledger_rows)
+            need(assessment["attempt_count_matches"],"RECOVERY_ATTEMPT_COUNT")
+            item=next((x for x in assessment["reservations"]
+                       if x["reservation_id"]==reservation_id),None)
+            need(item is not None,"RECOVERY_RESERVATION")
+            row=state[ROOT][reservation_id];marker=row.get("recovery",{})
+            need(row["state"]=="SETTLED" and item["capture"]=="RETAINED"
+                 and item["phase"] in ("RESPONSE_CAPTURED","ACCOUNTING_RECORDED","LEDGER_RECORDED"),
+                 "RECOVERY_SETTLEMENT_REQUIRED")
+            response=marker["response"]
+            usage=usage_summary(response)
+            need(type(usage) is dict and usage["input_tokens"]==row.get("actual_input")
+                 and usage["output_tokens"]==row.get("actual_output"),
+                 "RECOVERY_USAGE_MISMATCH")
+            lid=row.get("ledger_id")
+            entry=ledger_rows.get(lid)
+            need(type(entry) is dict and all(entry.get(k)==row.get(k)
+                 for k in ("provider","model")),"RECOVERY_LEDGER_BINDING")
+            cost=estimate_usd(row["model"],usage) if row["provider"]=="DeepSeek" else None
+            cost=[str(x) for x in cost] if cost is not None else None
+            if entry.get("state")=="reported":
+                need(entry.get("usage")==usage and entry.get("cost_usd")==cost,
+                     "RECOVERY_LEDGER_CONFLICT")
+                return "ALREADY_RECONCILED"
+            need(entry.get("state") in ("pending","unknown") and entry.get("usage") is None
+                 and entry.get("cost_usd") is None and "recovery" not in entry,
+                 "RECOVERY_LEDGER_CONFLICT")
+            need(quiescent() is True,"RECOVERY_BUSY")
+            previous=entry["state"]
+            # Preserve existing request identity and date. One vault commit
+            # with provenance, no cross-vault write and no double debit.
+            entry.update(state="reported",usage=usage,cost_usd=cost,
+                recovery=dict(schema=1,previous_state=previous,
+                    reservation_id=reservation_id,response_sha256=marker["response_sha256"]))
+            ledger.vault.save(ledger_state)
+            _,readback=ledger._rows()
+            need(readback.get(lid)==entry,"RECOVERY_LEDGER_READBACK")
+            return "RECONCILED"
+
+
 @strict_provider_egress()
 def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
                             decision_sha256,request_body,authorized,send,

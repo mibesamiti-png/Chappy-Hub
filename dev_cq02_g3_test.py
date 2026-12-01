@@ -336,6 +336,51 @@ class G3Tests(unittest.TestCase):
                 self.assertEqual(Store(FileFixtureVault(path)).read(),saved)
         self.assertEqual(g3.recovery_response({"output":["x"*(129*1024)]})["capture"],"DIGEST_ONLY")
 
+    def test_rcv01_saved_ledger_reconciliation_is_local_and_idempotent(self):
+        import threading
+        from unittest.mock import patch
+        from app.collaboration_ledger import Ledger
+        ledger=Ledger(FileFixtureVault(Path(self.tmp.name)/"ledger-recovery.json"))
+        lock=threading.RLock();calls=[]
+        response=dict(status="completed",output=[],usage=dict(input_tokens=10,output_tokens=15))
+        def send(raw):
+            calls.append(raw)
+            return response
+        def execute(prompt,rt):
+            return g3.execute_bounded_request(rt,ledger,lock,provider="fixture",
+                model="fixture-bounded",decision_sha256="a"*64,request_body=b"fixture",
+                authorized=lambda:True,send=send,bound_adapter=fixture_bound,day=self.day)
+        with patch.object(ledger,"record",side_effect=OSError("fixture ledger failure")):
+            with self.assertRaises(OSError):self.rt.run("fixture",execute,lambda *_:None)
+        state=self.store.read();run=state["runs"][self.rt.id];rid=run["strict_reservation_id"]
+        row=state[g3.ROOT][rid];lid=row["ledger_id"]
+        self.assertEqual(row["state"],"SETTLED")
+        self.assertEqual(ledger._rows()[1][lid]["state"],"unknown")
+        def reconcile(allowed=True):
+            return g3.reconcile_saved_ledger(self.store,ledger,lock,run_id=self.rt.id,
+                reservation_id=rid,quiescent=lambda:allowed)
+        before=ledger._rows()[0]
+        with self.assertRaisesRegex(g3.BudgetError,"RECOVERY_BUSY"):reconcile(False)
+        self.assertEqual(ledger._rows()[0],before)
+        self.assertEqual(reconcile(),"RECONCILED")
+        after=ledger._rows()[0]
+        self.assertEqual(after["requests"][lid]["usage"]["input_tokens"],10)
+        self.assertEqual(after["requests"][lid]["recovery"]["previous_state"],"unknown")
+        self.assertEqual(reconcile(),"ALREADY_RECONCILED")
+        self.assertEqual(ledger._rows()[0],after)
+        self.assertEqual(self.store.read(),state)
+        self.assertEqual(calls,[b"fixture"])
+        self.assertEqual(len(ledger._rows()[1]),1)
+        view=g3.recovery_assessment(state,run,ledger._rows()[1])
+        self.assertTrue(view["reservations"][0]["usage_reconciled"])
+        bad=copy.deepcopy(after)
+        bad["requests"][lid]["usage"]["input_tokens"]=11
+        ledger.vault.save(bad)
+        with self.assertRaisesRegex(g3.BudgetError,"RECOVERY_LEDGER_CONFLICT"):reconcile()
+        self.assertEqual(ledger._rows()[0],bad)
+        self.assertEqual(self.store.read(),state)
+        self.assertEqual(calls,[b"fixture"])
+
     def test_old_foundation_distribution_without_v2_modules(self):
         import subprocess
         import zipfile

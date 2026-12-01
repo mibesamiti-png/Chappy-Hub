@@ -99,6 +99,7 @@ class JointHTTP(unittest.TestCase):
         # Shared disposable database only: independent Python processes, each
         # using its own codec and SQLite transaction. Never a product DB.
         import sqlite3,subprocess
+        from contextlib import closing
         worker=r'''
 import json,os,sqlite3,sys
 from pathlib import Path
@@ -144,7 +145,7 @@ finally:
             root=Path(tmp)
             def database(name):
                 path=root/name
-                with sqlite3.connect(path) as db:
+                with closing(sqlite3.connect(path)) as db, db:
                     db.execute("CREATE TABLE claims(parent TEXT PRIMARY KEY,raw BLOB NOT NULL)")
                 return path
             def start(path,role,c,mode="normal"):
@@ -160,7 +161,7 @@ finally:
                     proc.kill();proc.communicate();raise
                 return proc.returncode,out.strip(),err
             def read(path):
-                with sqlite3.connect(path) as db:
+                with closing(sqlite3.connect(path)) as db:
                     return db.execute("SELECT raw FROM claims").fetchall()
             competing=dict(child,session_id="9"*32)
             path=database("race.sqlite3")

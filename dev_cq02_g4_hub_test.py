@@ -112,3 +112,74 @@ class G4HubTests(unittest.TestCase):
         self.assertEqual(c.reconcile(),"FOUND")
         self.assertEqual(calls,["tick","receipt"])
         self.assertEqual(self.j.snapshot()["ticks"][0]["result_sha256"],lab.journal_result_digest(self.out))
+
+
+    def test_durable_bilateral_pin_and_single_use_reconnect(self):
+        from app import hlt_v2_contract as control
+        p=self.pair
+        ids=dict(pairing_id=p.pairing_id,session_id=p.session_id)
+        hub=control.offer("HUB","1"*32);lab=control.offer("LAB","2"*32)
+        t=control.transcript(hub,lab,**ids)
+        proofs=dict(hub_confirmation=control.confirmation(p.key,"HUB",t),
+                    lab_confirmation=control.confirmation(p.key,"LAB",t))
+        hs=Store(FileFixtureVault(Path(self.tmp.name)/"hub-pin.json"))
+        ls=Store(FileFixtureVault(Path(self.tmp.name)/"lab-pin.json"))
+        for store,role in ((hs,"HUB"),(ls,"LAB")):
+            candidate=control.pin_candidate(p.key,role,hub,lab,**ids,**proofs)
+            control.save_pin(store,p.key,role,candidate,**ids)
+        hs=Store(FileFixtureVault(Path(self.tmp.name)/"hub-pin.json"))
+        ls=Store(FileFixtureVault(Path(self.tmp.name)/"lab-pin.json"))
+        connection=control.ConnectionProof(hs,p,"HUB")
+        with self.assertRaises(codec.CodecError):connection.read()
+        challenge=connection.begin()
+        proof=control.proof(ls,p.key,"LAB",challenge=challenge,**ids)
+        pin=connection.accept(proof)
+        self.assertEqual(pin["contract_sha256"],control.digest(t))
+        journal=v2.Journal(hs,p,"fixture",create=True,max_ticks=40,
+            contract_sha256=pin["contract_sha256"],pin_reader=connection.read)
+        self.assertEqual(journal.next_seq(),1)
+        # Reusing a consumed challenge invalidates the connection.
+        with self.assertRaises(codec.CodecError):connection.accept(proof)
+        with self.assertRaises(codec.CodecError):journal.next_seq()
+        fresh=connection.begin()
+        self.assertNotEqual(challenge,fresh)
+        with self.assertRaises(codec.CodecError):connection.accept(proof)
+        fresh=connection.begin()
+        connection.accept(control.proof(ls,p.key,"LAB",challenge=fresh,**ids))
+        self.assertEqual(journal.next_seq(),1)
+        hs.change(lambda s:s[control.PIN_KEY][p.session_id]["body"]["contract"].update(authority="GRANTED"))
+        with self.assertRaises(codec.CodecError):journal.next_seq()
+
+    def test_real_loopback_v2_http_and_receipt(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        outer=self
+        calls=[]
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_POST(self):
+                calls.append(self.path)
+                if self.path!="/hlt/v2/rpc":
+                    self.send_error(404);return
+                raw=self.rfile.read(int(self.headers["Content-Length"]))
+                reply=outer.peer(outer.pair.port,raw)
+                self.send_response(200)
+                self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+        server=HTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        try:
+            p=legacy.Pairing(server.server_port,self.pair.pairing_id,
+                             self.pair.session_id,self.pair.key)
+            store=Store(FileFixtureVault(Path(self.tmp.name)/"http.json"))
+            j=v2.Journal(store,p,"fixture",create=True,max_ticks=40,**self.kw)
+            c=v2.Client(j,allowed=lambda op:True,transport=v2.loopback_post,now=lambda:101)
+            self.assertEqual(c.call("tick",{"response":None},seq=1),self.out)
+            self.assertEqual(c.reconcile(),"FOUND")
+            self.assertEqual(j.next_seq(),2)
+            self.assertEqual(calls,["/hlt/v2/rpc","/hlt/v2/rpc"])
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=2)

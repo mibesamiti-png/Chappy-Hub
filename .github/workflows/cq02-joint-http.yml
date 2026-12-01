@@ -23,9 +23,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: 'eeefcc299c275cf4d46d322a3807f62df303fd9c'
+          ref: 'bf20b5584a9be90604d3a72a57c2c0a71b90f429'
           path: .cq-lab
           persist-credentials: false
+      - name: Verify frozen Lab distribution manifest and exact six Git blobs
+        run: |
+          python -c "import hashlib,json,subprocess; from pathlib import Path; root=Path('.cq-lab'); blob=lambda n:subprocess.check_output(['git','-C',str(root),'show','HEAD:'+n]); m=json.loads(blob('operations/runner_release.json')); assert m['version']=='0.8.62' and m['scope']=='SYNTHETIC_ONLY' and len(m['files'])==6; assert all(hashlib.sha256(blob('operations/runner_dist/'+n)).hexdigest()==h for n,h in m['files'].items()); print('CQ02_LAB_RELEASE_PIN PASS',m['version'],len(m['files']))"
       - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
       - name: Two-cycle independent dispatcher and durable journal
         env:

@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: 'b74c35517392fa478ad77ce3406aa4a38f383d6e'
+          ref: 'bf20b5584a9be90604d3a72a57c2c0a71b90f429'
           path: .cq-lab
           persist-credentials: false
       - name: Required independent desktop control exchange

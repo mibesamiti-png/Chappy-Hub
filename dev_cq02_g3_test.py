@@ -201,3 +201,71 @@ class G3Tests(unittest.TestCase):
             self.assertEqual(len(seen),8)
             self.assertEqual(f.computations,1)
         finally:f.doCleanups()
+
+
+    def test_runtime_ledger_adapter_and_exclusive_accounting(self):
+        import threading
+        from app.collaboration_ledger import Ledger
+        ledger=Ledger(FileFixtureVault(Path(self.tmp.name)/"ledger.json"))
+        lock=threading.RLock()
+        other=Runtime(self.store,"other","other-project",Budget(tokens=100),Control())
+        sent=[]
+        def send(raw):
+            sent.append(raw)
+            with self.assertRaisesRegex(g3.BudgetError,"STRICT_RESERVATION_IN_FLIGHT"):
+                other.before_request()
+            with self.assertRaisesRegex(g3.BudgetError,"STRICT_RUNTIME_NO_LEGACY_ACCOUNTING"):
+                self.rt.on_response({"usage":{"input_tokens":1,"output_tokens":1}})
+            return {"usage":{"input_tokens":10,"output_tokens":15}}
+        kw=dict(provider="fixture",model="fixture-bounded",decision_sha256="a"*64,
+                request_body=b"exact fixture bytes",authorized=lambda:True,send=send,
+                bound_adapter=fixture_bound,day=self.day)
+        def execute(prompt,rt):
+            response=g3.execute_bounded_request(rt,ledger,lock,**kw)
+            self.assertEqual(response["usage"]["output_tokens"],15)
+            return "done"
+        self.rt.run("fixture",execute,lambda *_:None,objective=lambda:True)
+        state=self.store.read()
+        run=state["runs"][self.rt.id]
+        self.assertEqual(run["state"],"completed")
+        self.assertEqual((run["requests"],run["input_tokens"],run["output_tokens"]),(1,10,15))
+        self.assertEqual(sent,[kw["request_body"]])
+        row=state[g3.ROOT][run["strict_reservation_id"]]
+        self.assertEqual(row["state"],"SETTLED")
+        self.assertEqual(run["hlt_provider_attempts"][0]["ledger_id"],row["ledger_id"])
+        self.assertEqual(ledger._rows()[1][row["ledger_id"]]["usage"]["output_tokens"],15)
+        with self.assertRaisesRegex(g3.BudgetError,"STRICT_RUNTIME_NO_LEGACY_ACCOUNTING"):
+            self.rt.before_request()
+        other.before_request()
+        other.on_response({"usage":{"input_tokens":1,"output_tokens":2}})
+        self.assertEqual(other.data["output_tokens"],2)
+
+    def test_runtime_transport_failure_counts_uncertainty_once(self):
+        import threading
+        from app.collaboration_ledger import Ledger
+        ledger=Ledger(FileFixtureVault(Path(self.tmp.name)/"ledger.json"))
+        lock=threading.RLock();sent=[]
+        def fail(raw):
+            sent.append(raw)
+            raise OSError("fixture transport uncertain")
+        def execute(prompt,rt):
+            return g3.execute_bounded_request(rt,ledger,lock,provider="fixture",
+                model="fixture-bounded",decision_sha256="a"*64,request_body=b"fixture",
+                authorized=lambda:True,send=fail,bound_adapter=fixture_bound,day=self.day)
+        with self.assertRaises(OSError):
+            self.rt.run("fixture",execute,lambda *_:None)
+        state=self.store.read();run=state["runs"][self.rt.id]
+        row=state[g3.ROOT][run["strict_reservation_id"]]
+        self.assertEqual(run["state"],"needs_review")
+        self.assertEqual(run["usage_missing"],1)
+        # Runtime and the strict adapter must not independently count uncertainty.
+        self.assertEqual(state["usage_daily"][self.day]["usage_missing"],1)
+        self.assertEqual(state["usage_project_daily"][self.day+" / fixture-project"]["usage_missing"],1)
+        self.assertEqual(row["state"],"UNKNOWN")
+        self.assertEqual(ledger._rows()[1][row["ledger_id"]]["state"],"unknown")
+        self.assertEqual(sent,[b"fixture"])
+        with self.assertRaises(g3.BudgetError):
+            g3.execute_bounded_request(self.rt,ledger,lock,provider="fixture",
+                model="fixture-bounded",decision_sha256="b"*64,request_body=b"fixture",
+                authorized=lambda:True,send=fail,bound_adapter=fixture_bound,day=self.day)
+        self.assertEqual(sent,[b"fixture"])

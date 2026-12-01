@@ -3,7 +3,7 @@ import json
 import time
 from urllib.request import Request, build_opener
 from urllib.error import HTTPError, URLError
-from app.siwc_protocol import RESPONSES, ProtocolError, has_plan_grant, ordinary_provider_egress
+from app.siwc_protocol import RESPONSES, ProtocolError, has_plan_grant, ordinary_provider_egress, consume_accounted_dispatch
 from app.siwc_login import NoRedirect
 
 MAX_LINE = 2 * 1024 * 1024
@@ -140,6 +140,28 @@ def parse_http_response(stream, deadline, on_delta=lambda _:None, stopped=lambda
 
 @ordinary_provider_egress()
 def infer_once(session, request, on_delta=lambda _:None, stopped=lambda:False):
+    return _infer_network(session,request,on_delta,stopped)
+
+
+def infer_accounted_once(session,body,*,stopped=lambda:False):
+    if type(body) is not bytes or len(body)>MAX_STREAM:raise ProtocolError("ACCOUNTED_REQUEST")
+    try:request=json.loads(body.decode("utf-8"))
+    except (UnicodeError,ValueError):raise ProtocolError("ACCOUNTED_REQUEST") from None
+    if (type(request) is not dict or set(request)!={"model","input","store","stream"}
+            or type(request.get("input")) is not list or len(request["input"])!=1
+            or type(request["input"][0]) is not dict
+            or set(request["input"][0])!={"role","content"}
+            or request["input"][0]["role"]!="user"
+            or type(request["input"][0]["content"]) is not str
+            or not request["input"][0]["content"].strip()
+            or json.dumps(request,ensure_ascii=False).encode("utf-8")!=body):
+        raise ProtocolError("ACCOUNTED_REQUEST")
+    if stopped():raise ProtocolError("ACCOUNTED_DISPATCH_DENIED")
+    consume_accounted_dispatch("GPT",body)
+    return _infer_network(session,request,stopped=stopped)
+
+
+def _infer_network(session, request, on_delta=lambda _:None, stopped=lambda:False):
     if time.time() >= session.expires_at or not has_plan_grant(session.scope):
         raise ProtocolError("session expired or permission missing")
     if (request.get("store") is not False or request.get("stream") is not True

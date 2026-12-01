@@ -8,7 +8,7 @@ import json
 import re
 from app import hlt_local as old
 from app import hlt_v2_codec as codec
-from app.siwc_protocol import strict_provider_egress
+from app.siwc_protocol import strict_provider_egress, accounted_provider_dispatch
 
 from app.foundation_runtime import (STRICT_ROOT as ROOT, STRICT_MODE as ACCOUNTING_MODE,
     BudgetError, legacy_accounting_guard, sync_strict_runtime as sync_runtime,
@@ -283,7 +283,8 @@ def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
     """Shared durable reservation/dispatch/settlement lifecycle.
     Internal accounting marker means this lifecycle, not a hard-cap claim;
     explicit persisted policy distinguishes reported and strict requests.
-    Current real transports remain ordinary-only; neither candidate is live.
+    Explicit accounted transport entry points are one-shot; the installed
+    host still has no proven capability or execution route.
     """
     from datetime import datetime,timezone
     runtime.check()
@@ -314,7 +315,10 @@ def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
             runtime.store.change(link)
             sync_runtime(runtime)
         need(current(),"UNAUTHORIZED")
-        response=send(request_body)
+        if provider in ("GPT","DeepSeek"):
+            with accounted_provider_dispatch(provider,request_body,current):
+                response=send(request_body)
+        else:response=send(request_body)
         usage=response.get("usage") if type(response) is dict else None
         with runtime.store.lock:
             outcome=reservations.settle(rid,usage)

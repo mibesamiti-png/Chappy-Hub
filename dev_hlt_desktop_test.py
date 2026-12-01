@@ -293,6 +293,26 @@ class DesktopIntegrationTests(unittest.TestCase):
             self.assertFalse(link.setup_current(newer))
             self.assertFalse(link.busy())
 
+    def test_v2_launch_cancel_and_submission_handoff(self):
+        from app.hlt_desktop import DesktopLink
+        from types import SimpleNamespace as NS
+        link=DesktopLink(NS(),h)
+        generation=link.begin_setup()
+        cancel=link.begin_v2_start(generation)
+        self.assertFalse(cancel.is_set())
+        link.cancel_setup()
+        self.assertTrue(cancel.is_set())
+        self.assertFalse(link.setup_current(generation))
+        newer=link.begin_setup()
+        active=link.begin_v2_start(newer)
+        link.finish_v2_start(generation,cancel)
+        self.assertIs(link.v2_start_cancel,active)
+        self.assertTrue(link.setup_current(newer))
+        link.finish_v2_start(newer,active)
+        link.cancel_setup()
+        self.assertFalse(active.is_set())
+        self.assertFalse(link.busy())
+
     def test_qa01_probe_completion_defers_while_other_operation_busy(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace as NS

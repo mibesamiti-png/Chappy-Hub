@@ -224,6 +224,7 @@ class DesktopLink:
         self.next_scan=0.0
         self.setup_generation=0
         self.pending_setup=None
+        self.v2_start_cancel=None
         self.setup_worker=None
         self.stop_notice=None
         self.evidence_failures=set()
@@ -246,12 +247,27 @@ class DesktopLink:
     def cancel_setup(self):
         self.setup_generation+=1
         self.pending_setup=None
+        if self.v2_start_cancel is not None:
+            self.v2_start_cancel.set()
+            self.v2_start_cancel=None
 
     def setup_current(self,generation):
         return not self.closing and self.pending_setup==generation
 
     def finish_setup(self,generation):
         if self.pending_setup==generation:self.pending_setup=None
+
+    def begin_v2_start(self,generation):
+        self.hlt.require(self.setup_current(generation) and self.v2_start_cancel is None,
+                         'HLT_SETUP_STALE')
+        cancel=threading.Event()
+        self.v2_start_cancel=cancel
+        return cancel
+
+    def finish_v2_start(self,generation,cancel):
+        if self.v2_start_cancel is cancel:
+            self.v2_start_cancel=None
+        self.finish_setup(generation)
 
     def setup_recheck(self,generation,project,root,roles,identity):
         o=self.o;h=self.hlt
@@ -759,11 +775,11 @@ class DesktopLink:
                     v2=o.hlt_v2_readiness(ids[chooser.current()])
                     labels={
                         'PROVIDER_HARD_TOKEN_BOUND_UNPROVEN':'実AIの送信前トークン総量保証が未証明',
-                        'INSTALLED_EXECUTION_GRANT_UNAVAILABLE':'v2 実行許可の製品経路が未有効',
+                        'INSTALLED_EXECUTION_GRANT_UNAVAILABLE':'v2 実行には別途有限許可が必要',
                         'NO_CONFIRMED_LOCAL_CONTRACT':'保存済み契約なし',
                         'CONTROL_STATE_NEEDS_REVIEW':'契約記録の確認が必要',
                         'STRICT_ACCOUNTING_NEEDS_REVIEW':'予算記録の確認が必要'}
-                    lines+=['','新通信 v2：実行不可（契約確認は可能）',
+                    lines+=['','新通信 v2：契約確認後、報告値方式の明示承認で有限実行を選択できます。',
                             '保存済み契約：'+str(v2['local_confirmed_contracts'])+'件（現在の接続は未確認）']
                     lines+=['・'+labels.get(code,'要確認') for code in v2['blockers']]
                     lines+=['実行許可・AI送信・予算方針の変更は行いません。']
@@ -785,7 +801,7 @@ class DesktopLink:
             generation=self.begin_setup()
             try:
                 filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した暗号化接続情報',
-                    filetypes=[('既存通信 v1','hlt_pairing.dpapi'),('新通信 v2（契約確認のみ）','hlt_v2_pairing.dpapi')])
+                    filetypes=[('既存通信 v1','hlt_pairing.dpapi'),('新通信 v2','hlt_v2_pairing.dpapi')])
                 if not filename or not self.setup_current(generation):
                     self.finish_setup(generation);summary.set('接続ファイル選択を取消しました。');return
                 if Path(filename).name=='hlt_v2_pairing.dpapi':
@@ -818,11 +834,57 @@ class DesktopLink:
                         try:result=response.get_nowait()
                         except queue.Empty:
                             d.after(100,control_ready);return
-                        self.finish_setup(generation)
-                        button.configure(state='normal')
-                        summary.set('v2 契約認証完了。実行許可なし・AI予算保証未確認。'
-                            if type(result) is dict and result.get('state')=='CONTROL_CONFIRMED'
-                            else 'v2 契約状態を要確認。自動再試行・旧版への切替なし。実行許可なし。')
+                        if type(result) is not dict or result.get('state')!='CONTROL_CONFIRMED':
+                            self.finish_setup(generation);button.configure(state='normal')
+                            summary.set('v2 契約状態を要確認。自動再試行・旧版への切替なし。実行許可なし。');return
+                        summary.set('v2 契約認証完了。まだAI実行許可はありません。')
+                        try:
+                            h.require(self.setup_current(generation) and 0<=chooser.current()<len(ids)
+                                and ids[chooser.current()]==project,'HLT_SETUP_STALE')
+                            h.require(bool(o.catalog) and 0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL')
+                            gm=o.catalog[o.model.current()]['slug']
+                            dm=o.dsmodel.get() or o.book.chats.get(o.cid,{}).get('settings',{}).get('dsmodel','')
+                            roles={stage:dict(provider='DeepSeek',model=dm) if stage in ('CRITIQUE','REASSESS')
+                                else dict(provider='GPT',model=gm) for stage in h.STAGES}
+                            launch=o.hlt_v2_prepare_reported_run(filename,project,roles)
+                            msg=('対象: '+state['projects'][project].get('name',project)+
+                                '\nGPT: '+gm+' / DeepSeek: '+dm+
+                                '\n固定人工課題のみ。過去の会話・私有成果・市場・2026データ・実売買は対象外。'+
+                                '\n最大30分、2サイクル、40変異要求、AI判断10回。'+
+                                '\nAPI報告トークン30,000は停止基準です。最後の1応答で超える場合があります。'+
+                                '\n厳密上限・Work総使用量・実請求額の保証ではありません。DeepSeekは有料APIです。'+
+                                '\n上限到達後は回答を保存し、次のAI送信・研究処理を停止します。'+
+                                '\nこの1回の有限実行を開始しますか？')
+                            if not messagebox.askyesno('v2 報告値方式・有限実行の承認',msg,parent=d):
+                                self.finish_setup(generation);button.configure(state='normal')
+                                summary.set('通信契約のみ保存。AI実行は承認されませんでした。');return
+                            h.require(d.winfo_exists() and self.setup_current(generation)
+                                and 0<=chooser.current()<len(ids) and ids[chooser.current()]==project
+                                and 0<=o.model.current()<len(o.catalog)
+                                and o.catalog[o.model.current()]['slug']==gm
+                                and (o.dsmodel.get() or o.book.chats.get(o.cid,{}).get('settings',{}).get('dsmodel',''))==dm,
+                                'HLT_SETUP_STALE')
+                            cancel=self.begin_v2_start(generation)
+                            started=queue.Queue()
+                            def run_host():
+                                try:started.put(launch(approved=True,allowed=lambda:not cancel.is_set() and not self.closing))
+                                except Exception:started.put(None)
+                            self.setup_worker=threading.Thread(target=run_host,daemon=True)
+                            self.setup_worker.start()
+                            summary.set('有限実行の準備中…')
+                            def launch_ready():
+                                if not d.winfo_exists():return
+                                try:rid=started.get_nowait()
+                                except queue.Empty:d.after(100,launch_ready);return
+                                self.finish_v2_start(generation,cancel)
+                                button.configure(state='normal')
+                                summary.set('有限実行を開始しました。途中の個別操作は不要です。'
+                                    if rid and not cancel.is_set()
+                                    else '開始不可または停止。保存履歴を確認してください。自動再試行なし。')
+                            d.after(100,launch_ready)
+                        except Exception as exc:
+                            self.cancel_setup();button.configure(state='normal')
+                            summary.set(setup_diagnostic(exc))
                     d.after(100,control_ready);return
                 h.require(bool(o.catalog),'HLT_GPT_CATALOG: 認証確認・更新でGPTモデル一覧を取得してください')
                 h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL: GPTモデルを選択してください')

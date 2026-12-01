@@ -462,17 +462,18 @@ def verify_analysis(state,run_id,request,claims):
 
 
 def validate_decision_response(request,runtime,response):
-    """Record exact paid response and typed review against the saved receipt.
-    A failed response is not repaired, retried, or sent to Lab.
+    """Persist the outcome of every settled response validation, including
+    malformed or oversized text. No repair, truncation, retry or Lab egress.
+    Raw text is retained only when it fits the existing UTF-8 evidence bound.
     """
     raw=response.get("text") if type(response) is dict else None
-    parsed=parse_model_output(raw)
+    raw_bytes=None
+    if type(raw) is str:
+        try:raw_bytes=raw.encode("utf-8")
+        except UnicodeError:pass
+    retained=raw_bytes is not None and len(raw_bytes)<=codec.FRAME_BYTES
     typed=request["stage"]=="ANALYSIS"
-    review=None
-    if typed:
-        need("numeric_claims" in parsed,"TYPED_CLAIMS_NOT_CHECKED")
-        review=verify_analysis(runtime.store.read(),runtime.id,request,parsed["numeric_claims"])
-    template=old.trading_lab_template(request)
+    review=None;valid=False;failure="MODEL_FORMAT"
     def record(state):
         run=state["runs"][runtime.id]
         attempts=run.get("hlt_provider_attempts",[])
@@ -483,11 +484,21 @@ def validate_decision_response(request,runtime,response):
              and state[ROOT][rid]["decision_sha256"]==request["request_sha256"]
              and attempts[-1]["response_validation"]=="PENDING","DECISION_ATTEMPT_BINDING")
         attempts[-1].update(cycle=request["cycle"],stage=request["stage"],
-            decision_request_sha256=request["request_sha256"],provider_response=raw,
-            provider_response_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
-            numeric_review=review,response_validation="VALIDATED" if valid else "REJECTED")
-    valid=False
+            decision_request_sha256=request["request_sha256"],
+            provider_response=raw if retained else None,
+            provider_response_sha256=hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else None,
+            provider_response_bytes=len(raw_bytes) if raw_bytes is not None else None,
+            response_text_retained=retained,numeric_review=review,
+            validation_error=None if valid else failure,
+            response_validation="VALIDATED" if valid else "REJECTED")
     try:
+        parsed=parse_model_output(raw)
+        if typed:
+            failure="TYPED_EVIDENCE"
+            need("numeric_claims" in parsed,"TYPED_CLAIMS_NOT_CHECKED")
+            review=verify_analysis(runtime.store.read(),runtime.id,request,parsed["numeric_claims"])
+        failure="PAYLOAD_VALIDATION"
+        template=old.trading_lab_template(request)
         payload=assemble_payload(parsed,template,request,typed_analysis=typed,
                                  receipt_verifier=lambda *_:review)
         valid=True

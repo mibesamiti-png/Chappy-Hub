@@ -324,7 +324,8 @@ class DesktopLink:
                 requests=run.get('requests',0),max_decisions=cfg.get('max_decisions'),
                 tokens=run.get('input_tokens',0)+run.get('output_tokens',0),token_limit=cfg.get('tokens'),
                 cycles=last.get('completed_cycles'),reason=None,
-                remote_stop='未確認（v2）'))
+                remote_stop=('STOPPED' if state.get('hlt_v2_stop_observations',{}).get(sid,{}).get('state')=='STOPPED'
+                             else '未確認（v2）')))
         return rows
 
     def evidence_source(self,state,sid):

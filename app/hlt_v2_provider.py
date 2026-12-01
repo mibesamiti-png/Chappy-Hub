@@ -4,6 +4,7 @@ exclusive accounting path, installed provider capability and execution grant.
 """
 from datetime import date
 import hashlib
+import json
 import re
 from app import hlt_local as old
 from app import hlt_v2_codec as codec
@@ -40,25 +41,58 @@ def prepare_prompt(request, template, *, typed_analysis=False):
     original = old.acceptance_prompt(request, template, typed_analysis=typed_analysis)
     instructions, context = original.rsplit("\n", 1)
     need(instructions.count(OLD_RULE) == 1, "PROMPT_RULE_CHANGED")
-    projected = codec.canonical(__import__("json").loads(context)).decode("utf-8")
+    projected = codec.canonical(json.loads(context)).decode("utf-8")
     prompt = instructions.replace(OLD_RULE, NEW_RULE, 1) + "\n" + projected
     need(len(prompt) <= PROMPT_CHARS, "PROMPT_CAPACITY")
     return prompt
 
 
-def assemble_payload(model_value, template, request, *, checked_numeric_claims=None):
-    # Typed claims must be verified by the existing receipt verifier before
-    # this adapter; an unverified claim object is never silently removed.
-    need(type(model_value) is dict, "MODEL_SCHEMA")
+def parse_model_output(raw):
+    """Provider text is not a signed canonical frame; do not require key order.
+    Reject invalid JSON without silently repairing it or dropping fields.
+    """
+    need(type(raw) is str, "MODEL_OUTPUT_TYPE")
+    try:
+        data=raw.encode("utf-8")
+    except UnicodeError:
+        raise BudgetError("MODEL_OUTPUT_UTF8") from None
+    need(0<len(data)<=codec.FRAME_BYTES, "MODEL_OUTPUT_CAPACITY")
+    codec._depth_scan(data)
+    def pairs(items):
+        out={}
+        for key,value in items:
+            need(key not in out,"MODEL_DUPLICATE_KEY")
+            out[key]=value
+        return out
+    def invalid(_):
+        raise BudgetError("MODEL_NUMBER")
+    try:
+        value=json.loads(raw,object_pairs_hook=pairs,parse_float=invalid,
+                         parse_constant=invalid)
+    except (ValueError,UnicodeError,RecursionError) as exc:
+        if isinstance(exc,BudgetError):raise
+        raise BudgetError("MODEL_JSON") from None
+    need(type(value) is dict,"MODEL_SCHEMA")
+    codec.canonical(value)  # int64, depth, valid Unicode and supported types
+    return value
+
+
+def assemble_payload(model_value, template, request, *, typed_analysis=False,
+                     receipt_verifier=None):
+    # Only a trusted local receipt-verifier adapter can authorize removal of
+    # typed claim fields from the wire payload. No model-supplied verification.
+    need(type(typed_analysis) is bool and type(model_value) is dict, "MODEL_SCHEMA")
+    codec.canonical(model_value)
     value = dict(model_value)
-    if "numeric_claims" in value:
-        need(request["stage"] == "ANALYSIS" and
-             checked_numeric_claims is not None and
-             codec.canonical(value["numeric_claims"]) == codec.canonical(checked_numeric_claims),
-             "TYPED_CLAIMS_NOT_CHECKED")
+    if typed_analysis:
+        need(request["stage"]=="ANALYSIS" and "numeric_claims" in value
+             and callable(receipt_verifier), "TYPED_CLAIMS_NOT_CHECKED")
+        checked=receipt_verifier(request,value["numeric_claims"])
+        need(type(checked) is dict and checked.get("status")=="ALL_TYPED_VALUES_MATCH",
+             "TYPED_CLAIMS_MISMATCH")
         del value["numeric_claims"]
-    elif checked_numeric_claims is not None:
-        raise BudgetError("TYPED_CLAIMS_MISSING")
+    else:
+        need("numeric_claims" not in value,"TYPED_CLAIMS_UNEXPECTED")
     assembled = old.assemble_provider_payload(value, template, request)
     old.validate_provider_payload(assembled, template)
     old.validate_acceptance_payload(assembled, template, request,

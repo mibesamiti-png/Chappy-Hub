@@ -134,3 +134,62 @@ assert 'app.hlt_v2_codec' not in sys.modules
             with self.assertRaises(legacy.HLTError):
                 ns["hlt_v2_setup_diagnose"](owner,str(p),"p")
             self.assertEqual(calls,["v2"])
+
+
+    def test_real_v2_dpapi_cross_process(self):
+        import os
+        if os.name!="nt":self.skipTest("Windows DPAPI only")
+        lab=os.environ.get("CHAPPY_HLT_V2_LAB")
+        if not lab:self.skipTest("requires pinned Lab source")
+        from app import hlt_v2_codec as codec
+        from app import hlt_local as legacy
+        from scripts.bundle_hlt import NAMES
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            pairing_root=root/"pairing";pairing_root.mkdir()
+            archive=root/"candidate.zip";build(archive)
+            dest=root/"installed"
+            with zipfile.ZipFile(archive) as z:z.extractall(dest)
+            for name in NAMES.values():(dest/name).unlink(missing_ok=True)
+            # Independent Lab process writes genuine current-user DPAPI.
+            writer=r"""
+import sys
+from pathlib import Path
+lab=Path(sys.argv[1]);root=Path(sys.argv[2])
+sys.path[:0]=[str(lab/'operations'),str(lab/'operations/runner_dist')]
+import runner_hlt_v2_pairing as p
+import runner_hlt_v2_wire as w
+record=dict(schema=2,app='Chappy-Trading-Lab',scope='LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY',
+    port=47831,pairing_id='a'*32,session_id='b'*32,key_hex='78'*32,profile_sha256=w.PROFILE)
+path=p.provision(root,record,approved=True)
+assert p.load(root)==record
+assert b'78'*32 not in path.read_bytes()
+assert list(root.iterdir())==[path]
+"""
+            run=subprocess.run([sys.executable,"-I","-c",writer,lab,str(pairing_root)],
+                cwd=root,capture_output=True,text=True,timeout=30)
+            self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+            # Separate process using only delivered Hub bundle and actual pywin32.
+            reader=r"""
+import sys,ast
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+root=Path(sys.argv[1]);path=Path(sys.argv[2])/'hlt_v2_pairing.dpapi'
+tree=ast.parse((root/'app/integrated_ui.py').read_text(encoding='utf-8'))
+selected=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='hlt_v2_modules'
+    or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='HLT_SOURCES' for t in n.targets)]
+ns={};exec(compile(ast.Module(body=selected,type_ignores=[]),'<delivered>','exec'),ns)
+m=ns['hlt_v2_modules']();c=m['v2_client']
+p=c.import_protected_pairing(path)
+assert (p.pairing_id,p.session_id,p.key,p.port)==('a'*32,'b'*32,b'x'*32,47831)
+assert not (root/'app/hlt_v2_client.py').exists()
+path.write_bytes(b'corrupt fixture')
+try:c.import_protected_pairing(path)
+except m['v2_codec'].CodecError:pass
+else:raise AssertionError('corrupt DPAPI accepted')
+print('CQ02_REAL_DPAPI PASS independent_processes installed_bundle no_plaintext no_grant')
+"""
+            run=subprocess.run([sys.executable,"-I","-c",reader,str(dest),str(pairing_root)],
+                cwd=root,capture_output=True,text=True,timeout=30)
+            self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+            print(run.stdout.strip())

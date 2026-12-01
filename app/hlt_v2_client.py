@@ -1,0 +1,185 @@
+"""G4 candidate: authenticated v2 responses and a profile-bound Store journal.
+
+No listener, network, grant, provider or released GUI wiring. A trusted host
+must verify the bilateral durable pin and current grant, and supply exactly
+one transport call. The journal is separate from v1 and never replays ticks.
+"""
+import hashlib
+import hmac
+import threading
+import time
+import uuid
+from app import hlt_local as legacy
+from app import hlt_v2_codec as codec
+
+NAMESPACE = "hlt_v2_sessions"
+PROFILE = codec.PROFILE_SHA256
+
+
+def require(ok, category, detail):
+    codec.require(ok,category,detail)
+
+
+def validate_response(raw, key, request, app="Chappy-Trading-Lab"):
+    body=codec.verify_response_envelope(raw,key,request)
+    try:
+        return legacy.validate_response_body(body,request,app)
+    except (legacy.HLTError,TypeError,KeyError,ValueError):
+        raise codec.CodecError("MALFORMED","RESPONSE_BODY") from None
+
+
+class Journal:
+    """Single-installation Store journal; explicit new session only.
+
+    pin_reader is a trusted local adapter returning the current verified
+    bilateral pin digest, not a hash supplied by the peer or model. G4 must
+    connect actual N2 persistent proof; this class does not establish it.
+    """
+    def __init__(self,store,pairing,project,*,contract_sha256,pin_reader,
+                 create=False,max_ticks=None):
+        self.store=store;self.pairing=pairing;self.sid=pairing.session_id
+        self.pin_reader=pin_reader
+        require(legacy.hexstr(contract_sha256,64) and type(project) is str
+                and 0<len(project)<=128,"MALFORMED","JOURNAL_BINDING")
+        self.binding=dict(profile_sha256=PROFILE,contract_sha256=contract_sha256,
+            pairing_id=pairing.pairing_id,session_id=self.sid,project=project,
+            app=pairing.app,port=pairing.port)
+        self.check_pin()
+        if create:
+            require(legacy.integer(max_ticks,1,40),"MALFORMED","TICK_LIMIT")
+            def init(s):
+                rows=s.setdefault(NAMESPACE,{})
+                require(self.sid not in rows and self.sid not in s.get("hlt_sessions",{})
+                        and len(rows)<16,"PROFILE_MISMATCH","SESSION_EXISTS_OR_LIMIT")
+                rows[self.sid]=dict(schema=2,binding=self.binding,max_ticks=max_ticks,
+                                    ticks=[],stop_latched=False)
+            store.change(init)
+        else:
+            require(max_ticks is None,"MALFORMED","JOURNAL_REOPEN")
+        self.snapshot()
+
+    def check_pin(self):
+        pin=self.pin_reader()
+        require(type(pin) is dict and set(pin)=={"profile_sha256","contract_sha256",
+                "pairing_id","session_id"} and all(pin[k]==self.binding[k] for k in pin),
+                "PROFILE_MISMATCH","PIN")
+
+    def _row(self,s):
+        r=s.get(NAMESPACE,{}).get(self.sid)
+        require(legacy.keys(r,("schema","binding","max_ticks","ticks","stop_latched"))
+                and type(r["schema"]) is int and r["schema"]==2
+                and r["binding"]==self.binding and legacy.integer(r["max_ticks"],1,40)
+                and type(r["stop_latched"]) is bool and type(r["ticks"]) is list
+                and len(r["ticks"])<=r["max_ticks"],"PROFILE_MISMATCH","JOURNAL")
+        for i,t in enumerate(r["ticks"],1):
+            require(legacy.keys(t,("seq","request_sha256","result","result_sha256"))
+                    and legacy.integer(t["seq"],i,i) and legacy.hexstr(t["request_sha256"],64),
+                    "UNCERTAIN_COMMIT","JOURNAL_ENTRY")
+            if t["result"] is None:
+                require(i==len(r["ticks"]) and t["result_sha256"] is None,
+                        "UNCERTAIN_COMMIT","PENDING")
+            else:
+                legacy.validate_tick(t["result"])
+                require(len(codec.canonical(t["result"]))<=codec.FRAME_BYTES
+                        and t["result_sha256"]==codec.journal_result_digest(t["result"]),
+                        "UNCERTAIN_COMMIT","RESULT_DIGEST")
+                if t["result"]["state"] not in ("SAVED","NEED_DECISION"):
+                    require(i==len(r["ticks"]),"UNCERTAIN_COMMIT","TERMINAL_ORDER")
+        return r
+
+    def snapshot(self):
+        self.check_pin()
+        return self._row(self.store.read())
+
+    def pending(self):
+        ticks=self.snapshot()["ticks"]
+        if ticks and ticks[-1]["result"] is None:
+            return {k:ticks[-1][k] for k in ("seq","request_sha256")}
+        return None
+
+    def next_seq(self):
+        r=self.snapshot();ticks=r["ticks"]
+        require(not r["stop_latched"] and len(ticks)<r["max_ticks"],
+                "UNAUTHORIZED","STOP_OR_LIMIT")
+        require(not ticks or ticks[-1]["result"] is not None,
+                "UNCERTAIN_COMMIT","PENDING")
+        require(not ticks or ticks[-1]["result"]["state"] in ("SAVED","NEED_DECISION"),
+                "STALE","TERMINAL")
+        return len(ticks)+1
+
+    def record_intent(self,seq,request_sha256):
+        self.check_pin()
+        require(legacy.integer(seq,1,40) and legacy.hexstr(request_sha256,64),
+                "MALFORMED","INTENT")
+        def tx(s):
+            r=self._row(s);ticks=r["ticks"]
+            require(not r["stop_latched"] and seq==len(ticks)+1<=r["max_ticks"],
+                    "STALE","INTENT_ORDER")
+            require(not ticks or (ticks[-1]["result"] is not None
+                and ticks[-1]["result"]["state"] in ("SAVED","NEED_DECISION")),
+                "UNCERTAIN_COMMIT","PENDING_OR_TERMINAL")
+            ticks.append(dict(seq=seq,request_sha256=request_sha256,result=None,result_sha256=None))
+        self.store.change(tx)
+
+    def record_receipt(self,seq,request_sha256,result):
+        self.check_pin()
+        legacy.validate_tick(result)
+        require(len(codec.canonical(result))<=codec.FRAME_BYTES,"CAPACITY","JOURNAL_RESULT")
+        entry=dict(seq=seq,request_sha256=request_sha256,result=result,
+                   result_sha256=codec.journal_result_digest(result))
+        def tx(s):
+            ticks=self._row(s)["ticks"]
+            require(bool(ticks) and seq==len(ticks) and ticks[-1]["request_sha256"]==request_sha256,
+                    "STALE","RECEIPT_BINDING")
+            if ticks[-1]["result"] is not None:
+                require(ticks[-1]==entry,"UNCERTAIN_COMMIT","RECEIPT_CHANGED")
+                return
+            ticks[-1]=entry
+        self.store.change(tx)
+
+    def latch_stop(self):
+        # Local stop remains possible even when the peer pin cannot be read.
+        def tx(s):
+            self._row(s)["stop_latched"]=True
+        self.store.change(tx)
+
+
+class Client:
+    """One synchronous request; no retry or automatic legacy fallback.
+
+    A successful tick reply is provisional. Only authenticated FOUND from
+    the exact receipt request can resolve a pending intent, including STOPPED.
+    Old authorized stop is a separate caller-owned control path.
+    """
+    def __init__(self,journal,*,allowed,transport,now=lambda:int(time.time())):
+        self.journal=journal;self.pairing=journal.pairing;self.allowed=allowed
+        self.transport=transport;self.now=now;self.lock=threading.Lock()
+
+    def call(self,op,body=None,*,seq=None):
+        require(self.lock.acquire(blocking=False),"STALE","BUSY")
+        try:
+            j=self.journal;p=self.pairing
+            j.check_pin()
+            require(self.allowed(op) is True,"UNAUTHORIZED","CURRENT_GRANT")
+            req=dict(v=2,kind="request",profile_sha256=PROFILE,pairing_id=p.pairing_id,
+                session_id=p.session_id,request_id=uuid.uuid4().hex,issued=self.now(),
+                op=op,seq=seq,body={} if body is None else body)
+            raw=codec.sign_request(req,p.key,pairing_id=p.pairing_id,
+                                   session_id=p.session_id,now=self.now())
+            if op=="tick":
+                j.record_intent(seq,codec.request_digest(req))
+            j.check_pin()
+            require(self.allowed(op) is True,"UNAUTHORIZED","CURRENT_GRANT")
+            out=validate_response(self.transport(p.port,raw),p.key,req,p.app)
+            j.check_pin()
+            require(self.allowed(op) is True,"UNAUTHORIZED","CURRENT_GRANT")
+            return out
+        finally:self.lock.release()
+
+    def reconcile(self):
+        pending=self.journal.pending()
+        require(pending is not None,"STALE","NO_PENDING")
+        out=self.call("receipt",pending)
+        if out["state"]=="FOUND":
+            self.journal.record_receipt(pending["seq"],pending["request_sha256"],out["result"])
+        return out["state"]

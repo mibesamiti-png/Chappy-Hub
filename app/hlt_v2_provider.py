@@ -613,3 +613,131 @@ def capture_terminal_memory(store,project,run_id):
     ids=LocalKnowledge(store,project).capture(source)
     return dict(status="CAPTURED",count=len(ids),knowledge_ids=ids,
                 external_egress="NOT_AUTHORIZED",authority="NOT_ESTABLISHED")
+
+
+# Separate durable consent for the new communication profile. Existing v1
+# grants and control-only intents are never treated as execution consent.
+EXECUTION_CONSENTS="hlt_v2_execution_consents"
+STRICT_POLICY="STRICT_PRE_SEND_TOTAL"
+
+
+class ExecutionConsent:
+    """Finite local authorization candidate, independent of peer authority.
+    A trusted installed host must establish provider capability first.
+    No automatic renewal, fallback, peer grant, Runtime or API call.
+    The pairing key remains in its protected pairing record.
+    """
+    def __init__(self,store,pairing,project,*,current_identity,capability_ready=unsupported_execution_capability):
+        self.store=store;self.pairing=pairing;self.project=project
+        self.current_identity=current_identity;self.capability_ready=capability_ready
+        self.identity=self._static(self.snapshot())
+
+    @staticmethod
+    def _static(row):
+        from app import hlt_v2_contract as contract
+        return contract.digest({k:v for k,v in row.items() if k!="revoked"})
+
+    @staticmethod
+    def _roles(roles,identity,catalog=None):
+        from app.deepseek_provider import MODELS
+        need(old.keys(roles,old.STAGES),"EXECUTION_ROLES")
+        for role in roles.values():
+            need(old.keys(role,("provider","model")) and role["provider"] in ("GPT","DeepSeek")
+                 and type(role["model"]) is str and 0<len(role["model"])<=128
+                 and (role["provider"]!="DeepSeek" or role["model"] in MODELS),"EXECUTION_ROLES")
+        need(type(identity) is dict and set(identity)=={v["provider"] for v in roles.values()}
+             and all(_hex(v) for v in identity.values()),"EXECUTION_PROVIDER_IDENTITY")
+        if catalog is not None:
+            need(type(catalog) is list and all(type(x) is dict for x in catalog)
+                 and all(any(x.get("slug")==v["model"] for x in catalog)
+                         for v in roles.values() if v["provider"]=="GPT"),"EXECUTION_CATALOG")
+
+    @staticmethod
+    def _binding(state,pairing,project):
+        from app import hlt_v2_contract as contract
+        from types import SimpleNamespace
+        sid=pairing.session_id
+        root=state.get("projects",{}).get(project,{}).get("root")
+        intent=state.get(contract.CONTROL_INTENTS,{}).get(sid)
+        need(type(root) is str and bool(root) and type(intent) is dict
+             and intent.get("state")=="CONFIRMED" and intent.get("project")==project
+             and intent.get("project_root_sha256")==contract.digest(root)
+             and intent.get("pairing_id")==pairing.pairing_id and intent.get("session_id")==sid
+             and intent.get("profile_sha256")==codec.PROFILE_SHA256
+             and sid not in state.get("hlt_project_bindings",{})
+             and sid not in state.get("hlt_sessions",{}),"EXECUTION_CONTRACT")
+        pin=contract.read_pin(SimpleNamespace(read=lambda:state),pairing.key,"HUB",pairing.pairing_id,sid)
+        sha=pin["body"]["contract"]["contract_sha256"]
+        need(sha==intent.get("contract_sha256"),"EXECUTION_CONTRACT")
+        return dict(project=project,project_root_sha256=contract.digest(root),
+                    profile_sha256=codec.PROFILE_SHA256,contract_sha256=sha,
+                    pairing_id=pairing.pairing_id,session_id=sid,port=pairing.port,app=pairing.app)
+
+    @classmethod
+    def provision(cls,store,pairing,project,*,issued,deadline,roles,provider_identity,catalog,
+                  current_identity,approved,policy=STRICT_POLICY,max_ticks=40,max_decisions=10,
+                  tokens=30000,capability_ready=unsupported_execution_capability):
+        from copy import deepcopy
+        need(approved is True,"EXECUTION_CONSENT")
+        need(policy==STRICT_POLICY,"EXECUTION_BUDGET_POLICY")
+        need(capability_ready() is True,"UNSUPPORTED_CAPABILITY:PROVIDER_HARD_TOKEN_BOUND")
+        need(old.integer(issued,1,2**63-1) and old.integer(deadline,issued+1,issued+1800)
+             and old.integer(max_ticks,1,40) and old.integer(max_decisions,1,10)
+             and old.integer(tokens,1,30000),"EXECUTION_LIMITS")
+        cls._roles(roles,provider_identity,catalog)
+        need(current_identity()==provider_identity,"EXECUTION_PROVIDER_IDENTITY")
+        def tx(state):
+            need(capability_ready() is True and current_identity()==provider_identity,
+                 "EXECUTION_SETUP_CHANGED")
+            binding=cls._binding(state,pairing,project)
+            sid=pairing.session_id
+            rows=state.setdefault(EXECUTION_CONSENTS,{})
+            need(sid not in rows and sid not in state.get("hlt_v2_sessions",{})
+                 and len(rows)<16,"EXECUTION_CONSENT_EXISTS")
+            need(not any(x["project"]==project and not x["revoked"] and issued<x["deadline"]
+                         for x in rows.values()),"EXECUTION_PROJECT_BUSY")
+            rows[sid]=dict(schema=1,**binding,policy=policy,issued=issued,deadline=deadline,
+                max_ticks=max_ticks,max_decisions=max_decisions,tokens=tokens,
+                roles=deepcopy(roles),provider_identity=dict(provider_identity),revoked=False)
+        store.change(tx)
+        return cls(store,pairing,project,current_identity=current_identity,capability_ready=capability_ready)
+
+    def snapshot(self):
+        state=self.store.read()
+        row=state.get(EXECUTION_CONSENTS,{}).get(self.pairing.session_id)
+        binding=self._binding(state,self.pairing,self.project)
+        need(old.keys(row,tuple(binding)+("schema","policy","issued","deadline","max_ticks",
+                    "max_decisions","tokens","roles","provider_identity","revoked"))
+             and type(row["schema"]) is int and row["schema"]==1
+             and all(row[k]==v for k,v in binding.items()) and row["policy"]==STRICT_POLICY
+             and old.integer(row["issued"],1,2**63-1)
+             and old.integer(row["deadline"],row["issued"]+1,row["issued"]+1800)
+             and old.integer(row["max_ticks"],1,40) and old.integer(row["max_decisions"],1,10)
+             and old.integer(row["tokens"],1,30000) and type(row["revoked"]) is bool,
+             "EXECUTION_CONSENT_CHANGED")
+        self._roles(row["roles"],row["provider_identity"])
+        need(not hasattr(self,"identity") or self._static(row)==self.identity,"EXECUTION_CONSENT_CHANGED")
+        return row
+
+    def active(self,now):
+        try:
+            row=self.snapshot()
+            return (type(now) is int and row["issued"]<=now<row["deadline"] and not row["revoked"]
+                    and self.capability_ready() is True and self.current_identity()==row["provider_identity"])
+        except Exception:return False
+
+    def egress(self,provider,model,request,now):
+        if not self.active(now):return False
+        role=self.snapshot()["roles"].get(request.get("stage"))
+        if role!={"provider":provider,"model":model}:return False
+        old.trading_lab_template(request)
+        return True
+
+    def revoke(self):
+        # Local stop is possible even after the project or pin changes.
+        def tx(state):
+            row=state[EXECUTION_CONSENTS][self.pairing.session_id]
+            need(row["project"]==self.project and self._static(row)==self.identity,
+                 "EXECUTION_CONSENT_CHANGED")
+            row["revoked"]=True
+        self.store.change(tx)

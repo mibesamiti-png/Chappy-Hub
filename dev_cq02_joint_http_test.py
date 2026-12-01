@@ -28,12 +28,13 @@ class JointHTTP(unittest.TestCase):
     def test_two_cycles_actual_dispatch_and_sqlite(self):
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
         import cq01_capacity_candidates as capacity
-        import cq02_g1_codec_candidate as lab_codec
-        import cq02_g4_host_candidate as lab_host
+        import runner_hlt_v2_wire as lab_codec
+        import runner_hlt_v2_host as lab_host
+        import runner_hlt_v2_validators as lab_validators
         from runner_hlt_lifecycle import ListenerLifecycle
-        import cq02_g4_contract_candidate as lab_control
-        import cq02_g2_journal_candidate as db
-        import cq02_g2_plan_candidate as planner
+        import runner_hlt_v2_contract as lab_control
+        import runner_hlt_v2_journal as db
+        import runner_hlt_v2_plan as planner
         import runner_hlt_journal as old_db
         import runner_synthetic_cycles as cycles
         import test_runner_zip_synthetic_cycles as fixture
@@ -41,7 +42,7 @@ class JointHTTP(unittest.TestCase):
         f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
         f.setUp()
         self.addCleanup(f.doCleanups)
-        f.s=capacity.experiment_scope(65536,32768,canonical=lab_codec.canonical)
+        f.s=lab_validators.bind_runtime(capacity.existing.scope)
         original_compute=f.s["pilot_compare"]
         def compute():
             f.computations+=1
@@ -57,13 +58,9 @@ class JointHTTP(unittest.TestCase):
             if len(raw)>lab_codec.LIMIT:raise ValueError("CAPACITY:RECORD")
             with path.open("xb") as stream:
                 stream.write(raw);stream.flush();os.fsync(stream.fileno())
-        class Json:
-            def dumps(self,obj,**kwargs):
-                kwargs.setdefault("ensure_ascii",False)
-                return json.dumps(obj,**kwargs)
-        tick=types.FunctionType(cycles.tick.__code__,dict(vars(cycles),_read=read,
-            _once=once,json=Json()),cycles.tick.__name__,cycles.tick.__defaults__)
-        tick.__kwdefaults__=cycles.tick.__kwdefaults__
+        record_io=types.SimpleNamespace(directory=cycles._directory,read=read,once=once,
+            exists=os.path.lexists,mkdir=lambda path:path.mkdir(exist_ok=True),
+            encode_decision=lambda obj:json.dumps(obj,ensure_ascii=False))
         pair="a"*32;sid=f.session["session_id"];key=capacity.KEY
         ids=dict(pairing_id=pair,session_id=sid)
         old_db.provision(f.root,pair,sid,40)
@@ -95,8 +92,8 @@ class JointHTTP(unittest.TestCase):
         calls=[]
         def authority():return allowed
         def transition(answer):
-            out=tick(f.root,f.session,f.s,now=lambda:101,authorized=lambda _:authority(),
-                     execution_lock=f.lock,response=answer)
+            out=cycles.tick(f.root,f.session,f.s,now=lambda:101,authorized=lambda _:authority(),
+                     execution_lock=f.lock,response=answer,record_io=record_io)
             public.update(state=out["state"],reason=out.get("reason"),
                           completed_cycles=out.get("completed_cycles"))
             return out
@@ -198,7 +195,8 @@ class JointHTTP(unittest.TestCase):
                 actual_compute=1,long_fields=long_fields,max_prompt_chars=max_prompt,
                 http_calls=len(calls),hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
                 independent_dispatch=True,fixture_listener=False,independent_control=True,
-                lab_host_candidate=True,
+                lab_host_candidate=True,product_source_modules=True,
+                dynamic_kernel_clone=False,ast_validator_rewrite=False,
                 contract_bound_sqlite=True,
                 real_ai=0,activated=False),sort_keys=True),flush=True)
         finally:

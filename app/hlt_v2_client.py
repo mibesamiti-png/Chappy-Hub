@@ -268,3 +268,54 @@ def check_initial_pairing(store,pairing,project):
         require(sid not in state.get(namespace,{}),"PROFILE_MISMATCH","SESSION_ALREADY_BOUND")
     return dict(version=2,profile_sha256=PROFILE,state="SETUP_ONLY",
                 authority="NOT_ESTABLISHED",production_execution=False)
+
+
+def control_setup_mode(store,pairing,project):
+    """Read-only selection for the separate control plane, not a grant."""
+    from app import hlt_v2_contract as control
+    state=store.read()
+    row=state.get("projects",{}).get(project)
+    require(type(row) is dict and type(row.get("root")) is str and bool(row["root"]),
+            "UNAUTHORIZED","PROJECT")
+    sid=pairing.session_id
+    for ns in ("hlt_project_bindings","hlt_sessions","hlt_v2_sessions"):
+        require(sid not in state.get(ns,{}),"PROFILE_MISMATCH","SESSION_ALREADY_BOUND")
+    intent=state.get(control.CONTROL_INTENTS,{}).get(sid)
+    if intent is None:
+        check_initial_pairing(store,pairing,project)
+        return "SETUP"
+    require(type(intent) is dict and intent.get("state")=="CONFIRMED"
+            and intent.get("project")==project
+            and intent.get("project_root_sha256")==control.digest(row["root"])
+            and intent.get("pairing_id")==pairing.pairing_id
+            and intent.get("session_id")==sid and intent.get("profile_sha256")==PROFILE,
+            "PROFILE_MISMATCH","CONTROL_SETUP_REVIEW")
+    pin=control.read_pin(store,pairing.key,"HUB",pairing.pairing_id,sid)
+    require(pin["body"]["contract"]["contract_sha256"]==intent.get("contract_sha256"),
+            "PROFILE_MISMATCH","CONTROL_PIN_CHANGED")
+    return "RECONNECT"
+
+
+def exchange_control(store,pairing,project,*,mode,approved,allowed,
+                     transport=control_post,now=lambda:int(time.time())):
+    """One explicit setup-only exchange. Do not retain an execution-capable proof.
+    No API egress, execution grant, runtime, data-plane journal or tick.
+    Caller owns the existing desktop setup lock and cancels via allowed().
+    """
+    from app import hlt_v2_contract as control
+    require(approved is True and allowed() is True,"UNAUTHORIZED","CONTROL_SETUP")
+    require(mode in ("SETUP","RECONNECT") and control_setup_mode(store,pairing,project)==mode,
+            "PROFILE_MISMATCH","CONTROL_SETUP_CHANGED")
+    root=store.read()["projects"][project]["root"]
+    def current():
+        return (allowed() is True and store.read().get("projects",{}).get(project,{}).get("root")==root)
+    cc=control.ControlClient(store,pairing,transport=transport,allowed=current,now=now)
+    try:
+        binding=cc.setup(project) if mode=="SETUP" else cc.reconnect()
+        require(current(),"UNAUTHORIZED","CONTROL_SETUP_CHANGED")
+        require(control_setup_mode(store,pairing,project)=="RECONNECT",
+                "PROFILE_MISMATCH","CONTROL_SETUP_CHANGED")
+        return dict(state="CONTROL_CONFIRMED",version=2,profile_sha256=PROFILE,
+                    contract_sha256=binding["contract_sha256"],authority="NOT_ESTABLISHED",
+                    production_execution=False)
+    finally:cc.connection.invalidate()

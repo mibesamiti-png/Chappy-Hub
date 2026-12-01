@@ -7,6 +7,58 @@ import uuid
 from app.siwc_protocol import ProtocolError
 from app.foundation_projects import project_lock
 
+# Keep the shared Runtime independently usable by older installed packages.
+# These are persisted accounting identifiers, not optional HLT imports.
+STRICT_ROOT = "cq02_provider_reservations_v1"
+STRICT_MODE = "HLT_V2_STRICT"
+
+class BudgetError(ValueError):
+    pass
+
+def legacy_accounting_guard(state,run_id):
+    if state.get("runs",{}).get(run_id,{}).get("provider_accounting")==STRICT_MODE:
+        raise BudgetError("STRICT_RUNTIME_NO_LEGACY_ACCOUNTING")
+    if any(r.get("state")=="PENDING" for r in state.get(STRICT_ROOT,{}).values()):
+        raise BudgetError("STRICT_RESERVATION_IN_FLIGHT")
+
+def sync_strict_runtime(runtime):
+    saved=runtime.store.read()["runs"][runtime.id]
+    for field in ("requests","input_tokens","output_tokens","usage_missing",
+                  "phase","request_day","provider_accounting","strict_reservation_id",
+                  "hlt_provider_attempts"):
+        if field in saved:runtime.data[field]=saved[field]
+
+def mark_strict_failure(runtime):
+    """Preserve the persisted request identity and count uncertainty once.
+
+    Uses only the shared Store schema, even if the optional v2 adapter is
+    absent. Never settle a different reservation or replay an uncertain call.
+    """
+    import re
+    with runtime.store.lock:
+        def tx(state):
+            run=state["runs"][runtime.id]
+            rid=run.get("strict_reservation_id")
+            row=state.get(STRICT_ROOT,{}).get(rid) if type(rid) is str else None
+            if not (run.get("provider_accounting")==STRICT_MODE
+                    and type(rid) is str and re.fullmatch("[0-9a-f]{64}",rid)
+                    and type(row) is dict and row.get("run_id")==runtime.id
+                    and row.get("state") in ("PENDING","UNKNOWN","BOUND_VIOLATION","SETTLED")):
+                raise BudgetError("STRICT_RUNTIME_BINDING")
+            if row["state"]!="PENDING":return
+            day=row["day"];project=row["project"]
+            if not (run["phase"]=="request_in_flight" and run.get("request_day")==day
+                    and run["project"]==project):
+                raise BudgetError("STRICT_RUNTIME_BINDING")
+            totals=(run,state["usage_daily"][day],state["usage_project_daily"][day+" / "+project])
+            if any(type(t.get("usage_missing")) is not int or t["usage_missing"]<0 for t in totals):
+                raise BudgetError("ACCOUNTING_CORRUPT")
+            for target in totals:target["usage_missing"]+=1
+            row["state"]="UNKNOWN"
+        runtime.store.change(tx)
+        sync_strict_runtime(runtime)
+
+
 @dataclass
 class Budget:
     turns: int = 3
@@ -80,7 +132,6 @@ class Runtime:
         self.check()
         # Reserve request capacity atomically across parallel sessions.
         def reserve(s):
-            from app.hlt_v2_provider import legacy_accounting_guard
             legacy_accounting_guard(s,self.id)
             limits=s.get('usage_limits',{})
             day=datetime.now(timezone.utc).astimezone().date().isoformat()
@@ -103,9 +154,8 @@ class Runtime:
         self.notify('run',self.id)
 
     def on_response(self,response):
-        # A strict reservation owns its response accounting. Never use both paths.
-        from app.hlt_v2_provider import ACCOUNTING_MODE, BudgetError
-        if self.store.read().get('runs',{}).get(self.id,{}).get('provider_accounting')==ACCOUNTING_MODE:
+        # Check the durable marker in the same accounting transaction below.
+        if self.data.get('provider_accounting')==STRICT_MODE:
             raise BudgetError('STRICT_RUNTIME_NO_LEGACY_ACCOUNTING')
         usage=response.get('usage')
         measured={'input_tokens':0,'output_tokens':0,'usage_missing':0}
@@ -117,6 +167,8 @@ class Runtime:
             measured.update(input_tokens=usage['input_tokens'],output_tokens=usage['output_tokens'])
         self.data['phase']='response_received'
         def record(s):
+            if s['runs'][self.id].get('provider_accounting')==STRICT_MODE:
+                raise BudgetError('STRICT_RUNTIME_NO_LEGACY_ACCOUNTING')
             day=self.data['request_day']
             for total in [s['usage_daily'][day],s['usage_project_daily'][day+' / '+self.project]]:
                 for k,v in measured.items():total[k]+=v
@@ -149,8 +201,7 @@ class Runtime:
             self.state('stopped' if self.control.stop.is_set() else 'budget_reached')
         except Exception as exc:
             # Only reviewed checkpoints may resume. No automatic replay of ambiguous tool effects.
-            from app.hlt_v2_provider import ACCOUNTING_MODE, mark_strict_failure
-            if self.data.get('provider_accounting')==ACCOUNTING_MODE:
+            if self.data.get('provider_accounting')==STRICT_MODE:
                 # Already recorded strict uncertainty or settle it exactly once.
                 mark_strict_failure(self)
             elif self.data['phase']=='request_in_flight':

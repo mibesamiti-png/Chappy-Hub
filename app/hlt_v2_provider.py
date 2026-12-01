@@ -9,18 +9,15 @@ import re
 from app import hlt_local as old
 from app import hlt_v2_codec as codec
 
-ROOT = "cq02_provider_reservations_v1"
-ACCOUNTING_MODE = "HLT_V2_STRICT"
+from app.foundation_runtime import (STRICT_ROOT as ROOT, STRICT_MODE as ACCOUNTING_MODE,
+    BudgetError, legacy_accounting_guard, sync_strict_runtime as sync_runtime,
+    mark_strict_failure)
 PROMPT_CHARS = 30000
 OLD_RULE = "For textual fields use printable single-line text <=300 characters, no surrounding whitespace. "
 NEW_RULE = ("For textual fields use printable single-line text, no surrounding whitespace. "
             "Preserve reasoning, caveats and evidence; do not shorten merely to meet an arbitrary field length. "
             "The assembled decision payload must fit 32768 canonical UTF-8 bytes. "
             "If the required judgment cannot fit, do not silently truncate or repair it. ")
-
-
-class BudgetError(ValueError):
-    pass
 
 
 def need(ok, code):
@@ -215,40 +212,6 @@ class Reservations:
             row["state"]="SETTLED";run["phase"]="response_received"
             return "SETTLED"
         return self.store.change(tx)
-
-
-def sync_runtime(runtime):
-    """Use the existing Store lock; never overwrite authoritative counters
-    with the Runtime's pre-reservation in-memory copy."""
-    saved=runtime.store.read()["runs"][runtime.id]
-    for field in ("requests","input_tokens","output_tokens","usage_missing",
-                  "phase","request_day","provider_accounting","strict_reservation_id",
-                  "hlt_provider_attempts"):
-        if field in saved:
-            runtime.data[field]=saved[field]
-
-
-def legacy_accounting_guard(state,run_id):
-    """Interlock only existing Runtime accounting, not unrelated app APIs."""
-    run=state.get("runs",{}).get(run_id,{})
-    if run.get("provider_accounting")==ACCOUNTING_MODE:
-        raise BudgetError("STRICT_RUNTIME_NO_LEGACY_ACCOUNTING")
-    if any(r.get("state")=="PENDING" for r in state.get(ROOT,{}).values()):
-        raise BudgetError("STRICT_RESERVATION_IN_FLIGHT")
-
-
-def mark_strict_failure(runtime):
-    """One uncertainty settlement even when Runtime.run also handles error."""
-    with runtime.store.lock:
-        saved=runtime.store.read()["runs"][runtime.id]
-        rid=saved.get("strict_reservation_id")
-        need(saved.get("provider_accounting")==ACCOUNTING_MODE and _hex(rid),
-             "STRICT_RUNTIME_BINDING")
-        row=runtime.store.read().get(ROOT,{}).get(rid)
-        need(type(row) is dict and row["run_id"]==runtime.id,"STRICT_RUNTIME_BINDING")
-        if row["state"]=="PENDING":
-            Reservations(runtime.store).settle(rid,None)
-        sync_runtime(runtime)
 
 
 def execute_bounded_request(runtime,ledger,ledger_lock,*,provider,model,

@@ -708,24 +708,54 @@ class DesktopLink:
             if self.closing or self.active() or self.busy() or o.scheduler.jobs or o.busy or o.scheduler.updating or o.lab_open:
                 raise h.HLTError('HLT_BUSY')
             h.require(0<=chooser.current()<len(ids),'HLT_PROJECT')
-            h.require(bool(o.catalog),'HLT_GPT_CATALOG: 認証確認・更新でGPTモデル一覧を取得してください')
-            h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL: GPTモデルを選択してください')
-            h.require(bool(o.deepseek_key),'HLT_DEEPSEEK_AUTH: DeepSeek接続設定を確認してください')
             project=ids[chooser.current()]
             root=o.store.read().get('projects',{}).get(project,{}).get('root')
             h.require(isinstance(root,str) and bool(root),'HLT_PROJECT_MISSING')
             generation=self.begin_setup()
             try:
                 filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した暗号化接続情報',
-                    filetypes=[('既存通信 v1','hlt_pairing.dpapi'),('新通信 v2（準備確認のみ）','hlt_v2_pairing.dpapi')])
+                    filetypes=[('既存通信 v1','hlt_pairing.dpapi'),('新通信 v2（契約確認のみ）','hlt_v2_pairing.dpapi')])
                 if not filename or not self.setup_current(generation):
                     self.finish_setup(generation);summary.set('接続ファイル選択を取消しました。');return
                 if Path(filename).name=='hlt_v2_pairing.dpapi':
-                    # Explicit versioned selection. Never feed this file into v1,
-                    # create a grant, save a binding, or probe either endpoint.
-                    o.hlt_v2_setup_diagnose(filename,project)
-                    summary.set('v2 接続情報の形式・対象を確認済み。契約認証・予算保証の受入待ち。実行許可なし。')
-                    self.finish_setup(generation);return
+                    # Control-plane setup is explicitly approved, independent
+                    # of AI model configuration and execution authority.
+                    exchange,mode=o.hlt_v2_prepare_control(filename,project)
+                    if not messagebox.askyesno('v2 通信契約の確認',
+                            '対象プロジェクトとの通信契約だけを認証・保存します。AI送信・研究実行・新規実行許可は行いません。続行しますか？',parent=d):
+                        self.finish_setup(generation);summary.set('通信契約の確認を取消しました。');return
+                    h.require(self.setup_current(generation) and d.winfo_exists()
+                        and 0<=chooser.current()<len(ids) and ids[chooser.current()]==project,'HLT_SETUP_STALE')
+                    def current():
+                        return (self.setup_current(generation) and not self.active() and not o.scheduler.jobs
+                            and not o.scheduler.updating and not o.busy and not o.lab_open)
+                    h.require(current(),'HLT_BUSY')
+                    response=queue.Queue()
+                    def check_control():
+                        try:response.put(exchange(approved=True,allowed=current))
+                        except Exception:response.put(None)
+                    self.setup_worker=threading.Thread(target=check_control,daemon=True)
+                    self.setup_worker.start()
+                    button.configure(state='disabled')
+                    summary.set('v2 通信契約を確認中…')
+                    def control_ready():
+                        if not d.winfo_exists():
+                            self.finish_setup(generation);return
+                        if not self.setup_current(generation):
+                            summary.set('契約確認を取消しました。実行許可なし。')
+                            button.configure(state='normal');return
+                        try:result=response.get_nowait()
+                        except queue.Empty:
+                            d.after(100,control_ready);return
+                        self.finish_setup(generation)
+                        button.configure(state='normal')
+                        summary.set('v2 契約認証完了。実行許可なし・AI予算保証未確認。'
+                            if type(result) is dict and result.get('state')=='CONTROL_CONFIRMED'
+                            else 'v2 契約状態を要確認。自動再試行・旧版への切替なし。実行許可なし。')
+                    d.after(100,control_ready);return
+                h.require(bool(o.catalog),'HLT_GPT_CATALOG: 認証確認・更新でGPTモデル一覧を取得してください')
+                h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL: GPTモデルを選択してください')
+                h.require(bool(o.deepseek_key),'HLT_DEEPSEEK_AUTH: DeepSeek接続設定を確認してください')
                 pairing=import_protected_pairing(h,filename)
             except Exception:
                 self.finish_setup(generation);raise

@@ -217,7 +217,19 @@ class JointHTTP(unittest.TestCase):
             saved=hs.read()["runs"][rt.id]
             self.assertFalse(consent.active(101))
             self.assertTrue(hs.read()[provider.EXECUTION_CONSENTS][sid]["revoked"])
+            stop=hs.read()[provider.EXECUTION_STOPS][sid]
+            self.assertEqual(stop["state"],"STOPPED")
+            self.assertEqual(stop["reason"],"REVOKED")
+            self.assertTrue(hs.read()[client.NAMESPACE][sid]["stop_latched"])
+            self.assertTrue(db.stopped(f.root,pair,sid,lab_codec.PROFILE,contract_sha256=contract))
+            self.assertEqual(calls.count("stop"),1)
             before_terminal=hs.read()
+            before_calls=(len(control_calls),len(calls))
+            self.assertEqual(provider.stop_consented_peer(consent,control_transport=control_transport,
+                data_transport=transport,now=lambda:101),"STOPPED")
+            self.assertEqual((len(control_calls),len(calls)),before_calls)
+            self.assertEqual(hs.read(),before_terminal)
+            print("CQ02_PEER_STOP PASS signed_revocation durable_once no_replay",flush=True)
             with self.assertRaisesRegex(provider.BudgetError,"EXECUTION_AUTHORITY"):prepare()
             self.assertEqual(hs.read(),before_terminal)
             print("CQ02_CONSENT_START PASS durable_claim same_run_resume role_bound terminal_revocation",flush=True)
@@ -317,10 +329,11 @@ class JointHTTP(unittest.TestCase):
             self.assertEqual(db.status(f.root,pair,sid,lab_codec.PROFILE,contract_sha256=contract)["next_seq"],19)
             self.assertEqual(len(j.snapshot()["ticks"]),18)
             self.assertEqual((f.root/old_db.NAME).read_bytes(),old_bytes)
-            self.assertEqual(c.call("status")["completed_cycles"],2)
-            j.latch_stop()
-            self.assertEqual(c.call("stop")["state"],"STOPPED")
-            self.assertEqual(c.call("status")["state"],"STOPPED")
+            status=c.call("status")
+            self.assertEqual(status["completed_cycles"],2)
+            self.assertEqual(status["state"],"STOPPED")
+            self.assertFalse(status["authorized"])
+            self.assertEqual(calls.count("stop"),1)
             last=j.snapshot()["ticks"][-1]
             self.assertEqual(c.call("receipt",{"seq":last["seq"],"request_sha256":last["request_sha256"]})["state"],"METADATA_ONLY")
             self.assertEqual(calls.count("tick"),18)
@@ -330,7 +343,7 @@ class JointHTTP(unittest.TestCase):
             print("CQ02_JOINT_HTTP "+json.dumps(dict(cycles=2,ticks=18,decisions=decisions,
                 actual_compute=1,long_fields=long_fields,max_prompt_chars=max_prompt,
                 http_calls=len(calls),control_http_calls=len(control_calls),same_port_control=True,
-                explicit_execution_link=True,consented_start=True,scheduler=True,strict_reservations=8,typed_matches=14,knowledge_facts=7,fixture_usage_tokens=200,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
+                explicit_execution_link=True,consented_start=True,peer_stop_confirmed=True,scheduler=True,strict_reservations=8,typed_matches=14,knowledge_facts=7,fixture_usage_tokens=200,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
                 independent_dispatch=True,fixture_listener=False,independent_control=True,
                 lab_host_candidate=True,product_source_modules=True,
                 dynamic_kernel_clone=False,ast_validator_rewrite=False,

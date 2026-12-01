@@ -193,6 +193,25 @@ class IntegratedApp(FoundationApp):
                 approved=approved,allowed=allowed)
         return exchange,mode
 
+    def memory_evidence_projection(self,state,run):
+        if run.get("conversation","").startswith("hlt-v2:"):
+            return hlt_v2_modules()["v2_provider"].memory_projection(state,run)
+        return super().memory_evidence_projection(state,run)
+
+    def memory_knowledge_facts(self,state,project,run_id):
+        run=state.get("runs",{}).get(run_id)
+        if type(run) is dict and run.get("conversation","").startswith("hlt-v2:"):
+            return hlt_v2_modules()["v2_provider"].knowledge_facts(state,project,run_id)
+        return super().memory_knowledge_facts(state,project,run_id)
+
+    def memory_capture_knowledge(self,project,run_id):
+        run=self.store.read().get("runs",{}).get(run_id)
+        if type(run) is dict and run.get("conversation","").startswith("hlt-v2:"):
+            # Same strict terminal gate as automatic capture; never bypass it
+            # via the legacy manual capture button.
+            return hlt_v2_modules()["v2_provider"].capture_terminal_memory(self.store,project,run_id)
+        return super().memory_capture_knowledge(project,run_id)
+
     def hlt_report_config(self):
         """Use existing repo-scoped credential and official write bridge only."""
         from app.github_project_write_tools import valid_github_token
@@ -438,6 +457,8 @@ class IntegratedApp(FoundationApp):
         self._sync_model_controls()
 
     def _send_prompt(self,run_id=None):
+        if run_id and self.store.read().get("runs",{}).get(run_id,{}).get("conversation","").startswith("hlt-v2:"):
+            raise ProtocolError("HLT v2 実行は専用の再開経路が必要です")
         if self.lab_open:raise ProtocolError("共同対話画面を閉じてください")
         p=self.provider()
         if p not in ("GPT","DeepSeek","共同"):raise ProtocolError("対応する会話を選択してください")

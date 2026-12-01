@@ -1,0 +1,35 @@
+name: CQ02 G1 frozen codec
+on:
+  push:
+    branches: ['chappy-work/communication-audit-20261130']
+    paths:
+      - 'app/hlt_v2_codec.py'
+      - 'dev_cq02_g1_test.py'
+      - 'docs/CQ02_P1_PROFILE_CANDIDATE.json'
+      - 'docs/CQ02_P1_G0_VECTORS.json'
+      - '.github/workflows/cq02-g1.yml'
+permissions:
+  contents: read
+jobs:
+  codec:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Trading-Lab
+          ref: '9be1dc0f5454fe2ef26283f3c34587afcf94c59c'
+          path: .cq-lab
+          persist-credentials: false
+      - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
+      - name: Verify frozen codec and real stage fixture
+        env:
+          CHAPPY_HLT_LAB: ${{ github.workspace }}/.cq-lab
+        run: python -m unittest -v dev_cq02_g1_test

@@ -215,7 +215,52 @@ class JointHTTP(unittest.TestCase):
             self.assertEqual(sum(len(a["numeric_review"]["comparisons"]) for a in checks),14)
             reopened=Store(FileFixtureVault(root/"hub.json"))
             knowledge=LocalKnowledge(reopened,"fixture")
+            # Run the exact installed GUI source-routing methods against
+            # saved evidence, without constructing a Tk window or contacting AI.
+            import ast
+            from types import SimpleNamespace
+            from app.foundation_runtime import local_run_memory
+            from app.siwc_protocol import ProtocolError
+            methods={"memory_evidence_projection","memory_knowledge_facts","memory_capture_knowledge"}
+            def select_class(path,name):
+                tree=ast.parse((Path(__file__).resolve().parent/path).read_text(encoding="utf-8"))
+                cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name==name)
+                cls.body=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in methods]
+                if name=="FoundationApp":cls.bases=[]
+                return cls
+            calls=[]
+            def load_v2():
+                calls.append("v2")
+                return {"v2_provider":provider}
+            ns=dict(hlt_v2_modules=load_v2,ProtocolError=ProtocolError)
+            tree=ast.Module(body=[select_class("app/foundation_ui.py","FoundationApp"),
+                                  select_class("app/integrated_ui.py","IntegratedApp")],type_ignores=[])
+            exec(compile(tree,"<installed memory routes>","exec"),ns)
+            owner=ns["IntegratedApp"]()
+            owner.store=reopened
+            old_calls=[]
+            owner.hlt_link=SimpleNamespace(hlt=SimpleNamespace(
+                local_knowledge_facts=lambda *args:old_calls.append("facts") or [],
+                local_memory_projection=lambda *args:old_calls.append("view") or {"legacy":True},
+                capture_local_knowledge=lambda *args:old_calls.append("capture")))
+            before_view=reopened.read()
+            self.assertEqual(owner.memory_knowledge_facts(before_view,"fixture","a"*32),[])
+            self.assertEqual(owner.memory_evidence_projection(before_view,{"conversation":"hlt:legacy"}),{"legacy":True})
+            self.assertEqual(old_calls,["facts","view"])
+            self.assertEqual(calls,[])
+            view=local_run_memory(reopened,rt.id,project="fixture",conversation="hlt-v2:"+sid,
+                                  evidence_projector=owner.memory_evidence_projection)
+            self.assertEqual(view["measurements"]["status"],"RECEIPT_BOUND")
+            self.assertEqual(len(view["measurements"]["results"]),2)
+            self.assertEqual(view["external_egress"],"NOT_AUTHORIZED")
+            self.assertEqual(view["authority"],"NOT_ESTABLISHED")
+            self.assertEqual(knowledge.find(owner.memory_knowledge_facts)["total"],7)
+            self.assertEqual(reopened.read(),before_view)
+            self.assertEqual(owner.memory_capture_knowledge("fixture",rt.id)["count"],7)
+            self.assertEqual(reopened.read(),before_view)
+            self.assertEqual(old_calls,["facts","view"])
             self.assertEqual(knowledge.find(provider.knowledge_facts)["total"],7)
+            print("CQ02_MEMORY_GUI_ROUTE PASS legacy_default v2_readback seven_facts local_only",flush=True)
             self.assertEqual(provider.capture_terminal_memory(reopened,"fixture",rt.id)["knowledge_ids"],
                              saved["hlt_memory_capture"]["knowledge_ids"])
             # Tamper only a copied local snapshot, never the original results.
@@ -229,6 +274,9 @@ class JointHTTP(unittest.TestCase):
             bad.change(lambda s:s.update(altered))
             before_bad=bad.read()
             with self.assertRaises(provider.BudgetError):provider.capture_terminal_memory(bad,"fixture",rt.id)
+            self.assertEqual(bad.read(),before_bad)
+            owner.store=bad
+            with self.assertRaises(provider.BudgetError):owner.memory_capture_knowledge("fixture",rt.id)
             self.assertEqual(bad.read(),before_bad)
             print("CQ02_TYPED_MEMORY PASS 14_matches 7_unique_facts durable_reopen no_duplicate mismatch_refused",flush=True)
             # A terminal STOPPED run must not reopen the execution adapter.

@@ -49,7 +49,7 @@ jobs:
           assert "app/integrated_ui.py" in changed
           if official["revision"]==35: assert "app/siwc_transport.py" in changed
           candidate=validate(dict(channel=CHANNEL,commit=commit,revision=official["revision"]+1,
-              notes="CQ02 candidate only: v2 fixed synthetic communication and explicit finite reported-use consent. No automatic execution. Release requires coordinated Lab version and owner-approved local run.",files=files))
+              notes="CQ02 candidate only: guided v2 connection and fresh-trial recovery compatibility. No automatic execution. Release requires coordinated Lab version and owner-approved local run.",files=files))
           out=pathlib.Path("candidate-integrated-update-manifest.json")
           out.write_text(json.dumps(candidate,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
           print("CQ02_DISTRIBUTION_CANDIDATE",commit,len(files),"changed",changed)
@@ -79,7 +79,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: 'bf20b5584a9be90604d3a72a57c2c0a71b90f429'
+          ref: 'd96d5f9ec6d5e58540b4557dc5afae57c9fdffaf'
           path: .cq-lab
           persist-credentials: false
       - name: Required independent desktop control exchange

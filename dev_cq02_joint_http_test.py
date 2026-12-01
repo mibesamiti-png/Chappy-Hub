@@ -48,6 +48,7 @@ class JointHTTP(unittest.TestCase):
         import runner_hlt_v2_trials as trials
         import runner_hlt_v2_pairing as pairing
         import runner_hlt_v2_journal as journal
+        import runner_hlt_v2_wire as recovery_wire
         import runner_synthetic_cycles as cycles
         import test_runner_zip_synthetic_cycles as fixture
         f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
@@ -62,7 +63,8 @@ class JointHTTP(unittest.TestCase):
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
             old_path=desktop.prepare_setup(owner,approved=True,port=port,crypto=crypto)
-            runtime=dict(f.s,VERSION="0.8.62")
+            version=json.loads((Path(LAB)/"operations/runner_release.json").read_text(encoding="utf-8"))["version"]
+            runtime=dict(f.s,VERSION=version)
             old=desktop.DesktopBinding(owner,runtime,now=lambda:101,crypto=crypto)
             owner.hlt_link=old
             old.revoke_inactive(approved=True)
@@ -106,6 +108,81 @@ class JointHTTP(unittest.TestCase):
                 self.assertEqual(snapshot(old.root),before)
                 self.assertEqual(f.computations,0)
                 print("CQ02_FRESH_TRIAL PASS old_bytes_unchanged new_key new_contract explicit_lab_grant no_AI",flush=True)
+                # Continue the very same freshly created trial through the
+                # installed Hub host, without constructing a Runtime manually.
+                from app.foundation_runtime import Control,Scheduler
+                from app.collaboration_ledger import Ledger
+                from app.siwc_login import Session
+                from app.siwc_desktop_core import account_key
+                from app.deepseek_provider import DeepSeekClient
+                from unittest.mock import patch
+                import time
+                ledger=Ledger(FileFixtureVault(base/"ledger.json"))
+                ledger_lock=threading.RLock();scheduler=Scheduler()
+                roles={stage:dict(provider="DeepSeek",model="deepseek-flash") if stage in ("CRITIQUE","REASSESS")
+                       else dict(provider="GPT",model="fixture-gpt") for stage in legacy.STAGES}
+                session=Session("fixture","subject","secret","id","refresh",
+                    "resource.invoke chatgpt.tokens.use.direct",time.time()+300)
+                ds=DeepSeekClient("sk-syntheticfixture")
+                identity={"GPT":account_key(session),"DeepSeek":ds.account_identity()}
+                provider_calls=[]
+                original=provider.ReportedProviderDecision.__call__
+                def mocked_transport(adapter,q,rt):
+                    answer=f.answer(dict(state="NEED_DECISION",request=q,
+                                         completed_cycles=q["cycle"]-1))
+                    payload=answer["payload"]
+                    if q["cycle"]==2 and q["stage"]=="PLAN":
+                        prior_response=q["context"]["previous"]["response"]
+                        for dest,src in (("question","next_question"),("method","next_method"),
+                                ("expected_evidence","next_expected_evidence"),("stop_condition","next_stop_condition")):
+                            payload[dest]=prior_response[src]
+                    model=dict(payload);template=legacy.trading_lab_template(q)
+                    if q["stage"]=="ANALYSIS":
+                        model["numeric_claims"]=[dict(field=k,value=v,unit=legacy.HLT_MEASUREMENT_UNITS[k])
+                                                 for k,v in template["observed"].items()]
+                    response=dict(status="completed",output=[dict(type="message",role="assistant",
+                        content=[dict(type="output_text",text=json.dumps(model,ensure_ascii=False))])],
+                        usage=dict(input_tokens=10,output_tokens=15))
+                    role=roles[q["stage"]];is_gpt=role["provider"]=="GPT"
+                    opener="app.siwc_transport.build_opener" if is_gpt else "app.deepseek_provider.build_opener"
+                    parser="app.siwc_transport.parse_http_response" if is_gpt else "app.deepseek_provider.parse_sse"
+                    with patch(opener) as net,patch(parser,return_value=response):
+                        net.return_value.open.return_value.__enter__.return_value.headers.get_content_type.return_value="text/event-stream"
+                        assembled=original(adapter,q,rt)
+                        self.assertEqual(net.return_value.open.call_count,1)
+                        provider_calls.append(role["provider"])
+                        return assembled
+                kwargs=dict(allowed=lambda:True,roles=roles,provider_identity=identity,
+                    current_identity=lambda:identity,catalog=[{"slug":"fixture-gpt"}],
+                    session_for=lambda:session,deepseek_client=ds,capability_ready=lambda:True,
+                    now=lambda:101)
+                before_hub=hs.read()
+                with self.assertRaises(provider.BudgetError):
+                    provider.start_reported_host(hs,p,"fixture",scheduler,Control(),ledger,ledger_lock,
+                        approved=False,**kwargs)
+                self.assertEqual(hs.read(),before_hub)
+                with patch.object(provider.ReportedProviderDecision,"__call__",mocked_transport):
+                    rid=provider.start_reported_host(hs,p,"fixture",scheduler,Control(),ledger,ledger_lock,
+                        approved=True,**kwargs)
+                    until=time.monotonic()+60
+                    while time.monotonic()<until:
+                        with scheduler.lock:
+                            if not scheduler.jobs:break
+                        time.sleep(.02)
+                    else:self.fail("fresh recovery host did not finish")
+                state=hs.read();saved=state["runs"][rid]
+                self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
+                self.assertEqual((saved["turns"],saved["tools"],saved["requests"]),(18,18,8))
+                self.assertEqual((saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),(80,120,0))
+                self.assertEqual((provider_calls.count("GPT"),provider_calls.count("DeepSeek")),(5,3))
+                self.assertEqual(state[provider.EXECUTION_STOPS][p.session_id]["state"],"STOPPED")
+                self.assertTrue(state[provider.EXECUTION_CONSENTS][p.session_id]["revoked"])
+                self.assertEqual(f.computations,1)
+                self.assertTrue(journal.stopped(fresh.root,p.pairing_id,p.session_id,
+                    recovery_wire.PROFILE,contract_sha256=out["contract_sha256"]))
+                self.assertEqual(saved["hlt_memory_capture"]["count"],7)
+                self.assertEqual(snapshot(old.root),before)
+                print("CQ02_RECOVERY_E2E PASS canceled_to_fresh_two_cycles old_bytes_unchanged 18_ticks 8_mocked_AI 200_tokens",flush=True)
             finally:
                 if fresh.lifecycle is not None:
                     fresh.stop(approved=True)

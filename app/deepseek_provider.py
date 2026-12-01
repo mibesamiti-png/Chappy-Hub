@@ -5,6 +5,7 @@ import re
 import time
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
+from app.siwc_protocol import ordinary_provider_egress, ProtocolError
 
 MODELS=("deepseek-flash","deepseek-v4-pro")
 EFFORTS=("none","low","high","max")
@@ -108,6 +109,13 @@ class DeepSeekClient:
         return Request(BASE+path,data=data,headers={"Authorization":"Bearer "+self._key,
             "Content-Type":"application/json","Accept":"text/event-stream" if body and body.get("stream") else "application/json"})
     def _call(self,path,body=None,*,stopped=lambda:False,on_delta=lambda _:None):
+        if path=="/responses":
+            try:
+                with ordinary_provider_egress():
+                    return self._call_network(path,body,stopped=stopped,on_delta=on_delta)
+            except ProtocolError as exc:raise DeepSeekError(str(exc)) from None
+        return self._call_network(path,body,stopped=stopped,on_delta=on_delta)
+    def _call_network(self,path,body=None,*,stopped=lambda:False,on_delta=lambda _:None):
         if stopped():raise DeepSeekError("停止しました")
         try:
             with build_opener(NoRedirect()).open(self._request(path,body),timeout=60) as stream:

@@ -206,3 +206,55 @@ class Client:
         if out["state"]=="FOUND":
             self.journal.record_receipt(pending["seq"],pending["request_sha256"],out["result"])
         return out["state"]
+
+
+# Versioned initial setup is separate from a grant or a live connection.
+# Candidate handoff format for bilateral review; not a released Lab export.
+PAIRING_FILENAME="hlt_v2_pairing.dpapi"
+PAIRING_FIELDS=("schema","app","scope","port","pairing_id","session_id","key_hex","profile_sha256")
+
+def import_pairing_record(raw):
+    """Never accept a v1 record, an unknown profile or a downgrade."""
+    require(type(raw) is str and 0<len(raw)<=2048,"MALFORMED","PAIRING_RECORD")
+    obj=codec.decode(raw.encode("utf-8"))
+    require(legacy.keys(obj,PAIRING_FIELDS) and type(obj["schema"]) is int
+            and obj["schema"]==2 and obj["scope"]==legacy.SCOPE
+            and obj["profile_sha256"]==PROFILE and legacy.hexstr(obj["key_hex"],64),
+            "PROFILE_MISMATCH","PAIRING_RECORD")
+    return legacy.Pairing(obj["port"],obj["pairing_id"],obj["session_id"],
+                          bytes.fromhex(obj["key_hex"]),obj["app"])
+
+
+def import_protected_pairing(path,*,unprotect=None):
+    from pathlib import Path
+    from app.foundation_projects import reject_link
+    p=Path(path)
+    require(p.is_absolute() and p.name==PAIRING_FILENAME
+            and not str(p).startswith(("\\\\","//")),"MALFORMED","PAIRING_FILE")
+    for ancestor in (p,*p.parents):reject_link(ancestor)
+    require(p.is_file() and 1<=p.stat().st_size<=16384,"MALFORMED","PAIRING_FILE")
+    if unprotect is None:
+        import win32crypt
+        unprotect=lambda data:win32crypt.CryptUnprotectData(data,None,None,None,1)[1]
+    try:
+        with p.open("rb") as stream:data=stream.read(16385)
+        require(1<=len(data)<=16384,"MALFORMED","PAIRING_FILE")
+        return import_pairing_record(unprotect(data).decode("utf-8"))
+    except Exception:
+        raise codec.CodecError("MALFORMED","PAIRING_UNREADABLE") from None
+
+
+def check_initial_pairing(store,pairing,project):
+    """Read-only setup eligibility. No new authority or persistent claim.
+    Never reuse any existing v1/v2 session or a missing project.
+    """
+    state=store.read()
+    row=state.get("projects",{}).get(project)
+    require(type(row) is dict and type(row.get("root")) is str and bool(row["root"]),
+            "UNAUTHORIZED","PROJECT")
+    sid=pairing.session_id
+    for namespace in ("hlt_project_bindings","hlt_sessions","hlt_v2_sessions",
+                      "cq02_v2_contract_pins"):
+        require(sid not in state.get(namespace,{}),"PROFILE_MISMATCH","SESSION_ALREADY_BOUND")
+    return dict(version=2,profile_sha256=PROFILE,state="SETUP_ONLY",
+                authority="NOT_ESTABLISHED",production_execution=False)

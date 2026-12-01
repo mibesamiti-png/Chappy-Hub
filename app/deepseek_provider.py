@@ -102,6 +102,11 @@ def parse_sse(stream,*,stopped=lambda:False,on_delta=lambda _:None,timeout=180):
 class DeepSeekClient:
     def __init__(self,key):
         self._key=normalize_key(key)
+    def account_identity(self):
+        # Local consent binding only; never include in model requests or exports.
+        import hashlib
+        return hashlib.sha256(b"HLT-DEEPSEEK-KEY-V1\0"+self._key.encode("utf-8")).hexdigest()
+
     def _request(self,path,body=None):
         if path not in ("/responses","/user/balance"):raise DeepSeekError("未許可の接続先")
         data=None if body is None else json.dumps(body,ensure_ascii=False).encode("utf-8")

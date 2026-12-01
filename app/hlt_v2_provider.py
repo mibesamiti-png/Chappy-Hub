@@ -653,6 +653,76 @@ def validate_decision_response(request,runtime,response):
             sync_runtime(runtime)
 
 
+class ReportedProviderDecision:
+    """Fixed HLT text-only adapter. Host still must establish capability and
+    explicit finite consent; construction alone does not enable execution.
+    The legacy provider adapter and strict default remain unchanged.
+    """
+    def __init__(self,consent,ledger,ledger_lock,*,catalog,session_for,deepseek_client,now):
+        self.consent=consent;self.ledger=ledger;self.lock=ledger_lock
+        self.catalog=list(catalog);self.session_for=session_for
+        self.deepseek_client=deepseek_client;self.now=now
+
+    def __call__(self,request,runtime):
+        from app.siwc_protocol import text_request
+        from app.siwc_desktop_core import account_key
+        from app.siwc_transport import infer_accounted_once,answer_text as gpt_text
+        from app.deepseek_provider import request_body,answer_text as ds_text
+        c=self.consent
+        need(type(c) is ExecutionConsent and c.policy==REPORTED_POLICY
+             and c.active(self.now()) and c.store is runtime.store
+             and c.project==runtime.project
+             and runtime.data.get("provider_budget_policy")==REPORTED_POLICY,
+             "EXECUTION_AUTHORITY")
+        cfg=c.snapshot()
+        claim=runtime.store.read().get(EXECUTION_LAUNCHES,{}).get(c.pairing.session_id)
+        need(claim==dict(consent_sha256=c.identity,state="BOUND",run_id=runtime.id),
+             "EXECUTION_CONSENT_BINDING")
+        old.validate_tick(dict(state="NEED_DECISION",request=request,
+                               completed_cycles=request["cycle"]-1))
+        role=cfg["roles"][request["stage"]];name=role["provider"];model=role["model"]
+        def authorized():
+            return not runtime.control.stop.is_set() and c.egress(name,model,request,self.now())
+        runtime.check()
+        need(authorized(),"EXECUTION_AUTHORITY")
+        template=old.trading_lab_template(request)
+        typed=request["stage"]=="ANALYSIS"
+        if typed:
+            expected=[dict(field=k,value=v,unit=old.HLT_MEASUREMENT_UNITS[k])
+                      for k,v in template["observed"].items()]
+            check=verify_analysis(runtime.store.read(),runtime.id,request,expected)
+            need(check["status"]=="ALL_TYPED_VALUES_MATCH","TYPED_EVIDENCE")
+        prompt=prepare_prompt(request,template,typed_analysis=typed)
+        if name=="GPT":
+            session=self.session_for()
+            need(account_key(session)==cfg["provider_identity"][name],"EXECUTION_PROVIDER_IDENTITY")
+            body=text_request(model,[dict(role="user",content=prompt)],self.catalog)
+            send=lambda raw:infer_accounted_once(session,raw,stopped=lambda:not authorized())
+            extract=gpt_text
+        else:
+            ds=self.deepseek_client
+            need(ds is not None and ds.account_identity()==cfg["provider_identity"][name],
+                 "EXECUTION_PROVIDER_IDENTITY")
+            body=request_body([],prompt,model,effort="none",max_output=4096,stream=True)
+            send=lambda raw:ds.accounted_response(raw,stopped=lambda:not authorized())
+            extract=ds_text
+        response=execute_reported_request(runtime,self.ledger,self.lock,
+            provider=name,model=model,decision_sha256=request["request_sha256"],
+            request_body=json.dumps(body,ensure_ascii=False).encode("utf-8"),
+            authorized=authorized,send=send,approved_policy=REPORTED_POLICY,
+            capability_ready=c.capability_ready)
+        raw=None
+        try:
+            if (response.get("status")=="completed" and type(response.get("output")) is list
+                    and all(type(x) is dict and x.get("type") in ("message","reasoning")
+                            for x in response["output"])):
+                raw=extract(response)
+        except Exception:
+            # Usage is already settled; persist invalid text without retry.
+            raw=None
+        return validate_decision_response(request,runtime,{"text":raw})
+
+
 def knowledge_facts(state,project,run_id):
     run=state.get("runs",{}).get(run_id)
     need(type(run) is dict and run.get("project")==project,"MEMORY_V2_SCOPE")

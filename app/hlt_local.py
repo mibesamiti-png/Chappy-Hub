@@ -360,6 +360,14 @@ class DecisionJournal:
     Decisions and provider attempts are stored in the private Store only.
     Trusted host must supply separate per-request egress/authority checks.
     """
+    namespace="hlt_decisions"
+    def answer_digest(self,answer):return digest(answer)
+    def record_bytes(self,row):return canonical(row)
+    def validate_saved_answer(self,answer):return decision(answer)
+    def validate_answer(self,answer):
+        decision(answer)
+        require(len(canonical(answer))<=MAX_BYTES-1024,"HLT_DECISION_SIZE")
+        return answer
     def __init__(self,journal,runtime,*,create=False,max_decisions=None,deadline=None):
         self.j=journal;self.rt=runtime
         require(runtime.store is journal.store and runtime.project==journal.binding["project"],"HLT_RUNTIME_PROJECT")
@@ -371,7 +379,7 @@ class DecisionJournal:
                 require(not transport["ticks"] and not transport["stop_latched"]
                     and runtime.data["requests"]==runtime.data["tools"]==runtime.data["turns"]==0
                     and runtime.data["state"]=="queued","HLT_DECISION_INITIAL_STATE")
-                rows=s.setdefault("hlt_decisions",{})
+                rows=s.setdefault(self.namespace,{})
                 require(journal.sid not in rows,"HLT_DECISION_ALREADY_BOUND")
                 rows[journal.sid]={"binding":self.binding,"max_decisions":max_decisions,
                     "deadline":deadline,"last_clock":0,"decisions":[]}
@@ -380,7 +388,7 @@ class DecisionJournal:
         self.snapshot()
     def _row(self,s):
         self.j._row(s)
-        r=s.get("hlt_decisions",{}).get(self.j.sid)
+        r=s.get(self.namespace,{}).get(self.j.sid)
         require(keys(r,("binding","max_decisions","deadline","last_clock","decisions"))
             and r["binding"]==self.binding and integer(r["max_decisions"],1,10)
             and integer(r["deadline"],1,2**63-1) and integer(r["last_clock"],0,r["deadline"])
@@ -389,15 +397,15 @@ class DecisionJournal:
         for i,d in enumerate(r["decisions"]):
             require(keys(d,("cycle","stage","request_sha256","answer","answer_sha256"))
                 and integer(d["cycle"],1,2) and d["stage"] in STAGES
-                and hexstr(d["request_sha256"],64) and len(canonical(d))<=131072,"HLT_DECISION_JOURNAL")
+                and hexstr(d["request_sha256"],64) and len(self.record_bytes(d))<=131072,"HLT_DECISION_JOURNAL")
             identity=(d["cycle"],d["stage"])
             require(identity not in seen,"HLT_DECISION_DUPLICATE");seen.add(identity)
             if d["answer"] is None:
                 require(i==len(r["decisions"])-1 and d["answer_sha256"] is None,"HLT_DECISION_PENDING")
             else:
-                decision(d["answer"])
+                self.validate_saved_answer(d["answer"])
                 require(all(d["answer"][k]==d[k] for k in ("cycle","stage","request_sha256"))
-                    and d["answer_sha256"]==digest(d["answer"]),"HLT_DECISION_CHANGED")
+                    and d["answer_sha256"]==self.answer_digest(d["answer"]),"HLT_DECISION_CHANGED")
         return r
     def snapshot(self):return self._row(self.j.store.read())
     def clock(self,now):
@@ -437,14 +445,13 @@ class DecisionJournal:
         payload=decide(request,rt)
         require(rt.data["requests"]==before+1 and rt.data["usage_missing"]==0
             and rt.data["phase"]=="response_received","HLT_PROVIDER_ACCOUNTING")
-        answer=decision(dict(identity,payload=payload))
-        require(len(canonical(answer))<=MAX_BYTES-1024,"HLT_DECISION_SIZE")
+        answer=self.validate_answer(dict(identity,payload=payload))
         self.clock(now())
         require(allowed(request) is True,"HLT_EGRESS_DENIED")
         def commit(s):
             r=self._row(s);d=r["decisions"][-1]
             require(all(d[k]==v for k,v in identity.items()) and d["answer"] is None,"HLT_DECISION_CHANGED")
-            d.update(answer=answer,answer_sha256=digest(answer))
+            d.update(answer=answer,answer_sha256=self.answer_digest(answer))
         self.j.store.change(commit)
         return answer
 

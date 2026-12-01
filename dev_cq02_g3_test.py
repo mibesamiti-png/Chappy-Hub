@@ -1,0 +1,203 @@
+"""G3 finite candidate tests; no network, provider, or live research."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import copy
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+from app import hlt_v2_provider as g3
+from app import hlt_v2_codec as codec
+from app import hlt_local as legacy
+from app.foundation_store import Store
+from app.foundation_runtime import Runtime, Budget, Control
+
+LAB=os.environ.get("CHAPPY_HLT_LAB")
+
+
+class FileFixtureVault:
+    """Disposable on-disk fixture, not production DPAPI or live vault."""
+    def __init__(self,path):
+        self.path=Path(path)
+    def load(self):
+        return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+    def save(self,value):
+        tmp=self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(value,ensure_ascii=False),encoding="utf-8")
+        os.replace(tmp,self.path)
+
+
+def fixture_bound(provider,model,body):
+    assert provider=="fixture" and model=="fixture-bounded"
+    return dict(input_bound=30,output_bound=40,
+                request_sha256=hashlib.sha256(body).hexdigest(),
+                evidence="ARTIFICIAL_EXACT_BOUND_NOT_PROVIDER_PROOF")
+
+
+class G3Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path=Path(self.tmp.name)/"accounting.json"
+        self.store=Store(FileFixtureVault(self.path))
+        self.rt=Runtime(self.store,"fixture-chat","fixture-project",
+                        Budget(tokens=100,requests=4),Control())
+        self.day="2026-12-01"
+        self.kw=dict(run_id=self.rt.id,provider="fixture",model="fixture-bounded",
+                     decision_sha256="a"*64,request_body=b"exact fixture provider request",
+                     day=self.day,authorized=lambda:True)
+        self.r=g3.Reservations(self.store,bound_adapter=fixture_bound)
+
+    def test_unsupported_installed_providers_fail_before_mutation(self):
+        before=self.store.read()
+        for provider,model in (("GPT","gpt-6-sol"),("DeepSeek","deepseek-flash")):
+            with self.assertRaisesRegex(g3.BudgetError,"UNSUPPORTED_CAPABILITY"):
+                g3.Reservations(self.store).reserve(**dict(self.kw,provider=provider,model=model))
+        self.assertEqual(self.store.read(),before)
+
+    def test_durable_exact_settlement_and_no_replay(self):
+        rid=self.r.reserve(**self.kw)
+        reopened=Store(FileFixtureVault(self.path))
+        s=reopened.read()
+        self.assertEqual(s[g3.ROOT][rid]["state"],"PENDING")
+        self.assertEqual(s["runs"][self.rt.id]["phase"],"request_in_flight")
+        self.assertEqual(s["usage_daily"][self.day]["requests"],1)
+        r=g3.Reservations(reopened,bound_adapter=fixture_bound)
+        self.assertEqual(r.settle(rid,{"input_tokens":10,"output_tokens":15}),"SETTLED")
+        s=Store(FileFixtureVault(self.path)).read()
+        self.assertEqual(s["runs"][self.rt.id]["phase"],"response_received")
+        for target in (s["runs"][self.rt.id],s["usage_daily"][self.day],
+                       s["usage_project_daily"][self.day+" / fixture-project"]):
+            self.assertEqual((target["requests"],target["input_tokens"],target["output_tokens"]),(1,10,15))
+        self.assertEqual(s[g3.ROOT][rid]["actual_output"],15)
+        with self.assertRaisesRegex(g3.BudgetError,"NO_PENDING"):
+            r.settle(rid,{"input_tokens":1,"output_tokens":1})
+        self.assertEqual(reopened.read(),s)
+        # Simulate trusted host checkpoint only; no automatic replay.
+        reopened.change(lambda d:d["runs"][self.rt.id].update(phase="checkpoint"))
+        s=reopened.read()
+        with self.assertRaisesRegex(g3.BudgetError,"REPLAY"):
+            r.reserve(**self.kw)
+        self.assertEqual(reopened.read(),s)
+        rid2=r.reserve(**dict(self.kw,decision_sha256="b"*64,day="2026-12-02"))
+        self.assertEqual(r.settle(rid2,{"input_tokens":20,"output_tokens":30}),"SETTLED")
+        s=reopened.read()
+        self.assertEqual(s["usage_daily"][self.day]["output_tokens"],15)
+        self.assertEqual(s["usage_daily"]["2026-12-02"]["output_tokens"],30)
+        self.assertEqual(s["runs"][self.rt.id]["input_tokens"],30)
+
+    def test_missing_usage_keeps_pending_evidence_and_blocks(self):
+        rid=self.r.reserve(**self.kw)
+        self.assertEqual(self.r.settle(rid,None),"UNKNOWN")
+        reopened=Store(FileFixtureVault(self.path))
+        s=reopened.read()
+        self.assertEqual(s[g3.ROOT][rid]["state"],"UNKNOWN")
+        self.assertEqual(s["runs"][self.rt.id]["usage_missing"],1)
+        self.assertEqual(s["usage_daily"][self.day]["usage_missing"],1)
+        self.assertEqual(s["runs"][self.rt.id]["phase"],"request_in_flight")
+        with self.assertRaises(g3.BudgetError):
+            g3.Reservations(reopened,bound_adapter=fixture_bound).reserve(
+                **dict(self.kw,decision_sha256="b"*64,day="2026-12-02"))
+        self.assertEqual(reopened.read(),s)
+
+    def test_bound_violation_records_actual_and_prevents_repeat(self):
+        rid=self.r.reserve(**self.kw)
+        self.assertEqual(self.r.settle(rid,{"input_tokens":31,"output_tokens":40}),"BOUND_VIOLATION")
+        s=self.store.read()
+        self.assertEqual(s["runs"][self.rt.id]["input_tokens"],31)
+        self.assertEqual(s["runs"][self.rt.id]["output_tokens"],40)
+        self.assertEqual(s[g3.ROOT][rid]["state"],"BOUND_VIOLATION")
+        self.assertEqual(s["runs"][self.rt.id]["phase"],"request_in_flight")
+        with self.assertRaises(g3.BudgetError):self.r.settle(rid,{"input_tokens":0,"output_tokens":0})
+        self.assertEqual(self.store.read(),s)
+
+    def test_limits_auth_request_identity_and_concurrent_reservation(self):
+        for limits in ({"daily_tokens":69},{"project_tokens":69}):
+            self.store.change(lambda s:s.update(usage_limits=limits))
+            before=self.store.read()
+            with self.assertRaisesRegex(g3.BudgetError,"INSUFFICIENT"):
+                self.r.reserve(**self.kw)
+            self.assertEqual(self.store.read(),before)
+        self.store.change(lambda s:s.update(usage_limits={}))
+        before=self.store.read()
+        with self.assertRaisesRegex(g3.BudgetError,"UNAUTHORIZED"):
+            self.r.reserve(**dict(self.kw,authorized=lambda:False))
+        invalid=lambda p,m,b:dict(fixture_bound(p,m,b),request_sha256="0"*64)
+        with self.assertRaisesRegex(g3.BudgetError,"UNPROVEN_BOUND"):
+            g3.Reservations(self.store,bound_adapter=invalid).reserve(**self.kw)
+        self.assertEqual(self.store.read(),before)
+        other=Runtime(self.store,"other-chat","other-project",Budget(tokens=100),Control())
+        def attempt(run_id,decision):
+            try:
+                return g3.Reservations(Store(FileFixtureVault(self.path)),bound_adapter=fixture_bound).reserve(
+                    **dict(self.kw,run_id=run_id,decision_sha256=decision))
+            except g3.BudgetError:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(attempt,self.rt.id,"a"*64)
+            b=pool.submit(attempt,other.id,"b"*64)
+            ids=[a.result(),b.result()]
+        self.assertEqual(sum(x is not None for x in ids),1)
+        self.assertEqual(self.store.read()["usage_daily"][self.day]["requests"],1)
+
+    def test_model_output_is_not_wire_canonical_but_strict(self):
+        self.assertEqual(g3.parse_model_output(' { "z": "日本語", "a": 1 } '),{"z":"日本語","a":1})
+        for raw in ('{"x":1,"x":2}','{"x":NaN}','{"x":1.0}','{"x":9223372036854775808}',
+                    '{"x":"\\ud800"}','[]','```json {} ```','{"x":"'+("a"*65536)+'"}'):
+            with self.subTest(raw=raw[:40]),self.assertRaises((g3.BudgetError,codec.CodecError)):
+                g3.parse_model_output(raw)
+
+    @unittest.skipUnless(LAB,"exact Lab fixture required")
+    def test_stage_prompts_and_long_model_judgment(self):
+        sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
+        import test_runner_zip_synthetic_cycles as fixture
+        f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp()
+        seen=[]
+        try:
+            for step in range(40):
+                out=f.run_tick()
+                if out["state"] in ("COMPLETE","STOPPED"):
+                    self.assertEqual(out["completed_cycles"],2);break
+                if out["state"]!="NEED_DECISION":continue
+                q=out["request"];template=legacy.trading_lab_template(q)
+                old=legacy.acceptance_prompt(q,template,typed_analysis=q["stage"]=="ANALYSIS")
+                prompt=g3.prepare_prompt(q,template,typed_analysis=q["stage"]=="ANALYSIS")
+                a,b=old.rsplit("\n",1);c,d=prompt.rsplit("\n",1)
+                self.assertEqual(c,a.replace(g3.OLD_RULE,g3.NEW_RULE,1))
+                self.assertEqual(json.loads(b),json.loads(d))
+                answer=f.answer(out);p=answer["payload"]
+                if q["cycle"]==1 and q["stage"]=="PLAN":
+                    long=copy.deepcopy(p);long["method"]="根拠"+"判"*600+"結論"
+                    parsed=g3.parse_model_output(json.dumps(long,ensure_ascii=False))
+                    self.assertEqual(g3.assemble_payload(parsed,template,q),long)
+                    with self.assertRaises(legacy.HLTError):
+                        legacy.validate_acceptance_payload(long,template,q)
+                    p["method"]="判"*180
+                if q["stage"]=="ANALYSIS":
+                    typed=dict(p,numeric_claims=[{"field":k,"value":v,"unit":legacy.HLT_MEASUREMENT_UNITS[k]}
+                                                for k,v in p["observed"].items()])
+                    with self.assertRaisesRegex(g3.BudgetError,"TYPED_CLAIMS_NOT_CHECKED"):
+                        g3.assemble_payload(typed,template,q,typed_analysis=True)
+                    with self.assertRaisesRegex(g3.BudgetError,"TYPED_CLAIMS_MISMATCH"):
+                        g3.assemble_payload(typed,template,q,typed_analysis=True,
+                                            receipt_verifier=lambda *_:{"status":"HOLD_MISMATCH"})
+                    calls=[]
+                    def trusted_fixture_verifier(request,claims):
+                        calls.append((request,claims))
+                        self.assertEqual(request,q)
+                        self.assertEqual({x["field"]:x["value"] for x in claims},p["observed"])
+                        return {"status":"ALL_TYPED_VALUES_MATCH"}
+                    self.assertEqual(g3.assemble_payload(typed,template,q,typed_analysis=True,
+                        receipt_verifier=trusted_fixture_verifier),p)
+                    self.assertEqual(len(calls),1)
+                self.assertEqual(g3.assemble_payload(p,template,q),p)
+                self.assertEqual(f.run_tick(answer)["state"],"SAVED")
+                seen.append((q["cycle"],q["stage"]))
+            else:self.fail("finite fixture did not stop")
+            self.assertEqual(len(seen),8)
+            self.assertEqual(f.computations,1)
+        finally:f.doCleanups()

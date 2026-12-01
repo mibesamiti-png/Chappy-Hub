@@ -171,6 +171,11 @@ class IntegratedApp(FoundationApp):
         self.update_launch_check_failed=False
         root.after_idle(self.record_launch_evidence)
 
+    def hlt_v2_readiness(self,project):
+        """Read-only explicit diagnosis; no model credentials or network."""
+        return hlt_v2_modules()["v2_provider"].installed_execution_readiness(
+            self.store.read(),project)
+
     def hlt_v2_setup_diagnose(self,filename,project):
         """Explicit, read-only setup preparation; never creates execution consent."""
         if (self.scheduler.jobs or self.scheduler.updating or self.busy or self.lab_open

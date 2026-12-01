@@ -521,3 +521,64 @@ assert 'app.hlt_v2_provider' not in sys.modules
         self.assertFalse(cc.active(101))
         self.assertTrue(reopened.read()[g3.EXECUTION_CONSENTS][p.session_id]["revoked"])
         print("CQ02_EXECUTION_CONSENT PASS strict_default_refusal finite_identity expiry revoke no_grant_from_control",flush=True)
+
+
+    def test_reported_usage_candidate_records_actual_crossing_and_stops(self):
+        import threading
+        from app.collaboration_ledger import Ledger
+        from app.siwc_protocol import ProtocolError
+        ledger=Ledger(FileFixtureVault(Path(self.tmp.name)/"reported-ledger.json"))
+        lock=threading.RLock()
+        store=self.store;rt=self.rt;calls=[]
+        kw=dict(provider="fixture",model="fixture-bounded",decision_sha256="a"*64,
+                request_body=b"exact",authorized=lambda:True,day=self.day)
+        def send(raw):
+            calls.append(raw);return dict(text="fixture",usage=dict(input_tokens=95,output_tokens=20))
+        before=store.read()
+        with self.assertRaisesRegex(g3.BudgetError,"UNSUPPORTED_CAPABILITY"):
+            g3.execute_reported_request(rt,ledger,lock,approved_policy=g3.REPORTED_POLICY,send=send,**kw)
+        with self.assertRaisesRegex(g3.BudgetError,"EXECUTION_BUDGET_POLICY"):
+            g3.execute_reported_request(rt,ledger,lock,approved_policy=g3.STRICT_POLICY,
+                capability_ready=lambda:True,send=send,**kw)
+        self.assertEqual(store.read(),before);self.assertFalse(calls)
+        g3.execute_reported_request(rt,ledger,lock,approved_policy=g3.REPORTED_POLICY,
+            capability_ready=lambda:True,send=send,**kw)
+        saved=store.read()["runs"][rt.id];row=store.read()[g3.ROOT][saved["strict_reservation_id"]]
+        self.assertEqual((saved["requests"],saved["input_tokens"],saved["output_tokens"]),(1,95,20))
+        self.assertEqual(row["state"],"SETTLED")
+        self.assertEqual(row["budget_policy"],g3.REPORTED_POLICY)
+        self.assertEqual(saved["provider_budget_policy"],g3.REPORTED_POLICY)
+        self.assertTrue(row["threshold_reached"])
+        self.assertIsNone(row["input_bound"]);self.assertIsNone(row["output_bound"])
+        self.assertEqual(calls,[b"exact"])
+        rt.data["phase"]="checkpoint";rt.save()
+        before=store.read()
+        with self.assertRaises(ProtocolError):
+            g3.execute_reported_request(rt,ledger,lock,approved_policy=g3.REPORTED_POLICY,
+                capability_ready=lambda:True,send=send,**dict(kw,decision_sha256="b"*64))
+        self.assertEqual(store.read(),before)
+        self.assertEqual(calls,[b"exact"])
+        self.assertEqual(len(ledger._rows()[1]),1)
+        print("CQ02_REPORTED_POLICY PASS actual_115_over_100 next_send_refused default_disabled",flush=True)
+
+    def test_reported_policy_no_switch_or_unknown_replay(self):
+        r=g3.ReportedReservations(self.store,approved_policy=g3.REPORTED_POLICY)
+        rid=r.reserve(**self.kw)
+        before=self.store.read()
+        with self.assertRaisesRegex(g3.BudgetError,"EXECUTION_BUDGET_POLICY_CHANGED"):
+            self.r.settle(rid,{"input_tokens":1,"output_tokens":1})
+        self.assertEqual(self.store.read(),before)
+        self.assertEqual(r.settle(rid,{"input_tokens":10,"output_tokens":15}),"SETTLED")
+        self.store.change(lambda s:s["runs"][self.rt.id].update(phase="checkpoint"))
+        before=self.store.read()
+        with self.assertRaisesRegex(g3.BudgetError,"EXECUTION_BUDGET_POLICY_CHANGED"):
+            self.r.reserve(**dict(self.kw,decision_sha256="b"*64))
+        self.assertEqual(self.store.read(),before)
+        rid2=r.reserve(**dict(self.kw,decision_sha256="b"*64))
+        self.assertEqual(r.settle(rid2,None),"UNKNOWN")
+        s=self.store.read()
+        self.assertEqual(s["runs"][self.rt.id]["usage_missing"],1)
+        with self.assertRaises(g3.BudgetError):
+            r.reserve(**dict(self.kw,decision_sha256="c"*64))
+        self.assertEqual(self.store.read(),s)
+        print("CQ02_REPORTED_POLICY PASS policy_immutable unknown_no_replay",flush=True)

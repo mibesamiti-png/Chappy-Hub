@@ -968,7 +968,7 @@ def prepare_consented_execution(consent,scheduler,control,*,allowed,
             approved=True,authorized=current,max_ticks=cfg["max_ticks"],
             control_transport=control_transport or client.control_post,
             data_transport=data_transport or client.loopback_post,now=now)
-        need(current(),"EXECUTION_AUTHORITY")
+        need(current() and cfg["deadline"]<=link.peer_expires,"EXECUTION_PEER_DEADLINE")
         budget=Budget(turns=cfg["max_ticks"],tools=cfg["max_ticks"],requests=cfg["max_decisions"]+1,
                       tokens=cfg["tokens"],seconds=cfg["deadline"]-cfg["issued"],interval=0,early_done=False)
         rt=Runtime(store,"hlt-v2:"+sid,consent.project,budget,control,notify,run_id=rid)
@@ -1007,12 +1007,21 @@ def start_reported_host(store,pairing,project,scheduler,control,ledger,ledger_lo
     """
     need(approved is True and allowed() is True,"EXECUTION_CONSENT")
     need(capability_ready() is True,"UNSUPPORTED_CAPABILITY:REPORTED_PROVIDER_ROUTE")
+    from app import hlt_v2_client as client
+    with scheduler.lock:
+        need(not scheduler.updating and not scheduler.jobs and allowed() is True,
+             "EXECUTION_HOST_BUSY")
+    peer_expires=client.fresh_execution_deadline(store,pairing,project,allowed=allowed,now=now,
+        control_transport=control_transport or client.control_post,
+        data_transport=data_transport or client.loopback_post)
     issued=now()
+    deadline=min(issued+1800,peer_expires)
+    need(issued<deadline,"EXECUTION_PEER_DEADLINE")
     with scheduler.lock:
         need(not scheduler.updating and not scheduler.jobs and allowed() is True,
              "EXECUTION_HOST_BUSY")
         consent=ExecutionConsent.provision(store,pairing,project,issued=issued,
-            deadline=issued+1800,roles=roles,provider_identity=provider_identity,
+            deadline=deadline,roles=roles,provider_identity=provider_identity,
             current_identity=current_identity,catalog=catalog,approved=True,
             policy=REPORTED_POLICY,reported_capability_ready=capability_ready)
     link=None

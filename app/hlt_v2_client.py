@@ -321,6 +321,40 @@ def exchange_control(store,pairing,project,*,mode,approved,allowed,
     finally:cc.connection.invalidate()
 
 
+def fresh_execution_deadline(store,pairing,project,*,allowed,now,
+                             control_transport=control_post,data_transport=loopback_post):
+    """Read-only signed peer expiry before issuing local execution consent."""
+    from app import hlt_v2_contract as control
+    require(allowed() is True and control_setup_mode(store,pairing,project)=="RECONNECT",
+            "UNAUTHORIZED","CONTROL_SETUP")
+    root=store.read()["projects"][project]["root"]
+    def current():
+        return allowed() is True and store.read().get("projects",{}).get(project,{}).get("root")==root
+    cc=control.ControlClient(store,pairing,transport=control_transport,allowed=current,now=now)
+    try:
+        pin=cc.reconnect()
+        cc.connection.read()
+        require(current(),"UNAUTHORIZED","CURRENT_GRANT")
+        p=pairing
+        req=dict(v=2,kind="request",profile_sha256=PROFILE,pairing_id=p.pairing_id,
+                 session_id=p.session_id,request_id=uuid.uuid4().hex,issued=now(),
+                 op="status",seq=None,body={})
+        raw=codec.sign_request(req,p.key,pairing_id=p.pairing_id,
+                               session_id=p.session_id,now=now())
+        status=validate_response(data_transport(p.port,raw),p.key,req,p.app)
+        cc.connection.read()
+        require(current() and pin["contract_sha256"]==
+                store.read()[control.CONTROL_INTENTS][p.session_id]["contract_sha256"],
+                "PROFILE_MISMATCH","EXECUTION_CONTRACT")
+        require(status["authorized"] is True and type(status["expires"]) is int
+                and now()<status["expires"] and status["max_ticks"]==40
+                and status["state"]=="WAITING" and status["next_seq"]==1
+                and status["last_receipt"] is None,
+                "UNAUTHORIZED","REMOTE_GRANT")
+        return status["expires"]
+    finally:cc.connection.invalidate()
+
+
 class ExecutionLink:
     """Trusted execution-host adapter, separate from contract-only desktop setup.
 
@@ -363,6 +397,7 @@ class ExecutionLink:
             require(status["authorized"] is True and type(status["expires"]) is int
                     and self.now()<status["expires"] and status["max_ticks"]==max_ticks,
                     "UNAUTHORIZED","REMOTE_GRANT")
+            self.peer_expires=status["expires"]
             existing=sid in store.read().get(NAMESPACE,{})
             if not existing:
                 require(status["next_seq"]==1 and status["last_receipt"] is None
@@ -388,6 +423,7 @@ class ExecutionLink:
         from app import hlt_v2_contract as control
         state=self.store.read();sid=self.pairing.session_id
         return (self.authorized() is True
+                and (not hasattr(self,"peer_expires") or self.now()<self.peer_expires)
                 and state.get("projects",{}).get(self.project,{}).get("root")==self.root
                 and state.get(control.CONTROL_INTENTS,{}).get(sid)==self.intent
                 and sid not in state.get("hlt_project_bindings",{})
@@ -411,7 +447,8 @@ class ExecutionLink:
         row=self.journal.snapshot();ticks=row["ticks"]
         last=None if not ticks else {k:ticks[-1][k] for k in ("seq","request_sha256")}
         require(status["authorized"] is True and type(status["expires"]) is int
-                and self.now()<status["expires"] and status["max_ticks"]==self.max_ticks
+                and self.now()<status["expires"] and status["expires"]==self.peer_expires
+                and status["max_ticks"]==self.max_ticks
                 and status["next_seq"]==len(ticks)+1 and status["last_receipt"]==last
                 and status["state"] not in ("STOPPED","NEEDS_REVIEW","ERROR","BLOCKED"),
                 "UNCERTAIN_COMMIT","REMOTE_CHECKPOINT")

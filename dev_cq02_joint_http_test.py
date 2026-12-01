@@ -156,6 +156,15 @@ class JointHTTP(unittest.TestCase):
             ds=DeepSeekClient("sk-syntheticfixture")
             identity={"GPT":account_key(session),"DeepSeek":ds.account_identity()}
             provider_calls=[]
+            if reported:
+                before=hs.read()
+                peer_deadline=client.fresh_execution_deadline(hs,p,"fixture",allowed=lambda:True,
+                    now=lambda:101,control_transport=control_transport,data_transport=transport)
+                self.assertEqual(peer_deadline,f.session["expires"])
+                self.assertEqual(hs.read(),before)
+                self.assertFalse(hs.read().get(client.NAMESPACE))
+                self.assertEqual(calls.count("tick"),0)
+                print("CQ02_PEER_DEADLINE PASS signed read_only no_grant_or_tick",flush=True)
             consent=provider.ExecutionConsent.provision(hs,p,"fixture",issued=100,deadline=700,
                 roles=roles,provider_identity=identity,catalog=[{"slug":"fixture-gpt"}],
                 current_identity=lambda:identity,approved=True,capability_ready=lambda:True,

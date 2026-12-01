@@ -75,3 +75,62 @@ assert 'app.hlt_v2_codec' not in sys.modules
             result=subprocess.run([sys.executable,"-I","-c",conflict,str(dest)],
                                   cwd=dest,capture_output=True,text=True,timeout=30)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_versioned_setup_is_read_only_and_never_downgrades(self):
+        from app import hlt_local as legacy
+        from app import hlt_v2_client as v2
+        from app import hlt_v2_codec as codec
+        from app.foundation_store import Store
+        from dev_cq02_g3_test import FileFixtureVault
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            p=root/v2.PAIRING_FILENAME
+            record=dict(schema=2,app="Chappy-Trading-Lab",scope=legacy.SCOPE,
+                port=47831,pairing_id="a"*32,session_id="b"*32,key_hex="c"*64,
+                profile_sha256=codec.PROFILE_SHA256)
+            p.write_bytes(codec.canonical(record))
+            pairing=v2.import_protected_pairing(p,unprotect=lambda raw:raw)
+            self.assertEqual(pairing.session_id,record["session_id"])
+            store=Store(FileFixtureVault(root/"store.json"))
+            store.change(lambda s:s.setdefault("projects",{}).update(p={"root":str(root)}))
+            before=store.read()
+            out=v2.check_initial_pairing(store,pairing,"p")
+            self.assertEqual(out["authority"],"NOT_ESTABLISHED")
+            self.assertFalse(out["production_execution"])
+            self.assertEqual(store.read(),before)
+            with self.assertRaises(legacy.HLTError):
+                legacy.import_pairing_record(codec.canonical(record).decode())
+            old={k:v for k,v in record.items() if k!="profile_sha256"};old["schema"]=1
+            for bad in (old,dict(record,schema=True),dict(record,profile_sha256="0"*64)):
+                with self.assertRaises(codec.CodecError):
+                    v2.import_pairing_record(codec.canonical(bad).decode())
+            with self.assertRaises(codec.CodecError):
+                v2.import_protected_pairing(root/"hlt_pairing.dpapi",unprotect=lambda raw:raw)
+            for namespace in ("hlt_project_bindings","hlt_sessions","hlt_v2_sessions","cq02_v2_contract_pins"):
+                store.change(lambda s:s.setdefault(namespace,{}).update({pairing.session_id:{}}))
+                prior=store.read()
+                with self.assertRaisesRegex(codec.CodecError,"SESSION_ALREADY_BOUND"):
+                    v2.check_initial_pairing(store,pairing,"p")
+                self.assertEqual(store.read(),prior)
+                store.change(lambda s:s[namespace].pop(pairing.session_id))
+            # The explicit desktop diagnostic calls only the v2 import/eligibility
+            # helper, not the normal v1 approval or probe.
+            from types import SimpleNamespace as NS
+            src=ast.parse((ROOT/"app/integrated_ui.py").read_text(encoding="utf-8"))
+            cls=next(n for n in src.body if isinstance(n,ast.ClassDef) and n.name=="IntegratedApp")
+            method=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="hlt_v2_setup_diagnose")
+            calls=[]
+            def load():
+                calls.append("v2")
+                return {"v2_client":NS(import_protected_pairing=lambda filename:pairing,
+                                        check_initial_pairing=v2.check_initial_pairing)}
+            ns={"hlt_v2_modules":load,"ProtocolError":legacy.HLTError}
+            exec(compile(ast.Module(body=[method],type_ignores=[]),"<setup>","exec"),ns)
+            owner=NS(scheduler=NS(jobs={},updating=False),busy=False,lab_open=False,
+                     hlt_link=NS(active=lambda:False),store=store)
+            self.assertEqual(ns["hlt_v2_setup_diagnose"](owner,str(p),"p"),out)
+            owner.scheduler.updating=True
+            with self.assertRaises(legacy.HLTError):
+                ns["hlt_v2_setup_diagnose"](owner,str(p),"p")
+            self.assertEqual(calls,["v2"])

@@ -152,7 +152,12 @@ def validate_response(raw,key,req,app):
     require(type(res["v"]) is int and res["v"]==1 and res["kind"]=="response","HLT_VERSION")
     require(all(res[k]==req[k] and type(res[k]) is type(req[k]) for k in ("pairing_id","session_id","request_id","op","seq"))
         and hexstr(res["request_sha256"],64) and hmac.compare_digest(res["request_sha256"],digest(req)),"HLT_BINDING")
-    body=res["body"];op=req["op"]
+    return validate_response_body(res["body"],req,app)
+
+
+def validate_response_body(body,req,app):
+    """Existing semantic checks, independent of the outer transport digest."""
+    op=req["op"]
     if op=="status":validate_status(body,app)
     elif op=="tick":validate_tick(body)
     elif op=="receipt":

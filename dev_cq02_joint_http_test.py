@@ -124,45 +124,82 @@ class JointHTTP(unittest.TestCase):
             combined.attach(host,approved=True)
             link=open_link(hs)
             j=link.journal;c=link.client
-            answer=None;decisions=0;long_fields=0;max_prompt=0
-            for n in range(1,31):
-                seq=j.next_seq()
-                self.assertEqual(seq,n)
-                out=link.tick(answer)
-                pending=j.snapshot()["ticks"][-1]
-                self.assertEqual(pending["result"],out)
-                self.assertEqual(pending["result_sha256"],lab_codec.journal_result_digest(out))
-                if n==1:
-                    # Reopen durable Hub Store and renew the real same-port
-                    # proof, matching the remote checkpoint before resuming.
-                    link.close()
-                    hs=Store(FileFixtureVault(root/"hub.json"))
-                    link=open_link(hs)
-                    j=link.journal;c=link.client
-                    self.assertEqual(j.next_seq(),2)
-                if out["state"] in ("COMPLETE","STOPPED"):
-                    self.assertEqual(out["completed_cycles"],2);break
-                answer=None
-                if out["state"]=="NEED_DECISION":
-                    q=out["request"];answer=f.answer(out);payload=answer["payload"]
-                    template=legacy.trading_lab_template(q)
-                    prompt=provider.prepare_prompt(q,template)
-                    max_prompt=max(max_prompt,len(prompt))
-                    if q["cycle"]==2 and q["stage"]=="PLAN":
-                        prior=q["context"]["previous"]["response"]
-                        for dest,src in (("question","next_question"),("method","next_method"),
+            from app.foundation_runtime import Runtime,Budget,Control,Scheduler
+            from app.collaboration_ledger import Ledger
+            from dev_cq02_g3_test import fixture_bound
+            import time
+            rt=Runtime(hs,"hlt-v2:"+sid,"fixture",Budget(turns=40,tools=40,
+                requests=11,tokens=30000,seconds=600,interval=0,early_done=False),Control())
+            dj=provider.DecisionJournal(j,rt,create=True,max_decisions=10,deadline=700)
+            ledger=Ledger(FileFixtureVault(root/"ledger.json"))
+            ledger_lock=threading.RLock()
+            scheduler=Scheduler()
+            decisions=0;long_fields=0;max_prompt=0
+            def decide(q,runtime):
+                nonlocal decisions,long_fields,max_prompt
+                answer=f.answer(dict(state="NEED_DECISION",request=q,
+                                     completed_cycles=q["cycle"]-1))
+                payload=answer["payload"];template=legacy.trading_lab_template(q)
+                prompt=provider.prepare_prompt(q,template)
+                max_prompt=max(max_prompt,len(prompt))
+                if q["cycle"]==2 and q["stage"]=="PLAN":
+                    prior=q["context"]["previous"]["response"]
+                    for dest,src in (("question","next_question"),("method","next_method"),
                             ("expected_evidence","next_expected_evidence"),("stop_condition","next_stop_condition")):
-                            payload[dest]=prior[src]
-                    else:
-                        for obj,k in capacity.fields(payload,q["stage"]):
-                            marker=f"{q['cycle']}:{q['stage']}:{k}:"
-                            obj[k]=marker+capacity.sample("判",600-len(marker))
-                            long_fields+=1
-                    answer["payload"]=provider.assemble_payload(payload,template,q)
-                    self.assertEqual(answer["payload"],payload)
-                    decisions+=1
-            else:self.fail("finite chain exceeded")
-            self.assertEqual(n,18);self.assertEqual(decisions,8)
+                        payload[dest]=prior[src]
+                else:
+                    for obj,k in capacity.fields(payload,q["stage"]):
+                        marker=f"{q['cycle']}:{q['stage']}:{k}:"
+                        obj[k]=marker+capacity.sample("判",600-len(marker))
+                        long_fields+=1
+                assembled=provider.assemble_payload(payload,template,q)
+                self.assertEqual(assembled,payload)
+                raw=prompt.encode("utf-8")
+                provider.execute_bounded_request(runtime,ledger,ledger_lock,provider="fixture",
+                    model="fixture-bounded",decision_sha256=q["request_sha256"],
+                    request_body=raw,authorized=lambda:True,bound_adapter=fixture_bound,
+                    send=lambda body:dict(usage=dict(input_tokens=10,output_tokens=15)))
+                decisions+=1
+                return assembled
+            before=hs.read()
+            with self.assertRaisesRegex(provider.BudgetError,"UNSUPPORTED_CAPABILITY"):
+                provider.submit_execution(link,rt,dj,scheduler,allowed=lambda:True,decide=decide)
+            self.assertEqual(hs.read(),before)
+            self.assertFalse(scheduler.jobs)
+            # Preserve the first checkpoint, then reopen the durable link and
+            # Runtime using the existing restart path before scheduling.
+            rt.on_tool()
+            first=link.tick(None)
+            rt.data.update(turns=1,phase="checkpoint",last_answer=first["state"])
+            rt.state("stopped")
+            link.close()
+            hs=Store(FileFixtureVault(root/"hub.json"))
+            link=open_link(hs)
+            j=link.journal
+            rt=Runtime(hs,"hlt-v2:"+sid,"fixture",rt.budget,Control(),run_id=rt.id)
+            dj=provider.DecisionJournal(j,rt)
+            self.assertEqual(j.next_seq(),2)
+            provider.submit_execution(link,rt,dj,scheduler,allowed=lambda:True,
+                decide=decide,capability_ready=lambda:True)
+            until=time.monotonic()+60
+            while time.monotonic()<until:
+                with scheduler.lock:
+                    if not scheduler.jobs:break
+                time.sleep(.02)
+            else:self.fail("scheduler did not finish bounded fixture")
+            saved=hs.read()["runs"][rt.id]
+            self.assertIn(saved["state"],("completed","stopped"))
+            self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
+            self.assertEqual((saved["turns"],saved["tools"],saved["requests"]), (18,18,8))
+            self.assertEqual((saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),(80,120,0))
+            self.assertEqual(len(dj.snapshot()["decisions"]),8)
+            self.assertEqual(len(hs.read()[provider.ROOT]),8)
+            self.assertTrue(all(x["state"]=="SETTLED" for x in hs.read()[provider.ROOT].values()))
+            self.assertEqual(decisions,8)
+            link=open_link(hs);j=link.journal;c=link.client
+            self.assertEqual(len(j.snapshot()["ticks"]),18)
+            for entry in j.snapshot()["ticks"]:
+                self.assertEqual(entry["result_sha256"],lab_codec.journal_result_digest(entry["result"]))
             self.assertEqual(f.computations,1)
             self.assertEqual(db.status(f.root,pair,sid,lab_codec.PROFILE,contract_sha256=contract)["next_seq"],19)
             self.assertEqual(len(j.snapshot()["ticks"]),18)
@@ -180,7 +217,7 @@ class JointHTTP(unittest.TestCase):
             print("CQ02_JOINT_HTTP "+json.dumps(dict(cycles=2,ticks=18,decisions=decisions,
                 actual_compute=1,long_fields=long_fields,max_prompt_chars=max_prompt,
                 http_calls=len(calls),control_http_calls=len(control_calls),same_port_control=True,
-                explicit_execution_link=True,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
+                explicit_execution_link=True,scheduler=True,strict_reservations=8,fixture_usage_tokens=200,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
                 independent_dispatch=True,fixture_listener=False,independent_control=True,
                 lab_host_candidate=True,product_source_modules=True,
                 dynamic_kernel_clone=False,ast_validator_rewrite=False,

@@ -289,6 +289,49 @@ class DecisionJournal(old.DecisionJournal):
         return self.validate_saved_answer(answer)
 
 
+def installed_execution_readiness(state,project):
+    """Closed, read-only product status. No model calls or automatic consent.
+    Do not imply a live connection from a saved control contract.
+    """
+    from app import hlt_v2_contract as contract
+    row=state.get("projects",{}).get(project)
+    root=row.get("root") if type(row) is dict else None
+    confirmed=0;review=0
+    if type(root) is str and root:
+        for sid,intent in state.get(contract.CONTROL_INTENTS,{}).items():
+            if type(intent) is not dict or intent.get("project")!=project:continue
+            pin=state.get(contract.PIN_KEY,{}).get(sid)
+            try:
+                body=pin["body"]
+                t=contract.transcript(body["hub"],body["lab"],
+                    pairing_id=intent["pairing_id"],session_id=sid)
+                sha=contract.digest(t)
+                good=(intent.get("state")=="CONFIRMED" and intent.get("session_id")==sid
+                      and intent.get("profile_sha256")==codec.PROFILE_SHA256
+                      and intent.get("project_root_sha256")==contract.digest(root)
+                      and body.get("role")=="HUB" and pin["sha256"]==contract.digest(body)
+                      and body.get("contract")==dict(transcript=t,contract_sha256=sha,
+                          state="CONFIRMED",authority="NOT_ESTABLISHED",production_execution=False)
+                      and intent.get("contract_sha256")==sha
+                      and sid not in state.get("hlt_project_bindings",{})
+                      and sid not in state.get("hlt_sessions",{}))
+            except (KeyError,TypeError,ValueError,AttributeError):
+                good=False
+            if good:confirmed+=1
+            else:review+=1
+    uncertain=any(type(r) is not dict or r.get("state")!="SETTLED"
+                  for r in state.get(ROOT,{}).values())
+    blockers=["PROVIDER_HARD_TOKEN_BOUND_UNPROVEN","INSTALLED_EXECUTION_GRANT_UNAVAILABLE"]
+    if not confirmed:blockers.append("NO_CONFIRMED_LOCAL_CONTRACT")
+    if review:blockers.append("CONTROL_STATE_NEEDS_REVIEW")
+    if uncertain:blockers.append("STRICT_ACCOUNTING_NEEDS_REVIEW")
+    return dict(state="BLOCKED",local_confirmed_contracts=confirmed,
+                local_review_contracts=review,live_peer="NOT_CHECKED",
+                budget_policy="STRICT_PRE_SEND_TOTAL",blockers=blockers,
+                authority="NOT_ESTABLISHED",production_execution=False,
+                external_egress="NOT_AUTHORIZED")
+
+
 def unsupported_execution_capability():
     # The installed provider route is not proven. Never treat a fixture
     # adapter or successful control exchange as an execution capability.

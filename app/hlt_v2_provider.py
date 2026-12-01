@@ -339,7 +339,7 @@ def unsupported_execution_capability():
 
 
 def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
-                     capability_ready=unsupported_execution_capability):
+                     capability_ready=unsupported_execution_capability,consent=None):
     """Connect an already authorized ExecutionLink to the existing scheduler.
     No grant is created here. Trusted host must provide current consent,
     provider identity, exclusive application egress and a proven capability.
@@ -356,6 +356,16 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
     need(b.requests==d["max_decisions"]+1 and b.tools==b.turns==r["max_ticks"]
          and b.seconds<=1800 and b.tokens<=30000 and not b.early_done
          and not b.end_text and not b.objective_path,"EXECUTION_RUNTIME_LIMIT")
+    if consent is not None:
+        need(type(consent) is ExecutionConsent and consent.store is runtime.store
+             and consent.pairing==link.pairing and consent.project==runtime.project
+             and consent.active(link.now()),"EXECUTION_CONSENT_BINDING")
+        cfg=consent.snapshot()
+        claim=runtime.store.read().get(EXECUTION_LAUNCHES,{}).get(journal.sid)
+        need(claim==dict(consent_sha256=consent.identity,state="BOUND",run_id=runtime.id)
+             and b.tokens==cfg["tokens"] and b.seconds==cfg["deadline"]-cfg["issued"]
+             and b.tools==cfg["max_ticks"] and d["deadline"]==cfg["deadline"]
+             and d["max_decisions"]==cfg["max_decisions"],"EXECUTION_CONSENT_LIMITS")
     root=str(validate_root(link.root))
     from app import hlt_v2_contract as contract
     def bind_memory():
@@ -372,7 +382,8 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
     def guard():
         runtime.check()
         need(allowed() is True and link.current() and capability_ready() is True
-             and not journal.snapshot()["stop_latched"],"EXECUTION_AUTHORITY")
+             and not journal.snapshot()["stop_latched"]
+             and (consent is None or consent.active(link.now())),"EXECUTION_AUTHORITY")
         decisions.clock(link.now())
     def last():
         ticks=journal.snapshot()["ticks"]
@@ -390,6 +401,13 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
         need(type(row) is dict and row.get("state")=="SETTLED"
              and row.get("run_id")==rt.id and row.get("decision_sha256")==q["request_sha256"],
              "STRICT_PROVIDER_RECEIPT")
+        if consent is not None:
+            need(consent.egress(row["provider"],row["model"],q,link.now()),
+                 "EXECUTION_PROVIDER_ROLE")
+            attempts=state["runs"][rt.id].get("hlt_provider_attempts",[])
+            need(bool(attempts) and attempts[-1].get("reservation_id")==rid
+                 and attempts[-1].get("response_validation")=="VALIDATED",
+                 "EXECUTION_PROVIDER_VALIDATION")
         guard()
         return payload
     def work():
@@ -434,9 +452,11 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
             if runtime.data["state"]=="queued":runtime.state("needs_review")
             raise
         finally:
-            link.close()
+            try:
+                if consent is not None:consent.revoke()
+            finally:link.close()
     with scheduler.lock:
-        need(not scheduler.updating and not any(
+        need(not scheduler.updating and (consent is None or not scheduler.jobs) and not any(
             item[0].project==runtime.project for item in scheduler.jobs.values()),
             "EXECUTION_PROJECT_BUSY")
         guard()
@@ -741,3 +761,75 @@ class ExecutionConsent:
                  "EXECUTION_CONSENT_CHANGED")
             row["revoked"]=True
         self.store.change(tx)
+
+
+EXECUTION_LAUNCHES="hlt_v2_execution_launches"
+
+
+def prepare_consented_execution(consent,scheduler,control,*,allowed,
+                                control_transport=None,data_transport=None,now=None,notify=lambda *_:None):
+    """Trusted host startup/reopen adapter. Claim before creating any Runtime.
+    A partial initial launch is review-only; no reset/replacement/retry.
+    The installed host still has no proven provider capability.
+    """
+    import time
+    from app import hlt_v2_client as client
+    from app.foundation_runtime import Runtime,Budget
+    now=now or (lambda:int(time.time()))
+    need(type(consent) is ExecutionConsent and consent.active(now()) and allowed() is True,
+         "EXECUTION_AUTHORITY")
+    cfg=consent.snapshot()
+    store=consent.store;sid=consent.pairing.session_id
+    def current():
+        return allowed() is True and not control.stop.is_set() and consent.active(now())
+    with scheduler.lock:
+        need(not scheduler.updating and not scheduler.jobs,"EXECUTION_HOST_BUSY")
+        def claim(state):
+            need(current(),"EXECUTION_AUTHORITY")
+            rows=state.setdefault(EXECUTION_LAUNCHES,{})
+            row=rows.get(sid)
+            if row is not None:
+                need(old.keys(row,("consent_sha256","state","run_id"))
+                     and row["consent_sha256"]==consent.identity and row["state"]=="BOUND"
+                     and _hex(row["run_id"],32),"EXECUTION_LAUNCH_NEEDS_REVIEW")
+                saved=state.get("runs",{}).get(row["run_id"])
+                need(type(saved) is dict and saved.get("conversation")=="hlt-v2:"+sid
+                     and saved.get("project")==consent.project and saved.get("state") in
+                     ("stopped","paused","interrupted") and saved.get("phase")=="checkpoint"
+                     and not saved.get("hlt_terminal"),"EXECUTION_CHECKPOINT")
+                return row["run_id"]
+            need(sid not in state.get(client.NAMESPACE,{})
+                 and sid not in state.get(DecisionJournal.namespace,{})
+                 and not any(r.get("conversation")=="hlt-v2:"+sid
+                             for r in state.get("runs",{}).values()),"EXECUTION_LAUNCH_NEEDS_REVIEW")
+            rows[sid]=dict(consent_sha256=consent.identity,state="PENDING",run_id=None)
+            return None
+        rid=store.change(claim)
+    link=None
+    try:
+        link=client.ExecutionLink(store,consent.pairing,consent.project,
+            approved=True,authorized=current,max_ticks=cfg["max_ticks"],
+            control_transport=control_transport or client.control_post,
+            data_transport=data_transport or client.loopback_post,now=now)
+        need(current(),"EXECUTION_AUTHORITY")
+        budget=Budget(turns=cfg["max_ticks"],tools=cfg["max_ticks"],requests=cfg["max_decisions"]+1,
+                      tokens=cfg["tokens"],seconds=cfg["deadline"]-cfg["issued"],interval=0,early_done=False)
+        rt=Runtime(store,"hlt-v2:"+sid,consent.project,budget,control,notify,run_id=rid)
+        dj=DecisionJournal(link.journal,rt,create=True,max_decisions=cfg["max_decisions"],
+                           deadline=cfg["deadline"]) if rid is None else DecisionJournal(link.journal,rt)
+        need(rt.budget==budget and dj.snapshot()["deadline"]==cfg["deadline"]
+             and dj.snapshot()["max_decisions"]==cfg["max_decisions"]
+             and current(),"EXECUTION_LIMITS_CHANGED")
+        if rid is None:
+            def bind(state):
+                need(current(),"EXECUTION_AUTHORITY")
+                row=state[EXECUTION_LAUNCHES][sid]
+                need(row==dict(consent_sha256=consent.identity,state="PENDING",run_id=None),
+                     "EXECUTION_LAUNCH_NEEDS_REVIEW")
+                row.update(state="BOUND",run_id=rt.id)
+            store.change(bind)
+        return link,rt,dj
+    except BaseException:
+        if link is not None:link.close()
+        consent.revoke()
+        raise

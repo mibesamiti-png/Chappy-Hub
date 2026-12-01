@@ -10,6 +10,7 @@ from app import hlt_local as old
 from app import hlt_v2_codec as codec
 
 ROOT = "cq02_provider_reservations_v1"
+ACCOUNTING_MODE = "HLT_V2_STRICT"
 PROMPT_CHARS = 30000
 OLD_RULE = "For textual fields use printable single-line text <=300 characters, no surrounding whitespace. "
 NEW_RULE = ("For textual fields use printable single-line text, no surrounding whitespace. "
@@ -182,6 +183,8 @@ class Reservations:
             rows[rid]=row
             for target in (run,daily,per):target["requests"]+=1
             run["phase"]="request_in_flight";run["request_day"]=day
+            run["provider_accounting"]=ACCOUNTING_MODE
+            run["strict_reservation_id"]=rid
             return rid
         return self.store.change(tx)
 
@@ -192,7 +195,9 @@ class Reservations:
             need(type(row) is dict and row["state"]=="PENDING","NO_PENDING_RESERVATION")
             run=s["runs"][row["run_id"]]
             day=row["day"];pk=day+" / "+row["project"]
-            need(run["phase"]=="request_in_flight" and run["request_day"]==day,
+            need(run["phase"]=="request_in_flight" and run["request_day"]==day
+                 and run.get("provider_accounting")==ACCOUNTING_MODE
+                 and run.get("strict_reservation_id")==rid,
                  "ACCOUNTING_UNCERTAIN")
             targets=(run,s["usage_daily"][day],s["usage_project_daily"][pk])
             if not isinstance(usage,dict) or any(not _int(usage.get(k)) for k in
@@ -210,3 +215,94 @@ class Reservations:
             row["state"]="SETTLED";run["phase"]="response_received"
             return "SETTLED"
         return self.store.change(tx)
+
+
+def sync_runtime(runtime):
+    """Use the existing Store lock; never overwrite authoritative counters
+    with the Runtime's pre-reservation in-memory copy."""
+    saved=runtime.store.read()["runs"][runtime.id]
+    for field in ("requests","input_tokens","output_tokens","usage_missing",
+                  "phase","request_day","provider_accounting","strict_reservation_id",
+                  "hlt_provider_attempts"):
+        if field in saved:
+            runtime.data[field]=saved[field]
+
+
+def legacy_accounting_guard(state,run_id):
+    """Interlock only existing Runtime accounting, not unrelated app APIs."""
+    run=state.get("runs",{}).get(run_id,{})
+    if run.get("provider_accounting")==ACCOUNTING_MODE:
+        raise BudgetError("STRICT_RUNTIME_NO_LEGACY_ACCOUNTING")
+    if any(r.get("state")=="PENDING" for r in state.get(ROOT,{}).values()):
+        raise BudgetError("STRICT_RESERVATION_IN_FLIGHT")
+
+
+def mark_strict_failure(runtime):
+    """One uncertainty settlement even when Runtime.run also handles error."""
+    with runtime.store.lock:
+        saved=runtime.store.read()["runs"][runtime.id]
+        rid=saved.get("strict_reservation_id")
+        need(saved.get("provider_accounting")==ACCOUNTING_MODE and _hex(rid),
+             "STRICT_RUNTIME_BINDING")
+        row=runtime.store.read().get(ROOT,{}).get(rid)
+        need(type(row) is dict and row["run_id"]==runtime.id,"STRICT_RUNTIME_BINDING")
+        if row["state"]=="PENDING":
+            Reservations(runtime.store).settle(rid,None)
+        sync_runtime(runtime)
+
+
+def execute_bounded_request(runtime,ledger,ledger_lock,*,provider,model,
+                            decision_sha256,request_body,authorized,send,
+                            bound_adapter=installed_provider_bound,day=None):
+    """Candidate Runtime + existing Ledger integration. No provider is enabled
+    by this helper. A trusted installed adapter must send exactly these bytes
+    once, prove total input/output limits, and return provider usage.
+    Caller must hold the application's exclusive host/egress control.
+    """
+    from datetime import datetime,timezone
+    runtime.check()
+    day=day or datetime.now(timezone.utc).astimezone().date().isoformat()
+    reservations=Reservations(runtime.store,bound_adapter=bound_adapter)
+    rid=None;lid=None
+    def current():
+        return not runtime.control.stop.is_set() and authorized() is True
+    try:
+        with runtime.store.lock:
+            rid=reservations.reserve(run_id=runtime.id,provider=provider,model=model,
+                decision_sha256=decision_sha256,request_body=request_body,day=day,authorized=current)
+            sync_runtime(runtime)
+        # Separate encrypted ledger: not cross-vault atomic. A failure
+        # preserves the reserved intent; no automatic resend or refund.
+        with ledger_lock:
+            lid=ledger.begin(provider,model)
+        def link(state):
+            row=state[ROOT][rid];run=state["runs"][runtime.id]
+            need(row["state"]=="PENDING" and run["strict_reservation_id"]==rid,
+                 "STRICT_RUNTIME_BINDING")
+            need("ledger_id" not in row,"STRICT_LEDGER_REPLAY")
+            row["ledger_id"]=lid
+            run.setdefault("hlt_provider_attempts",[]).append(dict(
+                ledger_id=lid,provider=provider,model=model,
+                reservation_id=rid,request_sha256=row["request_sha256"],
+                response_validation="PENDING"))
+        with runtime.store.lock:
+            runtime.store.change(link)
+            sync_runtime(runtime)
+        need(current(),"UNAUTHORIZED")
+        response=send(request_body)
+        usage=response.get("usage") if type(response) is dict else None
+        with runtime.store.lock:
+            outcome=reservations.settle(rid,usage)
+            sync_runtime(runtime)
+        with ledger_lock:
+            ledger.record(lid,response if type(response) is dict else {})
+        need(outcome=="SETTLED",outcome)
+        need(current(),"UNAUTHORIZED_AFTER_RESPONSE")
+        return response
+    except Exception:
+        if rid is not None:
+            mark_strict_failure(runtime)
+        raise
+    finally:
+        if lid is not None:
+            with ledger_lock:ledger.finish_unknown(lid)

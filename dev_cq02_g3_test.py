@@ -264,7 +264,8 @@ class G3Tests(unittest.TestCase):
         self.assertEqual(row["state"],"UNKNOWN")
         self.assertEqual(ledger._rows()[1][row["ledger_id"]]["state"],"unknown")
         self.assertEqual(sent,[b"fixture"])
-        with self.assertRaises(g3.BudgetError):
+        from app.siwc_protocol import ProtocolError
+        with self.assertRaisesRegex(ProtocolError,'API利用量が不明'):
             g3.execute_bounded_request(self.rt,ledger,lock,provider="fixture",
                 model="fixture-bounded",decision_sha256="b"*64,request_body=b"fixture",
                 authorized=lambda:True,send=fail,bound_adapter=fixture_bound,day=self.day)

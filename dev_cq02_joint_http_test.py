@@ -25,12 +25,19 @@ LAB=os.environ.get("CHAPPY_HLT_LAB")
 @unittest.skipUnless(LAB,"pinned independent Lab candidate required")
 class JointHTTP(unittest.TestCase):
     def test_two_cycles_actual_dispatch_and_sqlite(self):
-        self._joint_fixture(False)
+        self._joint_fixture("normal")
 
     def test_exact_token_boundary_preserves_decision_without_next_tick(self):
-        self._joint_fixture(True)
+        self._joint_fixture("exact")
 
-    def _joint_fixture(self,exact_boundary):
+    def test_reported_threshold_crossing_preserves_decision_without_next_tick(self):
+        self._joint_fixture("reported")
+
+    def _joint_fixture(self,mode):
+        exact_boundary=mode=="exact"
+        reported_boundary=mode=="reported"
+        threshold=100 if reported_boundary else 70 if exact_boundary else 30000
+        policy=provider.REPORTED_POLICY if reported_boundary else provider.STRICT_POLICY
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
         import cq01_capacity_candidates as capacity
         import runner_hlt_v2_wire as lab_codec
@@ -140,7 +147,8 @@ class JointHTTP(unittest.TestCase):
             consent=provider.ExecutionConsent.provision(hs,p,"fixture",issued=100,deadline=700,
                 roles=roles,provider_identity=identity,catalog=[{"slug":"fixture-gpt"}],
                 current_identity=lambda:identity,approved=True,capability_ready=lambda:True,
-                tokens=70 if exact_boundary else 30000)
+                tokens=threshold,policy=policy,
+                reported_capability_ready=lambda:reported_boundary)
             def prepare():
                 return provider.prepare_consented_execution(consent,scheduler,Control(),
                     allowed=lambda:True,control_transport=control_transport,
@@ -148,7 +156,8 @@ class JointHTTP(unittest.TestCase):
             link,rt,dj=prepare()
             j=link.journal;c=link.client
             self.assertEqual(hs.read()[provider.EXECUTION_LAUNCHES][sid]["run_id"],rt.id)
-            self.assertEqual(rt.budget.tokens,70 if exact_boundary else 30000)
+            self.assertEqual(rt.budget.tokens,threshold)
+            self.assertEqual(consent.snapshot()["policy"],policy)
             def fixture_bound(name,model,body):
                 self.assertIn(dict(provider=name,model=model),roles.values())
                 return dict(input_bound=30,output_bound=40,request_sha256=hashlib.sha256(body).hexdigest(),
@@ -183,13 +192,15 @@ class JointHTTP(unittest.TestCase):
                     self.assertEqual(provider.verify_analysis(runtime.store.read(),runtime.id,q,wrong)["status"],"HOLD_MISMATCH")
                 raw=prompt.encode("utf-8")
                 role=roles[q["stage"]]
-                response=provider.execute_bounded_request(runtime,ledger,ledger_lock,provider=role["provider"],
+                execute=provider.execute_reported_request if reported_boundary else provider.execute_bounded_request
+                options=dict(approved_policy=policy,capability_ready=lambda:True) if reported_boundary else dict(bound_adapter=fixture_bound)
+                response=execute(runtime,ledger,ledger_lock,provider=role["provider"],
                     model=role["model"],decision_sha256=q["request_sha256"],
                     request_body=raw,authorized=lambda:consent.egress(role["provider"],role["model"],q,101),
-                    bound_adapter=fixture_bound,
                     send=lambda body:dict(text=json.dumps(model,ensure_ascii=False),
-                                          usage=dict(input_tokens=30,output_tokens=40) if exact_boundary
-                                          else dict(input_tokens=10,output_tokens=15)))
+                                          usage=dict(input_tokens=95,output_tokens=20) if reported_boundary
+                                          else dict(input_tokens=30,output_tokens=40) if exact_boundary
+                                          else dict(input_tokens=10,output_tokens=15)),**options)
                 assembled=provider.validate_decision_response(q,runtime,response)
                 self.assertEqual(assembled,payload)
                 decisions+=1
@@ -208,7 +219,7 @@ class JointHTTP(unittest.TestCase):
             link.close()
             hs=Store(FileFixtureVault(root/"hub.json"))
             consent=provider.ExecutionConsent(hs,p,"fixture",current_identity=lambda:identity,
-                capability_ready=lambda:True)
+                capability_ready=lambda:True,policy=policy,reported_capability_ready=lambda:reported_boundary)
             previous_run=rt.id
             link,rt,dj=prepare()
             j=link.journal
@@ -241,11 +252,12 @@ class JointHTTP(unittest.TestCase):
             with self.assertRaisesRegex(provider.BudgetError,"EXECUTION_AUTHORITY"):prepare()
             self.assertEqual(hs.read(),before_terminal)
             print("CQ02_CONSENT_START PASS durable_claim same_run_resume role_bound terminal_revocation",flush=True)
-            if exact_boundary:
+            if exact_boundary or reported_boundary:
                 self.assertEqual(saved["state"],"needs_review")
                 self.assertEqual(saved["phase"],"response_received")
                 self.assertEqual((saved["turns"],saved["tools"],saved["requests"]),(1,1,1))
-                self.assertEqual((saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),(30,40,0))
+                self.assertEqual((saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),
+                                 (95,20,0) if reported_boundary else (30,40,0))
                 rows=dj.snapshot()["decisions"]
                 self.assertEqual(len(rows),1)
                 self.assertIsNotNone(rows[0]["answer"])
@@ -256,7 +268,12 @@ class JointHTTP(unittest.TestCase):
                 self.assertEqual(calls.count("tick"),1)
                 self.assertEqual(calls.count("stop"),1)
                 self.assertEqual(f.computations,0)
-                print("CQ02_EXACT_BOUNDARY PASS saved_decision no_extra_tick no_replay",flush=True)
+                if reported_boundary:
+                    row=next(iter(hs.read()[provider.ROOT].values()))
+                    self.assertTrue(row["threshold_reached"])
+                    self.assertEqual(row["budget_policy"],policy)
+                    print("CQ02_REPORTED_BOUNDARY PASS actual_115_over_100 saved_decision no_extra_tick",flush=True)
+                else:print("CQ02_EXACT_BOUNDARY PASS saved_decision no_extra_tick no_replay",flush=True)
                 return
             self.assertIn(saved["state"],("completed","stopped"))
             self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)

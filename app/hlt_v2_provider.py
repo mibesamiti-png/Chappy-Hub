@@ -162,7 +162,7 @@ class Reservations:
             need(type(run) is dict and run.get("id")==run_id and
                  run.get("phase")=="checkpoint" and run.get("state") in ("queued","running"),
                  "RUN_NOT_CHECKPOINT")
-            if run.get("provider_accounting")==ACCOUNTING_MODE:
+            if "provider_budget_policy" in run or run.get("provider_accounting")==ACCOUNTING_MODE:
                 need(run.get("provider_budget_policy",STRICT_POLICY)==self.policy,
                      "EXECUTION_BUDGET_POLICY_CHANGED")
             elif self.policy==REPORTED_POLICY:
@@ -415,16 +415,20 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
     need(b.requests==d["max_decisions"]+1 and b.tools==b.turns==r["max_ticks"]
          and b.seconds<=1800 and b.tokens<=30000 and not b.early_done
          and not b.end_text and not b.objective_path,"EXECUTION_RUNTIME_LIMIT")
+    policy=STRICT_POLICY
     if consent is not None:
         need(type(consent) is ExecutionConsent and consent.store is runtime.store
              and consent.pairing==link.pairing and consent.project==runtime.project
              and consent.active(link.now()),"EXECUTION_CONSENT_BINDING")
         cfg=consent.snapshot()
+        policy=cfg["policy"]
         claim=runtime.store.read().get(EXECUTION_LAUNCHES,{}).get(journal.sid)
         need(claim==dict(consent_sha256=consent.identity,state="BOUND",run_id=runtime.id)
              and b.tokens==cfg["tokens"] and b.seconds==cfg["deadline"]-cfg["issued"]
              and b.tools==cfg["max_ticks"] and d["deadline"]==cfg["deadline"]
              and d["max_decisions"]==cfg["max_decisions"],"EXECUTION_CONSENT_LIMITS")
+    need(runtime.data.get("provider_budget_policy",STRICT_POLICY)==policy,
+         "EXECUTION_BUDGET_POLICY_CHANGED")
     root=str(validate_root(link.root))
     from app import hlt_v2_contract as contract
     def bind_memory():
@@ -457,14 +461,14 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
         payload=decide(q,rt)
         need(rt.data["requests"]==before+1
              and rt.data.get("provider_accounting")==ACCOUNTING_MODE
-             and rt.data.get("provider_budget_policy",STRICT_POLICY)==STRICT_POLICY,
+             and rt.data.get("provider_budget_policy",STRICT_POLICY)==policy,
              "STRICT_PROVIDER_ACCOUNTING")
         state=rt.store.read()
         rid=rt.data.get("strict_reservation_id")
         row=state.get(ROOT,{}).get(rid)
         need(type(row) is dict and row.get("state")=="SETTLED"
              and row.get("run_id")==rt.id and row.get("decision_sha256")==q["request_sha256"]
-             and row.get("budget_policy",STRICT_POLICY)==STRICT_POLICY,
+             and row.get("budget_policy",STRICT_POLICY)==policy,
              "STRICT_PROVIDER_RECEIPT")
         if consent is not None:
             need(consent.egress(row["provider"],row["model"],q,link.now()),
@@ -495,6 +499,10 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
                         answer=decisions.resolve(prev["request"],
                             allowed=lambda _:allowed() is True and link.current(),
                             now=link.now,decide=bounded_decide)
+                        if policy==REPORTED_POLICY:
+                            settled=rt.store.read()[ROOT][rt.data["strict_reservation_id"]]
+                            need(settled.get("threshold_reached") is False,
+                                 "REPORTED_USAGE_THRESHOLD_REACHED")
                     guard()
                     rt.on_tool()
                     out[0]=link.tick(answer)
@@ -715,9 +723,13 @@ class ExecutionConsent:
     No automatic renewal, fallback, peer grant, Runtime or API call.
     The pairing key remains in its protected pairing record.
     """
-    def __init__(self,store,pairing,project,*,current_identity,capability_ready=unsupported_execution_capability):
+    def __init__(self,store,pairing,project,*,current_identity,capability_ready=unsupported_execution_capability,
+                 policy=STRICT_POLICY,reported_capability_ready=unsupported_execution_capability):
+        need(policy in (STRICT_POLICY,REPORTED_POLICY),"EXECUTION_BUDGET_POLICY")
         self.store=store;self.pairing=pairing;self.project=project
-        self.current_identity=current_identity;self.capability_ready=capability_ready
+        self.policy=policy
+        self.current_identity=current_identity
+        self.capability_ready=capability_ready if policy==STRICT_POLICY else reported_capability_ready
         self.identity=self._static(self.snapshot())
 
     @staticmethod
@@ -764,18 +776,20 @@ class ExecutionConsent:
     @classmethod
     def provision(cls,store,pairing,project,*,issued,deadline,roles,provider_identity,catalog,
                   current_identity,approved,policy=STRICT_POLICY,max_ticks=40,max_decisions=10,
-                  tokens=30000,capability_ready=unsupported_execution_capability):
+                  tokens=30000,capability_ready=unsupported_execution_capability,
+                  reported_capability_ready=unsupported_execution_capability):
         from copy import deepcopy
         need(approved is True,"EXECUTION_CONSENT")
-        need(policy==STRICT_POLICY,"EXECUTION_BUDGET_POLICY")
-        need(capability_ready() is True,"UNSUPPORTED_CAPABILITY:PROVIDER_HARD_TOKEN_BOUND")
+        need(policy in (STRICT_POLICY,REPORTED_POLICY),"EXECUTION_BUDGET_POLICY")
+        ready=capability_ready if policy==STRICT_POLICY else reported_capability_ready
+        need(ready() is True,"UNSUPPORTED_CAPABILITY:PROVIDER_ROUTE")
         need(old.integer(issued,1,2**63-1) and old.integer(deadline,issued+1,issued+1800)
              and old.integer(max_ticks,1,40) and old.integer(max_decisions,1,10)
              and old.integer(tokens,1,30000),"EXECUTION_LIMITS")
         cls._roles(roles,provider_identity,catalog)
         need(current_identity()==provider_identity,"EXECUTION_PROVIDER_IDENTITY")
         def tx(state):
-            need(capability_ready() is True and current_identity()==provider_identity,
+            need(ready() is True and current_identity()==provider_identity,
                  "EXECUTION_SETUP_CHANGED")
             binding=cls._binding(state,pairing,project)
             sid=pairing.session_id
@@ -788,7 +802,8 @@ class ExecutionConsent:
                 max_ticks=max_ticks,max_decisions=max_decisions,tokens=tokens,
                 roles=deepcopy(roles),provider_identity=dict(provider_identity),revoked=False)
         store.change(tx)
-        return cls(store,pairing,project,current_identity=current_identity,capability_ready=capability_ready)
+        return cls(store,pairing,project,current_identity=current_identity,capability_ready=capability_ready,
+                   policy=policy,reported_capability_ready=reported_capability_ready)
 
     def snapshot(self):
         state=self.store.read()
@@ -797,7 +812,7 @@ class ExecutionConsent:
         need(old.keys(row,tuple(binding)+("schema","policy","issued","deadline","max_ticks",
                     "max_decisions","tokens","roles","provider_identity","revoked"))
              and type(row["schema"]) is int and row["schema"]==1
-             and all(row[k]==v for k,v in binding.items()) and row["policy"]==STRICT_POLICY
+             and all(row[k]==v for k,v in binding.items()) and row["policy"]==self.policy
              and old.integer(row["issued"],1,2**63-1)
              and old.integer(row["deadline"],row["issued"]+1,row["issued"]+1800)
              and old.integer(row["max_ticks"],1,40) and old.integer(row["max_decisions"],1,10)
@@ -883,6 +898,11 @@ def prepare_consented_execution(consent,scheduler,control,*,allowed,
         budget=Budget(turns=cfg["max_ticks"],tools=cfg["max_ticks"],requests=cfg["max_decisions"]+1,
                       tokens=cfg["tokens"],seconds=cfg["deadline"]-cfg["issued"],interval=0,early_done=False)
         rt=Runtime(store,"hlt-v2:"+sid,consent.project,budget,control,notify,run_id=rid)
+        if rid is None and cfg["policy"]==REPORTED_POLICY:
+            rt.data["provider_budget_policy"]=REPORTED_POLICY
+            rt.save()
+        need(rt.data.get("provider_budget_policy",STRICT_POLICY)==cfg["policy"],
+             "EXECUTION_BUDGET_POLICY_CHANGED")
         dj=DecisionJournal(link.journal,rt,create=True,max_decisions=cfg["max_decisions"],
                            deadline=cfg["deadline"]) if rid is None else DecisionJournal(link.journal,rt)
         need(rt.budget==budget and dj.snapshot()["deadline"]==cfg["deadline"]

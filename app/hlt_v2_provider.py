@@ -13,6 +13,8 @@ from app.siwc_protocol import strict_provider_egress
 from app.foundation_runtime import (STRICT_ROOT as ROOT, STRICT_MODE as ACCOUNTING_MODE,
     BudgetError, legacy_accounting_guard, sync_strict_runtime as sync_runtime,
     mark_strict_failure)
+STRICT_POLICY = "STRICT_PRE_SEND_TOTAL"
+REPORTED_POLICY = "REPORTED_USAGE_STOP"
 PROMPT_CHARS = 30000
 OLD_RULE = "For textual fields use printable single-line text <=300 characters, no surrounding whitespace. "
 NEW_RULE = ("For textual fields use printable single-line text, no surrounding whitespace. "
@@ -125,6 +127,8 @@ class Reservations:
     capability or quota. Existing Store serializes same-vault transactions.
     Not enabled alongside legacy before_request/on_response until G4.
     """
+    policy=STRICT_POLICY
+
     def __init__(self, store, *, bound_adapter=installed_provider_bound):
         self.store=store
         self._bound=bound_adapter
@@ -138,13 +142,18 @@ class Reservations:
         need(authorized() is True, "UNAUTHORIZED")
         # The bound must describe the exact bytes actually sent, including
         # provider overhead/reasoning where applicable; test adapter only today.
-        bound=self._bound(provider,model,request_body)
         req_sha=hashlib.sha256(request_body).hexdigest()
-        need(type(bound) is dict and set(bound)=={"input_bound","output_bound","request_sha256","evidence"}
-             and bound["request_sha256"]==req_sha and _int(bound["input_bound"],1)
-             and _int(bound["output_bound"],1) and type(bound["evidence"]) is str
-             and bool(bound["evidence"]), "UNSUPPORTED_CAPABILITY:UNPROVEN_BOUND")
-        reserved=bound["input_bound"]+bound["output_bound"]
+        if self.policy==STRICT_POLICY:
+            bound=self._bound(provider,model,request_body)
+            need(type(bound) is dict and set(bound)=={"input_bound","output_bound","request_sha256","evidence"}
+                 and bound["request_sha256"]==req_sha and _int(bound["input_bound"],1)
+                 and _int(bound["output_bound"],1) and type(bound["evidence"]) is str
+                 and bool(bound["evidence"]), "UNSUPPORTED_CAPABILITY:UNPROVEN_BOUND")
+            reserved=bound["input_bound"]+bound["output_bound"]
+        else:
+            need(self.policy==REPORTED_POLICY,"EXECUTION_BUDGET_POLICY")
+            bound=dict(input_bound=None,output_bound=None,evidence="REPORTED_USAGE_NOT_HARD_CAP")
+            reserved=None
         rid=hashlib.sha256((run_id+":"+decision_sha256).encode("ascii")).hexdigest()
         def tx(s):
             need(authorized() is True,"UNAUTHORIZED")
@@ -153,6 +162,11 @@ class Reservations:
             need(type(run) is dict and run.get("id")==run_id and
                  run.get("phase")=="checkpoint" and run.get("state") in ("queued","running"),
                  "RUN_NOT_CHECKPOINT")
+            if run.get("provider_accounting")==ACCOUNTING_MODE:
+                need(run.get("provider_budget_policy",STRICT_POLICY)==self.policy,
+                     "EXECUTION_BUDGET_POLICY_CHANGED")
+            elif self.policy==REPORTED_POLICY:
+                need(run["requests"]==0,"EXECUTION_BUDGET_POLICY_CHANGED")
             project=run["project"]
             rows=s.setdefault(ROOT,{})
             need(rid not in rows,"RESERVATION_REPLAY")
@@ -172,16 +186,18 @@ class Reservations:
                 used=_usage(row)
                 need(row["usage_missing"]==0,"USAGE_UNKNOWN")
                 need(_int(tc) and _int(rc),"ACCOUNTING_CAP")
-                need((not tc or used+reserved<=tc) and (not rc or row["requests"]<rc),
-                     "INSUFFICIENT_BUDGET")
+                token_ok=(not tc or (used+reserved<=tc if reserved is not None else used<tc))
+                need(token_ok and (not rc or row["requests"]<rc),"INSUFFICIENT_BUDGET")
             row=dict(run_id=run_id,project=project,day=day,provider=provider,model=model,
                      decision_sha256=decision_sha256,request_sha256=req_sha,
                      input_bound=bound["input_bound"],output_bound=bound["output_bound"],
                      evidence=bound["evidence"],state="PENDING")
+            if self.policy==REPORTED_POLICY:row["budget_policy"]=self.policy
             rows[rid]=row
             for target in (run,daily,per):target["requests"]+=1
             run["phase"]="request_in_flight";run["request_day"]=day
             run["provider_accounting"]=ACCOUNTING_MODE
+            if self.policy==REPORTED_POLICY:run["provider_budget_policy"]=self.policy
             run["strict_reservation_id"]=rid
             return rid
         return self.store.change(tx)
@@ -192,6 +208,9 @@ class Reservations:
             row=s.get(ROOT,{}).get(rid)
             need(type(row) is dict and row["state"]=="PENDING","NO_PENDING_RESERVATION")
             run=s["runs"][row["run_id"]]
+            need(row.get("budget_policy",STRICT_POLICY)==self.policy
+                 and run.get("provider_budget_policy",STRICT_POLICY)==self.policy,
+                 "EXECUTION_BUDGET_POLICY_CHANGED")
             day=row["day"];pk=day+" / "+row["project"]
             need(run["phase"]=="request_in_flight" and run["request_day"]==day
                  and run.get("provider_accounting")==ACCOUNTING_MODE
@@ -207,28 +226,68 @@ class Reservations:
             row.update(actual_input=i,actual_output=o)
             for target in targets:
                 target["input_tokens"]+=i;target["output_tokens"]+=o
-            if i>row["input_bound"] or o>row["output_bound"]:
+            if self.policy==STRICT_POLICY and (i>row["input_bound"] or o>row["output_bound"]):
                 row["state"]="BOUND_VIOLATION"
                 return "BOUND_VIOLATION"
+            if self.policy==REPORTED_POLICY:
+                # Actual totals, not an estimate. Crossing the threshold is
+                # recorded as such, not as a proved-bound violation.
+                limits=s.get("usage_limits",{})
+                caps=(run["budget"]["tokens"],limits.get("daily_tokens",0),limits.get("project_tokens",0))
+                row["threshold_reached"]=any(cap and _usage(t)>=cap for t,cap in zip(targets,caps))
             row["state"]="SETTLED";run["phase"]="response_received"
             return "SETTLED"
         return self.store.change(tx)
 
 
-@strict_provider_egress()
+class ReportedReservations(Reservations):
+    """Explicit alternative candidate: stop before the next send at threshold.
+    No guarantee of a pre-send total, actual charge or Work usage. Same durable
+    reservation, exactly-once accounting and uncertainty rules as strict mode.
+    Not selectable by the installed host or a strict ExecutionConsent.
+    """
+    policy=REPORTED_POLICY
+
+    def __init__(self,store,*,approved_policy):
+        need(approved_policy==REPORTED_POLICY,"EXECUTION_BUDGET_POLICY")
+        super().__init__(store)
+
+
 def execute_bounded_request(runtime,ledger,ledger_lock,*,provider,model,
                             decision_sha256,request_body,authorized,send,
                             bound_adapter=installed_provider_bound,day=None):
-    """Candidate Runtime + existing Ledger integration. No provider is enabled
-    by this helper. A trusted installed adapter must send exactly these bytes
-    once, prove total input/output limits, and return provider usage.
-    The shared process-local egress gate owns the reservation through settlement.
-    Current real transports remain ordinary-only; no strict live route is enabled.
+    return _execute_accounted_request(runtime,ledger,ledger_lock,provider=provider,model=model,
+        decision_sha256=decision_sha256,request_body=request_body,authorized=authorized,
+        send=send,reservations=Reservations(runtime.store,bound_adapter=bound_adapter),day=day)
+
+
+def execute_reported_request(runtime,ledger,ledger_lock,*,provider,model,
+                            decision_sha256,request_body,authorized,send,approved_policy,
+                            capability_ready=lambda:False,day=None):
+    """Unactivated candidate. Explicit policy and trusted capability required.
+    Neither existing strict consent nor an ordinary continue instruction is
+    a production grant for this path.
+    """
+    need(approved_policy==REPORTED_POLICY,"EXECUTION_BUDGET_POLICY")
+    need(capability_ready() is True,"UNSUPPORTED_CAPABILITY:REPORTED_PROVIDER_ROUTE")
+    return _execute_accounted_request(runtime,ledger,ledger_lock,provider=provider,model=model,
+        decision_sha256=decision_sha256,request_body=request_body,
+        authorized=lambda:capability_ready() is True and authorized() is True,
+        send=send,reservations=ReportedReservations(runtime.store,approved_policy=approved_policy),day=day)
+
+
+@strict_provider_egress()
+def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
+                            decision_sha256,request_body,authorized,send,
+                            reservations,day=None):
+    """Shared durable reservation/dispatch/settlement lifecycle.
+    Internal accounting marker means this lifecycle, not a hard-cap claim;
+    explicit persisted policy distinguishes reported and strict requests.
+    Current real transports remain ordinary-only; neither candidate is live.
     """
     from datetime import datetime,timezone
     runtime.check()
     day=day or datetime.now(timezone.utc).astimezone().date().isoformat()
-    reservations=Reservations(runtime.store,bound_adapter=bound_adapter)
     rid=None;lid=None
     def current():
         return not runtime.control.stop.is_set() and authorized() is True
@@ -393,13 +452,15 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
         before=rt.data["requests"]
         payload=decide(q,rt)
         need(rt.data["requests"]==before+1
-             and rt.data.get("provider_accounting")==ACCOUNTING_MODE,
+             and rt.data.get("provider_accounting")==ACCOUNTING_MODE
+             and rt.data.get("provider_budget_policy",STRICT_POLICY)==STRICT_POLICY,
              "STRICT_PROVIDER_ACCOUNTING")
         state=rt.store.read()
         rid=rt.data.get("strict_reservation_id")
         row=state.get(ROOT,{}).get(rid)
         need(type(row) is dict and row.get("state")=="SETTLED"
-             and row.get("run_id")==rt.id and row.get("decision_sha256")==q["request_sha256"],
+             and row.get("run_id")==rt.id and row.get("decision_sha256")==q["request_sha256"]
+             and row.get("budget_policy",STRICT_POLICY)==STRICT_POLICY,
              "STRICT_PROVIDER_RECEIPT")
         if consent is not None:
             need(consent.egress(row["provider"],row["model"],q,link.now()),
@@ -642,7 +703,6 @@ def capture_terminal_memory(store,project,run_id):
 # Separate durable consent for the new communication profile. Existing v1
 # grants and control-only intents are never treated as execution consent.
 EXECUTION_CONSENTS="hlt_v2_execution_consents"
-STRICT_POLICY="STRICT_PRE_SEND_TOTAL"
 
 
 class ExecutionConsent:

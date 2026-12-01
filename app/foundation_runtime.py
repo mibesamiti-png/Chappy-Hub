@@ -24,7 +24,7 @@ def legacy_accounting_guard(state,run_id):
 def sync_strict_runtime(runtime):
     saved=runtime.store.read()["runs"][runtime.id]
     for field in ("requests","input_tokens","output_tokens","usage_missing",
-                  "phase","request_day","provider_accounting","strict_reservation_id",
+                  "phase","request_day","provider_accounting","provider_budget_policy","strict_reservation_id",
                   "hlt_provider_attempts"):
         if field in saved:runtime.data[field]=saved[field]
 

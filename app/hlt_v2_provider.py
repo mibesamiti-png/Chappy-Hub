@@ -311,6 +311,18 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
          and b.seconds<=1800 and b.tokens<=30000 and not b.early_done
          and not b.end_text and not b.objective_path,"EXECUTION_RUNTIME_LIMIT")
     root=str(validate_root(link.root))
+    from app import hlt_v2_contract as contract
+    def bind_memory():
+        journal.check_pin()
+        state=runtime.store.read()
+        pin=contract.read_pin(runtime.store,link.pairing.key,"HUB",
+                              link.pairing.pairing_id,journal.sid)
+        binding=dict(journal=dict(journal.binding),pin_sha256=pin["sha256"],
+                     project_root_sha256=contract.digest(state["projects"][runtime.project]["root"]))
+        need(runtime.data.get("hlt_v2_memory_binding",binding)==binding,
+             "MEMORY_V2_BINDING")
+        runtime.data["hlt_v2_memory_binding"]=binding
+        runtime.save()
     def guard():
         runtime.check()
         need(allowed() is True and link.current() and capability_ready() is True
@@ -339,6 +351,7 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
         try:
             with project_lock(root):
                 guard()
+                bind_memory()
                 ticks=journal.snapshot()["ticks"]
                 need(runtime.data["phase"]=="checkpoint"
                      and runtime.data["turns"]==runtime.data["tools"]==len(ticks)
@@ -366,6 +379,11 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
                 if out[0] is not None and out[0]["state"] not in ("NEED_DECISION","SAVED"):
                     runtime.data["hlt_terminal"]={k:out[0].get(k) for k in ("state","reason","completed_cycles")}
                     runtime.save()
+                    try:
+                        runtime.data["hlt_memory_capture"]=capture_terminal_memory(runtime.store,runtime.project,runtime.id)
+                    except Exception:
+                        runtime.data["hlt_memory_capture"]=dict(status="NEEDS_REVIEW",count=0,external_egress="NOT_AUTHORIZED")
+                    runtime.save()
         except Exception:
             if runtime.data["state"]=="queued":runtime.state("needs_review")
             raise
@@ -378,3 +396,163 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
         guard()
         scheduler.submit(runtime,work,root)
     return runtime.id
+
+
+def _saved_journals(state,run):
+    """Historical evidence only. Validate saved bindings and content digests.
+    The encrypted Store is trusted local storage; this does not establish
+    a fresh peer proof or independently authenticate an old network packet.
+    No pairing key duplication, network, or execution authority.
+    """
+    from types import SimpleNamespace
+    from app import hlt_v2_client as client, hlt_v2_contract as contract
+    rid=run["id"];project=run["project"];cid=run["conversation"]
+    need(type(cid) is str and cid.startswith("hlt-v2:"),"MEMORY_V2_SCOPE")
+    sid=cid[7:]
+    binding=run.get("hlt_v2_memory_binding")
+    need(type(binding) is dict and set(binding)=={"journal","pin_sha256","project_root_sha256"},
+         "MEMORY_V2_BINDING")
+    jb=binding["journal"]
+    need(type(jb) is dict and jb.get("session_id")==sid and jb.get("project")==project
+         and jb.get("profile_sha256")==codec.PROFILE_SHA256
+         and state.get("runs",{}).get(rid)==run,"MEMORY_V2_BINDING")
+    pin=state.get(contract.PIN_KEY,{}).get(sid)
+    intent=state.get(contract.CONTROL_INTENTS,{}).get(sid)
+    need(type(pin) is dict and type(pin.get("body")) is dict
+         and pin.get("sha256")==binding["pin_sha256"]==contract.digest(pin["body"]),
+         "MEMORY_V2_PIN")
+    t=contract.transcript(pin["body"]["hub"],pin["body"]["lab"],
+                          pairing_id=jb["pairing_id"],session_id=sid)
+    need(pin["body"].get("role")=="HUB"
+         and pin["body"].get("contract")==dict(transcript=t,contract_sha256=contract.digest(t),
+                  state="CONFIRMED",authority="NOT_ESTABLISHED",production_execution=False)
+         and jb["contract_sha256"]==contract.digest(t)
+         and type(intent) is dict and intent.get("state")=="CONFIRMED"
+         and intent.get("contract_sha256")==jb["contract_sha256"]
+         and intent.get("pairing_id")==jb["pairing_id"] and intent.get("session_id")==sid
+         and intent.get("project")==project and intent.get("profile_sha256")==codec.PROFILE_SHA256
+         and intent.get("project_root_sha256")==binding["project_root_sha256"]
+         and contract.digest(state["projects"][project]["root"])==binding["project_root_sha256"],
+         "MEMORY_V2_CONTRACT")
+    snapshot=SimpleNamespace(read=lambda:state)
+    # Invoke only existing read-only persisted-row validators; never create
+    # a live Journal or install a fake current connection proof.
+    j=object.__new__(client.Journal)
+    j.store=snapshot;j.sid=sid;j.binding=jb
+    d=object.__new__(DecisionJournal)
+    d.j=j;d.rt=SimpleNamespace(store=snapshot,project=project,id=rid)
+    d.binding=dict(jb,run_id=rid)
+    ticks=j._row(state)["ticks"];decisions=d._row(state)["decisions"]
+    return ticks,decisions
+
+
+def memory_projection(state,run):
+    ticks,decisions=_saved_journals(state,run)
+    return old.project_saved_hlt(ticks,decisions,communication_profile=codec.PROFILE_SHA256)
+
+
+def verify_analysis(state,run_id,request,claims):
+    run=state.get("runs",{}).get(run_id)
+    need(type(run) is dict and run.get("id")==run_id and request["stage"]=="ANALYSIS",
+         "MEMORY_V2_SCOPE")
+    return old.compare_hlt_analysis_claims(run,request,claims,memory_projection(state,run))
+
+
+def validate_decision_response(request,runtime,response):
+    """Record exact paid response and typed review against the saved receipt.
+    A failed response is not repaired, retried, or sent to Lab.
+    """
+    raw=response.get("text") if type(response) is dict else None
+    parsed=parse_model_output(raw)
+    typed=request["stage"]=="ANALYSIS"
+    review=None
+    if typed:
+        need("numeric_claims" in parsed,"TYPED_CLAIMS_NOT_CHECKED")
+        review=verify_analysis(runtime.store.read(),runtime.id,request,parsed["numeric_claims"])
+    template=old.trading_lab_template(request)
+    def record(state):
+        run=state["runs"][runtime.id]
+        attempts=run.get("hlt_provider_attempts",[])
+        rid=run.get("strict_reservation_id")
+        need(bool(attempts) and attempts[-1].get("reservation_id")==rid
+             and attempts[-1].get("request_sha256")==state[ROOT][rid]["request_sha256"]
+             and state[ROOT][rid]["state"]=="SETTLED"
+             and state[ROOT][rid]["decision_sha256"]==request["request_sha256"]
+             and attempts[-1]["response_validation"]=="PENDING","DECISION_ATTEMPT_BINDING")
+        attempts[-1].update(cycle=request["cycle"],stage=request["stage"],
+            decision_request_sha256=request["request_sha256"],provider_response=raw,
+            provider_response_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            numeric_review=review,response_validation="VALIDATED" if valid else "REJECTED")
+    valid=False
+    try:
+        payload=assemble_payload(parsed,template,request,typed_analysis=typed,
+                                 receipt_verifier=lambda *_:review)
+        valid=True
+        return payload
+    finally:
+        with runtime.store.lock:
+            runtime.store.change(record)
+            sync_runtime(runtime)
+
+
+def knowledge_facts(state,project,run_id):
+    run=state.get("runs",{}).get(run_id)
+    need(type(run) is dict and run.get("project")==project,"MEMORY_V2_SCOPE")
+    view=memory_projection(state,run)
+    facts={}
+    for receipt in view["measurements"]["results"]:
+        need(set(receipt["observed"])==set(old.HLT_MEASUREMENT_UNITS),"MEMORY_V2_FIELDS")
+        for field,value in receipt["observed"].items():
+            fact=dict(source="HLT_FIXED_SYNTHETIC_RECEIPT",run_id=run_id,
+                result_sha256=receipt["result_sha256"],field=field,value=value,
+                unit=old.HLT_MEASUREMENT_UNITS[field])
+            facts[(receipt["result_sha256"],field)]=fact
+    return list(facts.values())
+
+
+def capture_terminal_memory(store,project,run_id):
+    """One atomic local capture with both typed reviews and exact answers."""
+    from app.foundation_store import LocalKnowledge
+    def source(state,p):
+        run=state["runs"][run_id];terminal=run.get("hlt_terminal",{})
+        need(run["project"]==p and run["state"] in ("stopped","completed")
+             and run["phase"]=="checkpoint" and terminal.get("state") in ("STOPPED","COMPLETE")
+             and terminal.get("completed_cycles")==2
+             and terminal.get("reason") in ("EVALUATOR_STOP","FINITE_CYCLE_BUDGET"),
+             "MEMORY_V2_NOT_TERMINAL")
+        ticks,decisions=_saved_journals(state,run)
+        need(bool(ticks) and type(ticks[-1]["result"]) is dict
+             and all(ticks[-1]["result"].get(k)==v for k,v in terminal.items()),
+             "MEMORY_V2_TERMINAL_RECEIPT")
+        attempts=[a for a in run.get("hlt_provider_attempts",[]) if a.get("stage")=="ANALYSIS"]
+        need(len(attempts)==2,"MEMORY_V2_ANALYSIS_ATTEMPTS")
+        for a,cycle in zip(attempts,(1,2)):
+            matches=[t["result"]["request"] for t in ticks
+                     if (t["result"] or {}).get("request",{}).get("request_sha256")==a["decision_request_sha256"]
+                     and t["result"]["request"]["stage"]=="ANALYSIS"
+                     and t["result"]["request"]["cycle"]==cycle]
+            need(len(matches)==1 and a["cycle"]==cycle and a["response_validation"]=="VALIDATED",
+                 "MEMORY_V2_ANALYSIS_CONTEXT")
+            q=matches[0];raw=a["provider_response"]
+            need(hashlib.sha256(raw.encode("utf-8")).hexdigest()==a["provider_response_sha256"],
+                 "MEMORY_V2_RESPONSE")
+            model=parse_model_output(raw)
+            checked=verify_analysis(state,run_id,q,model["numeric_claims"])
+            need(checked==a["numeric_review"] and checked["status"]=="ALL_TYPED_VALUES_MATCH",
+                 "MEMORY_V2_REVIEW")
+            payload=assemble_payload(model,old.trading_lab_template(q),q,typed_analysis=True,
+                                      receipt_verifier=lambda *_:checked)
+            saved=[d["answer"] for d in decisions if d["cycle"]==cycle and d["stage"]=="ANALYSIS"
+                   and d["request_sha256"]==q["request_sha256"]]
+            reservation=state[ROOT][a["reservation_id"]]
+            need(len(saved)==1 and saved[0] is not None and saved[0]["payload"]==payload
+                 and reservation["state"]=="SETTLED" and reservation["run_id"]==run_id
+                 and reservation["decision_sha256"]==q["request_sha256"]
+                 and reservation["request_sha256"]==a["request_sha256"]
+                 and reservation["ledger_id"]==a["ledger_id"],"MEMORY_V2_SAVED_DECISION")
+        facts=knowledge_facts(state,p,run_id)
+        need(len(facts)==7,"MEMORY_V2_FACTS")
+        return facts
+    ids=LocalKnowledge(store,project).capture(source)
+    return dict(status="CAPTURED",count=len(ids),knowledge_ids=ids,
+                external_egress="NOT_AUTHORIZED",authority="NOT_ESTABLISHED")

@@ -1,6 +1,7 @@
 """One finite cross-repository G4 fixture: Hub HTTP client -> independent Lab
 dispatcher -> actual synthetic kernel and SQLite. The HTTP listener and
-control plane adapter are test harnesses, not installed peer hosts.
+host adapter is a test harness, not an installed peer host. Control-plane
+implementations and durable pin formats are independent.
 """
 import json
 import os
@@ -30,6 +31,7 @@ class JointHTTP(unittest.TestCase):
         import cq01_capacity_candidates as capacity
         import cq02_g1_codec_candidate as lab_codec
         import cq02_g2_dispatch_candidate as dispatch
+        import cq02_g4_contract_candidate as lab_control
         import cq02_g2_journal_candidate as db
         import cq02_g2_plan_candidate as planner
         import runner_hlt_journal as old_db
@@ -66,18 +68,28 @@ class JointHTTP(unittest.TestCase):
         ids=dict(pairing_id=pair,session_id=sid)
         old_db.provision(f.root,pair,sid,40)
         old_bytes=(f.root/old_db.NAME).read_bytes()
-        db.provision(f.root,pair,sid,40,profile=lab_codec.PROFILE)
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root=Path(tmp.name)
         hs=Store(FileFixtureVault(root/"hub.json"))
-        ls=Store(FileFixtureVault(root/"lab-control-harness.json"))
-        offers=(control.offer("HUB","1"*32),control.offer("LAB","2"*32))
+        lab_root=root/"lab-control"
+        lab_root.mkdir()
+        offers=(control.offer("HUB","1"*32),lab_control.offer("2"*32))
         t=control.transcript(*offers,**ids)
+        lt=lab_control.transcript(*offers,pair,sid)
+        self.assertEqual(codec.canonical(t),lab_codec.canonical(lt))
+        contract=control.digest(t)
+        self.assertEqual(contract,lab_control.digest(lt))
         proofs=dict(hub_confirmation=control.confirmation(key,"HUB",t),
-                    lab_confirmation=control.confirmation(key,"LAB",t))
-        for s,role in ((hs,"HUB"),(ls,"LAB")):
-            control.save_pin(s,key,role,control.pin_candidate(key,role,*offers,**ids,**proofs),**ids)
+                    lab_confirmation=lab_control.confirmation(key,"LAB",lt))
+        hp=control.pin_candidate(key,"HUB",*offers,**ids,**proofs)
+        lp=lab_control.candidate(key,*offers,pair,sid,proofs["hub_confirmation"],proofs["lab_confirmation"])
+        control.save_pin(hs,key,"HUB",hp,**ids)
+        lab_control.save_pin(lab_root,key,pair,sid,lp)
+        self.assertEqual(hp["body"]["contract"],lp["body"]["contract"])
+        db.provision(f.root,pair,sid,40,profile=lab_codec.PROFILE,contract_sha256=contract)
+        with self.assertRaisesRegex(ValueError,"PROFILE_MISMATCH"):
+            db.status(f.root,pair,sid,lab_codec.PROFILE,contract_sha256="0"*64)
         allowed=True;cancel=threading.Event()
         public=dict(state="WAITING",reason=None,completed_cycles=0)
         calls=[];errors=[]
@@ -112,16 +124,14 @@ class JointHTTP(unittest.TestCase):
         server=HTTPServer(("127.0.0.1",0),Handler)
         p=legacy.Pairing(server.server_port,pair,sid,key)
         hc=control.ConnectionProof(hs,p,"HUB")
-        lc=control.ConnectionProof(ls,p,"LAB")
+        lc=lab_control.Connection(lab_root,key,pair,sid)
         def connect():
-            ch=hc.begin();hc.accept(control.proof(ls,key,"LAB",challenge=ch,**ids))
+            ch=hc.begin();hc.accept(lab_control.proof(lab_root,key,pair,sid,ch))
             ch=lc.begin();lc.accept(control.proof(hs,key,"HUB",challenge=ch,**ids))
             outer.assertEqual(hc.read(),lc.read())
         connect()
-        # Lab dispatcher currently consumes only a profile reader; this
-        # harness checks the full contract but does NOT alter Lab SQLite schema.
         def pin():
-            return lc.read()["profile_sha256"]
+            return lc.read()
         args=dict(root=f.root,key=key,pairing=pair,session=f.session,runtime=f.s,
             now=lambda:101,pin=pin,authorized=authority,can_read=authority,
             snapshot=snapshot,transition=transition,mutation_lock=threading.Lock(),
@@ -149,9 +159,8 @@ class JointHTTP(unittest.TestCase):
                     # then continue without replaying the confirmed tick.
                     hc.invalidate();lc.invalidate()
                     hs=Store(FileFixtureVault(root/"hub.json"))
-                    ls=Store(FileFixtureVault(root/"lab-control-harness.json"))
                     hc=control.ConnectionProof(hs,p,"HUB")
-                    lc=control.ConnectionProof(ls,p,"LAB")
+                    lc=lab_control.Connection(lab_root,key,pair,sid)
                     connect();kw["pin_reader"]=hc.read
                     j=client.Journal(hs,p,"fixture",**kw)
                     c=client.Client(j,allowed=lambda op:authority() or op in ("status","receipt","stop"),
@@ -182,7 +191,7 @@ class JointHTTP(unittest.TestCase):
             self.assertFalse(errors,errors)
             self.assertEqual(n,18);self.assertEqual(decisions,8)
             self.assertEqual(f.computations,1)
-            self.assertEqual(db.status(f.root,pair,sid,lab_codec.PROFILE)["next_seq"],19)
+            self.assertEqual(db.status(f.root,pair,sid,lab_codec.PROFILE,contract_sha256=contract)["next_seq"],19)
             self.assertEqual(len(j.snapshot()["ticks"]),18)
             self.assertEqual((f.root/old_db.NAME).read_bytes(),old_bytes)
             self.assertEqual(c.call("status")["completed_cycles"],2)
@@ -195,7 +204,8 @@ class JointHTTP(unittest.TestCase):
             print("CQ02_JOINT_HTTP "+json.dumps(dict(cycles=2,ticks=18,decisions=decisions,
                 actual_compute=1,long_fields=long_fields,max_prompt_chars=max_prompt,
                 http_calls=len(calls),hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
-                independent_dispatch=True,fixture_listener=True,independent_control=False,
+                independent_dispatch=True,fixture_listener=True,independent_control=True,
+                contract_bound_sqlite=True,
                 real_ai=0,activated=False),sort_keys=True),flush=True)
         finally:
             server.shutdown();server.server_close();thread.join(timeout=2)

@@ -145,12 +145,22 @@ class Journal:
 
 
 def loopback_post(port,raw):
-    """One direct loopback exchange on the distinct v2 endpoint, no retry."""
+    """One direct loopback data exchange, no retry."""
+    return _loopback_post(port,raw,"/hlt/v2/rpc",codec.FRAME_BYTES)
+
+
+def control_post(port,raw):
+    """Explicit control endpoint only. No fallback to either RPC version."""
+    from app.hlt_v2_contract import CONTROL_PATH, CONTROL_BYTES
+    return _loopback_post(port,raw,CONTROL_PATH,CONTROL_BYTES)
+
+
+def _loopback_post(port,raw,path,ceiling):
     require(legacy.integer(port,1,65535) and type(raw) is bytes
-            and 0<len(raw)<=codec.FRAME_BYTES,"MALFORMED","TRANSPORT")
+            and 0<len(raw)<=ceiling,"MALFORMED","TRANSPORT")
     conn=http.client.HTTPConnection("127.0.0.1",port,timeout=10)
     try:
-        conn.request("POST","/hlt/v2/rpc",body=raw,
+        conn.request("POST",path,body=raw,
                      headers={"Content-Type":"application/json","Connection":"close"})
         reply=conn.getresponse()
         require(reply.status==200 and reply.getheader("Content-Type")=="application/json"
@@ -158,7 +168,7 @@ def loopback_post(port,raw):
                 "UNCERTAIN_COMMIT","HTTP")
         lengths=reply.headers.get_all("Content-Length",[])
         require(len(lengths)==1 and re.fullmatch("[0-9]{1,6}",lengths[0])
-                and 0<int(lengths[0])<=codec.FRAME_BYTES,"UNCERTAIN_COMMIT","HTTP_LENGTH")
+                and 0<int(lengths[0])<=ceiling,"UNCERTAIN_COMMIT","HTTP_LENGTH")
         data=reply.read(int(lengths[0])+1)
         require(len(data)==int(lengths[0]),"UNCERTAIN_COMMIT","HTTP_LENGTH")
         return data
@@ -254,7 +264,7 @@ def check_initial_pairing(store,pairing,project):
             "UNAUTHORIZED","PROJECT")
     sid=pairing.session_id
     for namespace in ("hlt_project_bindings","hlt_sessions","hlt_v2_sessions",
-                      "cq02_v2_contract_pins"):
+                      "cq02_v2_contract_pins","cq02_v2_setup_intents"):
         require(sid not in state.get(namespace,{}),"PROFILE_MISMATCH","SESSION_ALREADY_BOUND")
     return dict(version=2,profile_sha256=PROFILE,state="SETUP_ONLY",
                 authority="NOT_ESTABLISHED",production_execution=False)

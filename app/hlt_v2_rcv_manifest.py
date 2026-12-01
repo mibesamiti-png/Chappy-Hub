@@ -36,6 +36,8 @@ def remaining(b):
         need(number(limit,1,cap) and number(used,0,2**63-1 if k=="tokens" else limit),
              "RCV_MANIFEST_QUOTA")
         out[k]=max(0,limit-used)
+    need(b["policy"]!="STRICT_PRE_SEND_TOTAL" or b["tokens_used"]<=b["tokens_limit"],
+         "RCV_MANIFEST_STRICT_OVERSHOOT")
     return out
 
 def checkpoint_evidence(cp,*,common,provider_lineage_sha256,kernel_sha256,storage_binding_sha256,budget):

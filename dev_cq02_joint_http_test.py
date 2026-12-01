@@ -62,6 +62,13 @@ class JointHTTP(unittest.TestCase):
                 hub.child_authorization(dict(e,**change),child,**args)
             with self.assertRaisesRegex(ValueError,"EVIDENCE_VALUES"):
                 lab.child_authorization(dict(peer,**change),child,**args)
+        for candidate_codec,error in ((hub,provider.BudgetError),(lab,ValueError)):
+            with self.assertRaisesRegex(error,"STRICT_OVERSHOOT"):
+                candidate_codec.checkpoint_evidence(cp,**dict(kwargs,budget=dict(
+                    budget,policy="STRICT_PRE_SEND_TOTAL",tokens_used=30001)))
+            exhausted=candidate_codec.checkpoint_evidence(cp,**dict(kwargs,budget=dict(
+                budget,tokens_used=30001)))
+            self.assertEqual(exhausted["remaining"]["tokens"],0)
         from concurrent.futures import ThreadPoolExecutor
         claim_args={k:v for k,v in args.items() if k!="consumed_parent_ids"}
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,7 +1,7 @@
 name: CQ02 integrated distribution compatibility
 on:
   push:
-    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202']
+    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202', 'chappy-work/cq02-ux-recovery-20261202']
     paths:
       - 'scripts/bundle_hlt.py'
       - 'app/integrated_ui.py'
@@ -9,6 +9,7 @@ on:
       - 'app/foundation_runtime.py'
       - 'dev_cq02_packaging_test.py'
       - 'dev_cq02_control_test.py'
+      - 'dev_hlt_desktop_test.py'
       - '.github/workflows/cq02-packaging.yml'
 permissions:
   contents: read
@@ -36,7 +37,7 @@ jobs:
               return subprocess.check_output(["git","show",f"{ref}:{name}"])
           commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
           official=json.loads(blob("HEAD","integrated-update-manifest.json"))
-          assert official["revision"]==35 and official["channel"]==CHANNEL
+          assert official["revision"] in (35,36) and official["channel"]==CHANNEL
           files={}
           for name in UPDATE_FILES:
               data=blob(commit,name)
@@ -45,8 +46,9 @@ jobs:
               files[name]=hashlib.sha256(data).hexdigest()
           assert sum(len(blob(commit,name)) for name in UPDATE_FILES)<=8*1024*1024
           changed=[name for name,digest in files.items() if official["files"][name]!=digest]
-          assert "app/integrated_ui.py" in changed and "app/siwc_transport.py" in changed
-          candidate=validate(dict(channel=CHANNEL,commit=commit,revision=36,
+          assert "app/integrated_ui.py" in changed
+          if official["revision"]==35: assert "app/siwc_transport.py" in changed
+          candidate=validate(dict(channel=CHANNEL,commit=commit,revision=official["revision"]+1,
               notes="CQ02 candidate only: v2 fixed synthetic communication and explicit finite reported-use consent. No automatic execution. Release requires coordinated Lab version and owner-approved local run.",files=files))
           out=pathlib.Path("candidate-integrated-update-manifest.json")
           out.write_text(json.dumps(candidate,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")

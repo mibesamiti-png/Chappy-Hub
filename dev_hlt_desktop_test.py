@@ -221,6 +221,10 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertNotIn('SECRET_CANARY',setup_diagnostic('HLT_GPT_MODEL: SECRET_CANARY'))
         self.assertEqual(setup_diagnostic('PRIVATE_PATH_SECRET'),setup_diagnostic('HLT_LOCAL_ERROR'))
         self.assertIn('HLT_TRANSPORT_UNCERTAIN',setup_diagnostic('HLT_TRANSPORT_UNCERTAIN'))
+        self.assertIn('HLT_PAIRING_FILE',setup_diagnostic('MALFORMED:PAIRING_FILE'))
+        self.assertIn('HLT_V2_PEER_NOT_READY',setup_diagnostic('UNAUTHORIZED:REMOTE_GRANT'))
+        self.assertIn('HLT_V2_CONTRACT_REVIEW',setup_diagnostic('PROFILE_MISMATCH:CONTROL_SETUP_REVIEW'))
+        self.assertEqual(setup_diagnostic('UNAUTHORIZED:SECRET_CANARY'),setup_diagnostic('HLT_LOCAL_ERROR'))
 
     def test_qa01_actual_settings_geometry_and_read_only_diagnosis(self):
         import tkinter as tk

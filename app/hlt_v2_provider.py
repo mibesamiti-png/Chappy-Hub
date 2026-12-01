@@ -930,6 +930,51 @@ def reconstruct_saved_decision(state,run,ledger_rows,decision_sha256):
         answer=answer,answer_sha256=digest,already_committed=claim["answer"] is not None)
 
 
+
+def saved_provider_checkpoint(state,run,ledger_rows):
+    """Conservative local evidence only; never a child grant or wire schema.
+
+    Require every historical provider attempt to have an independently
+    reconstructed decision and exact settled accounting. A pending decision
+    can be examined separately; this aggregate refuses unresolved effects.
+    """
+    ticks,decisions=_saved_journals(state,run)
+    need(all(t["result"] is not None for t in ticks),"RCV_PENDING_MUTATION")
+    assessment=recovery_assessment(state,run,ledger_rows,decisions)
+    items=assessment["reservations"]
+    need(assessment["attempt_count_matches"] and assessment["unbound_decisions"]==0
+         and len(items)==len(decisions),"RCV_ACCOUNTING_LINEAGE")
+    need(all(x["usage_reconciled"] and x["decision_committed"]
+             and x["validation"]=="VALIDATED" for x in items),
+         "RCV_PROVIDER_CHECKPOINT_HOLD")
+    by_decision={x["decision_sha256"]:x for x in items}
+    ordered=[];total_input=0;total_output=0
+    for claim in decisions:
+        candidate=reconstruct_saved_decision(state,run,ledger_rows,claim["request_sha256"])
+        item=by_decision[claim["request_sha256"]]
+        row=state[ROOT][item["reservation_id"]]
+        total_input+=row["actual_input"];total_output+=row["actual_output"]
+        ordered.append(dict(reservation_id=item["reservation_id"],
+            decision_sha256=claim["request_sha256"],
+            answer_sha256=candidate["answer_sha256"],
+            provider_request_sha256=row["request_sha256"],
+            response_sha256=candidate["response_sha256"],
+            ledger_id=row["ledger_id"],input_tokens=row["actual_input"],
+            output_tokens=row["actual_output"]))
+    need(_int(run.get("requests")) and run["requests"]==len(ordered)
+         and _int(run.get("input_tokens")) and run["input_tokens"]==total_input
+         and _int(run.get("output_tokens")) and run["output_tokens"]==total_output
+         and _int(run.get("usage_missing")) and run["usage_missing"]==0,
+         "RCV_PROVIDER_TOTAL_MISMATCH")
+    evidence=dict(run_id=run["id"],prefix=saved_common_prefix(state,run),
+        attempts=ordered,input_tokens=total_input,output_tokens=total_output)
+    return dict(classification="LOCAL_ONLY_PROVIDER_CHECKPOINT",
+        authority="NOT_ESTABLISHED",automatic_retry=False,requests=len(ordered),
+        input_tokens=total_input,output_tokens=total_output,
+        evidence_sha256=hashlib.sha256(b"RCV01-LOCAL-PROVIDER-EVIDENCE-V1\x00"+
+            codec.canonical(evidence)).hexdigest())
+
+
 def validate_decision_response(request,runtime,response):
     """Persist the outcome of every settled response validation, including
     malformed or oversized text. No repair, truncation, retry or Lab egress.

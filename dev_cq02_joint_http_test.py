@@ -228,6 +228,24 @@ class JointHTTP(unittest.TestCase):
                     self.assertEqual(candidate["answer_sha256"],claim["answer_sha256"])
                     self.assertTrue(candidate["already_committed"])
                     self.assertFalse(candidate["automatic_retry"])
+
+                checkpoint=provider.saved_provider_checkpoint(before_view,saved,rows)
+                self.assertEqual(checkpoint["requests"],8)
+                self.assertEqual(checkpoint["input_tokens"]+checkpoint["output_tokens"],200)
+                self.assertEqual(checkpoint["authority"],"NOT_ESTABLISHED")
+                self.assertEqual(provider.saved_provider_checkpoint(before_view,saved,rows),
+                    checkpoint)
+                bad_rows=copy.deepcopy(rows)
+                # Use the actual linked reservation, not an unrelated ledger row.
+                first=next(v for v in before_view[provider.ROOT].values() if v["run_id"]==rid)
+                bad_rows[first["ledger_id"]].update(state="unknown",usage=None)
+                with self.assertRaisesRegex(provider.BudgetError,"RCV_PROVIDER_CHECKPOINT_HOLD"):
+                    provider.saved_provider_checkpoint(before_view,saved,bad_rows)
+                bad_totals=copy.deepcopy(before_view)
+                bad_totals["runs"][rid]["input_tokens"]+=1
+                with self.assertRaisesRegex(provider.BudgetError,"RCV_PROVIDER_TOTAL_MISMATCH"):
+                    provider.saved_provider_checkpoint(bad_totals,bad_totals["runs"][rid],rows)
+                print("RCV01_PROVIDER_CHECKPOINT PASS eight decisions 200 tokens unknown and totals refused",flush=True)
                 # Artificial historical snapshot at the last decision
                 # boundary, after response/usage but before decision commit.
                 partial=copy.deepcopy(before_view)

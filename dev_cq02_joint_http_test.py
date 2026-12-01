@@ -95,6 +95,99 @@ class JointHTTP(unittest.TestCase):
             reopened.change(lambda d:d[hub.FIXTURE_CLAIMS][e["parent_use_sha256"]].update(state="CLEARED"))
             with self.assertRaisesRegex(provider.BudgetError,"RCV_FIXTURE_CLAIMS"):
                 hub.fixture_claim(reopened,e,child,**claim_args)
+
+        # Shared disposable database only: independent Python processes, each
+        # using its own codec and SQLite transaction. Never a product DB.
+        import sqlite3,subprocess
+        worker=r'''
+import json,os,sqlite3,sys
+from pathlib import Path
+from app import hlt_v2_rcv_manifest as hub
+from app.hlt_v2_provider import BudgetError
+sys.path.insert(0,str(Path(os.environ["CHAPPY_HLT_LAB"])/"operations"))
+import runner_rcv01_manifest as lab
+path,role,mode=sys.argv[1:]
+e,c,args=json.load(sys.stdin)
+db=sqlite3.connect(path,timeout=15,isolation_level=None)
+db.execute("PRAGMA synchronous=FULL")
+def transact(action):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        rows={k:json.loads(v) for k,v in db.execute("SELECT parent,raw FROM claims")}
+        record=action(rows)
+        db.execute("INSERT INTO claims VALUES (?,?)",
+            (record["parent_use_sha256"],hub.codec.canonical(record)))
+        if mode=="before_commit":os._exit(71)
+        db.commit()
+        if mode=="after_commit":os._exit(72)
+        return record
+    except BaseException:
+        db.rollback()
+        raise
+class FixtureStore:
+    def change(self,action):
+        def apply(rows):
+            result=action({hub.FIXTURE_CLAIMS:rows})
+            return {k:v for k,v in result.items() if k!="authority"}
+        return transact(apply)
+try:
+    if role=="hub":record=hub.fixture_claim(FixtureStore(),e,c,**args)
+    else:record=transact(lambda rows:lab.fixture_claim_record(rows,e,c,**args))
+    print(json.dumps(record))
+except (ValueError,BudgetError) as exc:
+    if "PARENT_CONSUMED" not in str(exc):raise
+    print("PARENT_CONSUMED")
+finally:
+    db.close()
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def database(name):
+                path=root/name
+                with sqlite3.connect(path) as db:
+                    db.execute("CREATE TABLE claims(parent TEXT PRIMARY KEY,raw BLOB NOT NULL)")
+                return path
+            def start(path,role,c,mode="normal"):
+                proc=subprocess.Popen([sys.executable,"-c",worker,str(path),role,mode],
+                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                    text=True,encoding="utf-8")
+                return proc,json.dumps([e,c,claim_args])
+            def finish(pair):
+                proc,data=pair
+                try:
+                    out,err=proc.communicate(data,timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill();proc.communicate();raise
+                return proc.returncode,out.strip(),err
+            def read(path):
+                with sqlite3.connect(path) as db:
+                    return db.execute("SELECT raw FROM claims").fetchall()
+            competing=dict(child,session_id="9"*32)
+            path=database("race.sqlite3")
+            first=start(path,"hub",child)
+            second=start(path,"lab",competing)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes=list(pool.map(finish,[first,second]))
+            self.assertEqual([x[0] for x in outcomes],[0,0],outcomes)
+            self.assertEqual(sum(x[1]=="PARENT_CONSUMED" for x in outcomes),1,outcomes)
+            self.assertEqual(len(read(path)),1)
+            saved_record=json.loads(read(path)[0][0])
+            expected_records=[lab.fixture_claim_record({},e,c,**claim_args)
+                              for c in (child,competing)]
+            self.assertIn(saved_record,expected_records)
+            for role in ("hub","lab"):
+                path=database(role+"-crash.sqlite3")
+                self.assertEqual(finish(start(path,role,child,"before_commit"))[0],71)
+                self.assertEqual(read(path),[])
+                other="lab" if role=="hub" else "hub"
+                self.assertEqual(finish(start(path,other,competing,"after_commit"))[0],72)
+                self.assertEqual(len(read(path)),1)
+                before=read(path)
+                for r,c in ((role,child),(other,competing)):
+                    outcome=finish(start(path,r,c))
+                    self.assertEqual(outcome[:2],(0,"PARENT_CONSUMED"),outcome)
+                self.assertEqual(read(path),before)
+            print("RCV01_CROSS_PROCESS_HOLD PASS independent processes precommit exit rollback postcommit exit hold",flush=True)
         print("RCV01_FIXTURE_CLAIM PASS competing threads reopen lost acknowledgement corruption hold",flush=True)
         print("RCV01_MANIFEST_MATCH PASS synthetic canonical evidence and child candidate no authority",flush=True)
 

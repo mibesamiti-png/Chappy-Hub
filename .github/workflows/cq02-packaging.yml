@@ -1,7 +1,7 @@
 name: CQ02 integrated distribution compatibility
 on:
   push:
-    branches: ['chappy-work/communication-audit-20261130']
+    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202']
     paths:
       - 'scripts/bundle_hlt.py'
       - 'app/integrated_ui.py'

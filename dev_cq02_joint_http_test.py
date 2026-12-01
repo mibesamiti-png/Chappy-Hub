@@ -185,7 +185,8 @@ class JointHTTP(unittest.TestCase):
                 # Verify actual persisted v2 journals, not mocked evidence.
                 from app.hlt_desktop import DesktopLink
                 owner_view=NS(store=hs,scheduler=scheduler,ledger=ledger,ledger_lock=ledger_lock,
-                    hlt_v2_saved_journals=provider._saved_journals)
+                    hlt_v2_saved_journals=provider._saved_journals,
+                    hlt_v2_recovery_assessment=provider.recovery_assessment)
                 view=DesktopLink(owner_view,legacy)
                 sid='v2:'+p.session_id
                 before_view=hs.read()
@@ -194,6 +195,12 @@ class JointHTTP(unittest.TestCase):
                 self.assertEqual(ev['decisions_committed'],8)
                 self.assertTrue(ev['provider_usage']['runtime_ledger_reconciled'])
                 self.assertEqual(ev['stop']['state'],'STOPPED')
+                self.assertEqual(len(ev['recovery']['reservations']),8)
+                self.assertTrue(ev['recovery']['attempt_count_matches'])
+                self.assertEqual(ev['recovery']['unbound_decisions'],0)
+                self.assertFalse(ev['recovery']['automatic_retry'])
+                self.assertTrue(all(x['diagnosis']=='REUSE_COMMITTED_DECISION_CANDIDATE'
+                    for x in ev['recovery']['reservations']))
                 self.assertEqual(hs.read(),before_view)
                 import copy
                 bad=copy.deepcopy(before_view)

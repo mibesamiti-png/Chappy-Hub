@@ -320,6 +320,19 @@ class G3Tests(unittest.TestCase):
                     "before_send","during_send","before_settlement") else 0)
                 self.assertEqual(run["input_tokens"],10 if case in ("before_ledger","complete") else 0)
                 self.assertEqual(run["requests"],1)
+                view=g3.recovery_assessment(saved,run,ledger._rows()[1])
+                self.assertFalse(view["automatic_retry"])
+                self.assertTrue(view["attempt_count_matches"])
+                item=view["reservations"][0]
+                self.assertEqual(item["diagnosis"],dict(before_send="REVIEW_PROVEN_PRE_DISPATCH",
+                    during_send="HOLD_DELIVERY_UNKNOWN",before_settlement="REVIEW_SAVED_RESPONSE_AND_ACCOUNTING",
+                    before_ledger="REVIEW_SAVED_RESPONSE_AND_ACCOUNTING",complete="REVIEW_SAVED_RESPONSE")[case])
+                self.assertEqual(item["usage_reconciled"],case=="complete")
+                if case=="complete":
+                    bad=copy.deepcopy(saved)
+                    bad[g3.ROOT][run["strict_reservation_id"]]["recovery"]["response"]["output"]=["changed"]
+                    with self.assertRaisesRegex(g3.BudgetError,"RECOVERY_RESPONSE_CHANGED"):
+                        g3.recovery_assessment(bad,bad["runs"][rt.id],ledger._rows()[1])
                 self.assertEqual(Store(FileFixtureVault(path)).read(),saved)
         self.assertEqual(g3.recovery_response({"output":["x"*(129*1024)]})["capture"],"DIGEST_ONLY")
 

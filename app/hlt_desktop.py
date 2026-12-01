@@ -387,6 +387,9 @@ class DesktopLink:
             and run.get('project')==intent.get('project'),'HLT_EVIDENCE_BINDING')
         ticks,decisions=self.o.hlt_v2_saved_journals(state,run)
         stop=state.get('hlt_v2_stop_observations',{}).get(key,{})
+        ledger=self.evidence_ledger()
+        assess=getattr(self.o,'hlt_v2_recovery_assessment',None)
+        recovery=assess(state,run,ledger,decisions) if assess else None
         # Snapshot is read-only historical local verification, not a new
         # independent signature or immutable final evidence capture.
         return dict(classification='LOCAL_ONLY_VERIFIED_PROJECTION',
@@ -399,7 +402,7 @@ class DesktopLink:
             ticks=[{k:t.get(k) for k in ('seq','request_sha256','result','result_sha256')} for t in ticks],
             decisions=[{k:x.get(k) for k in ('cycle','stage','request_sha256','answer','answer_sha256')} for x in decisions],
             stop={k:stop.get(k) for k in ('state','reason','at')},
-            provider_usage=session_usage(run,self.evidence_ledger()),lab_db_save='UNVERIFIED')
+            provider_usage=session_usage(run,ledger),recovery=recovery,lab_db_save='UNVERIFIED')
 
     def evidence_source(self,state,sid):
         """Single Store snapshot; local only, deliberately excludes credentials/config."""

@@ -309,6 +309,110 @@ def recovery_response(response):
     return out
 
 
+def recovery_assessment(state,run,ledger_rows,decisions=()):
+    """Read-only diagnosis, never an execution/retry grant.
+    The caller must validate the historical journal binding separately.
+    Missing markers on old trials are not proof of no dispatch.
+    """
+    need(state.get("runs",{}).get(run.get("id"))==run,"RECOVERY_BINDING")
+    rows=state.get(ROOT,{})
+    need(type(rows) is dict and type(ledger_rows) is dict,"RECOVERY_ROWS")
+    attempts=run.get("hlt_provider_attempts",[])
+    need(type(attempts) is list and all(type(a) is dict for a in attempts),"RECOVERY_ATTEMPTS")
+    items=[];linked=set();seen=set()
+    for rid,row in rows.items():
+        if type(row) is not dict or row.get("run_id")!=run.get("id"):continue
+        decision=row.get("decision_sha256")
+        need(_hex(run.get("id"),32) and _hex(decision)
+             and rid==hashlib.sha256((run["id"]+":"+decision).encode("ascii")).hexdigest()
+             and _hex(row.get("request_sha256")) and row.get("project")==run.get("project")
+             and row.get("state") in ("PENDING","SETTLED","UNKNOWN","BOUND_VIOLATION"),
+             "RECOVERY_RESERVATION")
+        need(decision not in seen,"RECOVERY_DUPLICATE");seen.add(decision)
+        a=[x for x in attempts if x.get("reservation_id")==rid]
+        lid=row.get("ledger_id")
+        if lid is None:
+            need(not a,"RECOVERY_LEDGER_BINDING")
+            ledger={}
+        else:
+            need(_hex(lid,32) and lid not in linked and len(a)==1
+                 and all(a[0].get(k)==row.get(k) for k in
+                         ("ledger_id","provider","model","request_sha256")),
+                 "RECOVERY_LEDGER_BINDING")
+            linked.add(lid)
+            ledger=ledger_rows.get(lid,{})
+            need(type(ledger) is dict,"RECOVERY_LEDGER_BINDING")
+            if ledger:
+                need(all(ledger.get(k)==row.get(k) for k in ("provider","model")),
+                     "RECOVERY_LEDGER_BINDING")
+        matches=[d for d in decisions if d.get("request_sha256")==decision]
+        need(len(matches)<=1,"RECOVERY_DECISION_BINDING")
+        committed=bool(matches and matches[0].get("answer") is not None)
+        marker=row.get("recovery")
+        phase="LEGACY_UNKNOWN";capture="UNAVAILABLE";validation=None
+        if marker is not None:
+            need(type(marker) is dict and marker.get("schema")==1
+                 and marker.get("phase") in ("PREPARED","DISPATCH_INTENT","RESPONSE_CAPTURED",
+                      "ACCOUNTING_RECORDED","LEDGER_RECORDED"),"RECOVERY_PHASE")
+            phase=marker["phase"];capture=marker.get("capture","UNAVAILABLE")
+            validation=marker.get("validation")
+            need(capture in ("UNAVAILABLE","DIGEST_ONLY","RETAINED")
+                 and validation in (None,"VALIDATED","REJECTED"),"RECOVERY_CAPTURE")
+            if phase in ("PREPARED","DISPATCH_INTENT"):
+                need(set(marker)=={"schema","phase"} and not committed
+                     and row["state"] in ("PENDING","UNKNOWN"),"RECOVERY_PHASE")
+            else:
+                if capture=="RETAINED":
+                    check=recovery_response(marker.get("response"))
+                    need(check.get("capture")=="RETAINED" and
+                         all(check.get(k)==marker.get(k) for k in
+                             ("response","response_sha256","response_bytes")),"RECOVERY_RESPONSE_CHANGED")
+                elif capture=="DIGEST_ONLY":
+                    need(_hex(marker.get("response_sha256")) and
+                         _int(marker.get("response_bytes"),128*1024+1)
+                         and "response" not in marker,"RECOVERY_CAPTURE")
+                else:need("response" not in marker,"RECOVERY_CAPTURE")
+                if phase in ("ACCOUNTING_RECORDED","LEDGER_RECORDED"):
+                    need(marker.get("settlement")==row["state"],"RECOVERY_SETTLEMENT")
+                if validation is not None:
+                    need(phase=="LEDGER_RECORDED" and len(a)==1 and
+                         a[0].get("response_validation")==validation and
+                         row["state"]=="SETTLED","RECOVERY_VALIDATION")
+                if committed:
+                    need(phase=="LEDGER_RECORDED" and validation=="VALIDATED",
+                         "RECOVERY_DECISION_BINDING")
+        usage=ledger.get("usage")
+        accounted=(row["state"]=="SETTLED" and ledger.get("state")=="reported"
+            and type(usage) is dict and _int(row.get("actual_input"))
+            and _int(row.get("actual_output"))
+            and usage.get("input_tokens")==row["actual_input"]
+            and usage.get("output_tokens")==row["actual_output"])
+        if committed and accounted:
+            action="REUSE_COMMITTED_DECISION_CANDIDATE"
+        elif committed:
+            action="HOLD_ACCOUNTING_REVIEW"
+        elif phase=="PREPARED":
+            action="REVIEW_PROVEN_PRE_DISPATCH"
+        elif phase=="DISPATCH_INTENT" or phase=="LEGACY_UNKNOWN":
+            action="HOLD_DELIVERY_UNKNOWN"
+        elif validation=="REJECTED":
+            action="HOLD_REJECTED_RESPONSE"
+        elif capture=="RETAINED":
+            action="REVIEW_SAVED_RESPONSE" if accounted else "REVIEW_SAVED_RESPONSE_AND_ACCOUNTING"
+        else:
+            action="HOLD_RESPONSE_UNAVAILABLE"
+        items.append(dict(reservation_id=rid,decision_sha256=decision,phase=phase,
+            capture=capture,validation=validation,accounting=row["state"],
+            ledger_state=ledger.get("state","UNAVAILABLE"),usage_reconciled=accounted,
+            decision_committed=committed,diagnosis=action))
+    # Include unlinked attempts and claims, rather than silently omitting them.
+    need(all(x.get("ledger_id") in linked for x in attempts),"RECOVERY_ATTEMPT_UNLINKED")
+    return dict(classification="LOCAL_ONLY_DIAGNOSTIC",authority="NOT_ESTABLISHED",
+        automatic_retry=False,attempt_count_matches=run.get("requests")==len(items),
+        unbound_decisions=sum(d.get("request_sha256") not in seen for d in decisions),
+        reservations=items)
+
+
 @strict_provider_egress()
 def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
                             decision_sha256,request_body,authorized,send,

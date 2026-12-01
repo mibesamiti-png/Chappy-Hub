@@ -1,7 +1,7 @@
 name: CQ02 G4 joint HTTP fixture
 on:
   push:
-    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202']
+    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202', 'chappy-work/cq02-ux-recovery-20261202']
     paths:
       - 'dev_cq02_joint_http_test.py'
       - '.github/workflows/cq02-joint-http.yml'
@@ -11,6 +11,7 @@ permissions:
 jobs:
   joint:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -23,12 +24,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: 'bf20b5584a9be90604d3a72a57c2c0a71b90f429'
+          ref: 'd96d5f9ec6d5e58540b4557dc5afae57c9fdffaf'
           path: .cq-lab
           persist-credentials: false
-      - name: Verify frozen Lab distribution manifest and exact six Git blobs
+      - name: Verify pinned unpublished Lab recovery candidate and exact six Git blobs
         run: |
-          python -c "import hashlib,json,subprocess; from pathlib import Path; root=Path('.cq-lab'); blob=lambda n:subprocess.check_output(['git','-C',str(root),'show','HEAD:'+n]); m=json.loads(blob('operations/runner_release.json')); assert m['version']=='0.8.62' and m['scope']=='SYNTHETIC_ONLY' and len(m['files'])==6; assert all(hashlib.sha256(blob('operations/runner_dist/'+n)).hexdigest()==h for n,h in m['files'].items()); print('CQ02_LAB_RELEASE_PIN PASS',m['version'],len(m['files']))"
+          python -c "import hashlib,json,subprocess; from pathlib import Path; root=Path('.cq-lab'); blob=lambda n:subprocess.check_output(['git','-C',str(root),'show','HEAD:'+n]); m=json.loads(blob('operations/runner_release.json')); assert m['version']=='0.8.63' and m['scope']=='SYNTHETIC_ONLY' and len(m['files'])==6; assert all(hashlib.sha256(blob('operations/runner_dist/'+n)).hexdigest()==h for n,h in m['files'].items()); print('CQ02_LAB_RELEASE_PIN PASS',m['version'],len(m['files']))"
       - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
       - name: Two-cycle independent dispatcher and durable journal
         env:

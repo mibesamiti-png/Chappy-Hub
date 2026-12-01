@@ -100,7 +100,12 @@ SETUP_REASONS={
     'HLT_DEEPSEEK_AUTH':'DeepSeekの保存済み認証を確認してください。',
     'HLT_DEEPSEEK_MODEL':'DeepSeekモデルを選択してください。',
     'HLT_PROVIDER_IDENTITY':'認証が変化しました。選択内容を再確認してください。',
-    'HLT_PAIRING_FILE':'Labで保存した正しい hlt_pairing.dpapi を選択してください。',
+    'HLT_PAIRING_FILE':'Labの「接続ファイル場所コピー」で取得した v2 または v1 の暗号化ファイルを選択してください。',
+    'HLT_V2_CONTROL_REQUIRED':'保存済み通信契約を確認してください。別の接続情報には切り替えません。',
+    'HLT_V2_PEER_NOT_READY':'Lab側の「Hub連携 v2」で実行同意を確認し、実行準備を再確認してください。',
+    'HLT_V2_CONTRACT_REVIEW':'選択した接続の契約・取消・保存状態を確認してください。自動再作成なし。',
+    'HLT_V2_BUNDLE_PARTIAL_MODULES':'内蔵通信モジュールの読込状態を確認してください。実行許可なし。',
+    'HLT_V2_BUNDLE_MODULE_CONFLICT':'内蔵通信モジュールの版不一致。実行許可なし。',
     'HLT_PAIRING_UNREADABLE':'接続情報を復号できません。同じPC・ユーザーのLab設定を確認してください。',
     'HLT_PAIRING_RECORD':'接続情報の形式を確認してください。',
     'HLT_SETUP_ALREADY_BOUND':'既存の接続設定・許可・保存上限を確認してください。',
@@ -118,6 +123,18 @@ SETUP_REASONS={
 def setup_diagnostic(error):
     # Strict allowlist. Never echo exception text, paths, credentials or peer payloads.
     code=str(error).split(':',1)[0]
+    # Translate only exact known protocol codes, never arbitrary peer text.
+    mapping={
+        'MALFORMED:PAIRING_FILE':'HLT_PAIRING_FILE',
+        'MALFORMED:PAIRING_UNREADABLE':'HLT_PAIRING_UNREADABLE',
+        'PROFILE_MISMATCH:SESSION_ALREADY_BOUND':'HLT_V2_CONTRACT_REVIEW',
+        'PROFILE_MISMATCH:CONTROL_SETUP_REVIEW':'HLT_V2_CONTRACT_REVIEW',
+        'PROFILE_MISMATCH:CONTROL_PIN_CHANGED':'HLT_V2_CONTRACT_REVIEW',
+        'UNCERTAIN_COMMIT:TRANSPORT':'HLT_TRANSPORT_UNCERTAIN',
+        'UNCERTAIN_COMMIT:HTTP':'HLT_HTTP',
+        'UNCERTAIN_COMMIT:HTTP_LENGTH':'HLT_HTTP_LENGTH',
+        'UNAUTHORIZED:REMOTE_GRANT':'HLT_V2_PEER_NOT_READY'}
+    code=mapping.get(str(error),code)
     if code not in SETUP_REASONS:code='HLT_LOCAL_ERROR'
     return code+' / '+SETUP_REASONS[code]
 
@@ -738,7 +755,8 @@ class DesktopLink:
         chooser=ttk.Combobox(d,values=[state['projects'][p].get('name',p) for p in ids],state='readonly')
         chooser.pack(fill='x',padx=8)
         if ids:chooser.current(0)
-        summary=tk.StringVar(value='初回設定: 接続情報の選択とAI送信の明示承認。')
+        selected_v2={}
+        summary=tk.StringVar(value='Labで「接続ファイル場所コピー」→ v2接続を選択。契約と実行同意は別です。')
         status=ttk.Label(d,textvariable=summary,wraplength=600,justify='left',padding=6)
         status.pack(fill='x')
         tabs=ttk.Notebook(d);tabs.pack(fill='both',expand=True,padx=6,pady=4)
@@ -785,7 +803,13 @@ class DesktopLink:
                     lines+=['実行許可・AI送信・予算方針の変更は行いません。']
                 render(prep_text,'\n'.join(lines))
             except Exception:render(prep_text,setup_diagnostic('HLT_LOCAL_ERROR'))
-        chooser.bind('<<ComboboxSelected>>',lambda _:diagnose())
+        def project_changed(_):
+            self.cancel_setup()
+            selected_v2.clear()
+            button.configure(state='normal',text='接続ファイルを選択')
+            summary.set('対象を変更しました。接続ファイルを選択してください。')
+            diagnose()
+        chooser.bind('<<ComboboxSelected>>',project_changed)
         def resized(event):
             if event.widget==d:
                 for widget in (current,status):widget.configure(wraplength=max(100,event.width-20))
@@ -800,15 +824,23 @@ class DesktopLink:
             h.require(isinstance(root,str) and bool(root),'HLT_PROJECT_MISSING')
             generation=self.begin_setup()
             try:
-                filename=filedialog.askopenfilename(parent=d,title='Lab側で保存した暗号化接続情報',
-                    filetypes=[('既存通信 v1','hlt_pairing.dpapi'),('新通信 v2','hlt_v2_pairing.dpapi')])
+                resume=bool(selected_v2)
+                expected_contract=None
+                if resume:
+                    h.require(selected_v2['project']==project and selected_v2['root']==root,'HLT_SETUP_STALE')
+                    filename=selected_v2['filename']
+                    expected_contract=selected_v2['contract']
+                else:
+                    filename=filedialog.askopenfilename(parent=d,title='Labの「接続ファイル場所コピー」で取得したパスを貼り付け',
+                        filetypes=[('新通信 v2','hlt_v2_pairing.dpapi'),('既存通信 v1','hlt_pairing.dpapi')])
                 if not filename or not self.setup_current(generation):
                     self.finish_setup(generation);summary.set('接続ファイル選択を取消しました。');return
                 if Path(filename).name=='hlt_v2_pairing.dpapi':
                     # Control-plane setup is explicitly approved, independent
                     # of AI model configuration and execution authority.
-                    exchange,mode=o.hlt_v2_prepare_control(filename,project)
-                    if not messagebox.askyesno('v2 通信契約の確認',
+                    exchange,mode=o.hlt_v2_prepare_control(filename,project,
+                        expected_contract=expected_contract)
+                    if not resume and not messagebox.askyesno('v2 通信契約の確認',
                             '対象プロジェクトとの通信契約だけを認証・保存します。AI送信・研究実行・新規実行許可は行いません。続行しますか？',parent=d):
                         self.finish_setup(generation);summary.set('通信契約の確認を取消しました。');return
                     h.require(self.setup_current(generation) and d.winfo_exists()
@@ -819,8 +851,13 @@ class DesktopLink:
                     h.require(current(),'HLT_BUSY')
                     response=queue.Queue()
                     def check_control():
-                        try:response.put(exchange(approved=True,allowed=current))
-                        except Exception:response.put(None)
+                        try:
+                            result=exchange(approved=True,allowed=current)
+                            if resume:
+                                check_peer=o.hlt_v2_prepare_peer_check(filename,project,expected_contract)
+                                check_peer(allowed=current)
+                            response.put(result)
+                        except Exception as exc:response.put(setup_diagnostic(exc))
                     self.setup_worker=threading.Thread(target=check_control,daemon=True)
                     self.setup_worker.start()
                     button.configure(state='disabled')
@@ -836,17 +873,27 @@ class DesktopLink:
                             d.after(100,control_ready);return
                         if type(result) is not dict or result.get('state')!='CONTROL_CONFIRMED':
                             self.finish_setup(generation);button.configure(state='normal')
-                            summary.set('v2 契約状態を要確認。自動再試行・旧版への切替なし。実行許可なし。');return
-                        summary.set('v2 契約認証完了。まだAI実行許可はありません。')
+                            summary.set(result if isinstance(result,str) else 'v2 契約状態を要確認。実行許可なし。')
+                            return
+                        if not resume:
+                            selected_v2.update(filename=filename,project=project,root=root,
+                                contract=result['contract_sha256'])
+                            self.finish_setup(generation);button.configure(state='normal',text='実行準備を確認')
+                            summary.set('v2 契約認証完了。Lab側で実行同意を承認し、ここで「実行準備を確認」を押してください。ファイル再選択不要。')
+                            diagnose();return
+                        summary.set('v2 契約・Lab実行許可を確認。AI実行はまだ未承認。')
                         try:
                             h.require(self.setup_current(generation) and 0<=chooser.current()<len(ids)
                                 and ids[chooser.current()]==project,'HLT_SETUP_STALE')
-                            h.require(bool(o.catalog) and 0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL')
+                            h.require(bool(o.catalog),'HLT_GPT_CATALOG')
+                            h.require(0<=o.model.current()<len(o.catalog),'HLT_GPT_MODEL')
+                            h.require(bool(o.deepseek_key),'HLT_DEEPSEEK_AUTH')
                             gm=o.catalog[o.model.current()]['slug']
                             dm=o.dsmodel.get() or o.book.chats.get(o.cid,{}).get('settings',{}).get('dsmodel','')
                             roles={stage:dict(provider='DeepSeek',model=dm) if stage in ('CRITIQUE','REASSESS')
                                 else dict(provider='GPT',model=gm) for stage in h.STAGES}
-                            launch=o.hlt_v2_prepare_reported_run(filename,project,roles)
+                            launch=o.hlt_v2_prepare_reported_run(filename,project,roles,
+                                expected_contract=expected_contract)
                             msg=('対象: '+state['projects'][project].get('name',project)+
                                 '\nGPT: '+gm+' / DeepSeek: '+dm+
                                 '\n固定人工課題のみ。過去の会話・私有成果・市場・2026データ・実売買は対象外。'+
@@ -867,20 +914,24 @@ class DesktopLink:
                             cancel=self.begin_v2_start(generation)
                             started=queue.Queue()
                             def run_host():
-                                try:started.put(launch(approved=True,allowed=lambda:not cancel.is_set() and not self.closing))
-                                except Exception:started.put(None)
+                                try:started.put((True,launch(approved=True,allowed=lambda:not cancel.is_set() and not self.closing)))
+                                except Exception as exc:started.put((False,setup_diagnostic(exc)))
                             self.setup_worker=threading.Thread(target=run_host,daemon=True)
                             self.setup_worker.start()
                             summary.set('有限実行の準備中…')
                             def launch_ready():
                                 if not d.winfo_exists():return
-                                try:rid=started.get_nowait()
+                                try:ok,rid=started.get_nowait()
                                 except queue.Empty:d.after(100,launch_ready);return
                                 self.finish_v2_start(generation,cancel)
-                                button.configure(state='normal')
+                                success=ok and isinstance(rid,str) and bool(rid) and not cancel.is_set()
+                                if success:
+                                    selected_v2.clear()
+                                    button.configure(state='normal',text='接続ファイルを選択')
+                                else:button.configure(state='normal')
                                 summary.set('有限実行を開始しました。途中の個別操作は不要です。'
-                                    if rid and not cancel.is_set()
-                                    else '開始不可または停止。保存履歴を確認してください。自動再試行なし。')
+                                    if success else (rid if not ok
+                                    else '開始不可または停止。保存履歴を確認してください。自動再試行なし。'))
                             d.after(100,launch_ready)
                         except Exception as exc:
                             self.cancel_setup();button.configure(state='normal')
@@ -967,7 +1018,7 @@ class DesktopLink:
         def close_settings():
             self.cancel_setup()
             d.destroy()
-        button=ttk.Button(footer,text='初回接続を設定',command=setup_safe)
+        button=ttk.Button(footer,text='接続ファイルを選択',command=setup_safe)
         controls=(button,ttk.Button(footer,text='連携を停止・許可取消',command=lambda:o.safe(self.stop_all)),
             ttk.Button(footer,text='保存済み証拠',command=lambda:o.safe(self.evidence_window)),
             ttk.Button(footer,text='接続準備を確認',command=diagnose),

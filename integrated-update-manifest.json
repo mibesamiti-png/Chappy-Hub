@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "92be706a79486d1c32fc8d2c6d924463f896c5a9",
-  "revision": 36,
-  "notes": "CQ02: v2 fixed synthetic communication; explicit finite reported-token stop consent, exact usage settlement, signed peer deadline, and GUI connection. No automatic AI execution. Lab v0.8.62 required for v2; legacy v1 retained.",
+  "commit": "868920d2f0185364eb7aaeccb8d7e512c5e56f03",
+  "revision": 37,
+  "notes": "CQ02 UX recovery: guided v2 connection, one pairing selection per setup, independent execution approval, actionable diagnostics. Trading Lab v0.8.63 required for canceled-trial recovery. Prior trial history preserved; no automatic AI execution.",
   "files": {
-    "app/integrated_ui.py": "2480808669560f8ecb909a0d2e0fb548294f87a4817e8f4e17eb952c40549b43",
+    "app/integrated_ui.py": "cfd0251e7f698887ddf2a8de3cb927582c523b6affa381932c1dd1ed53757eb6",
     "app/deepseek_provider.py": "4f99f948aef83a6ce5b6c1d5744f757c562e33526148b38281a95488f3ef5471",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",

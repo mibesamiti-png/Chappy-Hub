@@ -4,8 +4,8 @@ No listener, network, grant, provider or released GUI wiring. A trusted host
 must verify the bilateral durable pin and current grant, and supply exactly
 one transport call. The journal is separate from v1 and never replays ticks.
 """
-import hashlib
-import hmac
+import http.client
+import re
 import threading
 import time
 import uuid
@@ -142,6 +142,29 @@ class Journal:
         def tx(s):
             self._row(s)["stop_latched"]=True
         self.store.change(tx)
+
+
+def loopback_post(port,raw):
+    """One direct loopback exchange on the distinct v2 endpoint, no retry."""
+    require(legacy.integer(port,1,65535) and type(raw) is bytes
+            and 0<len(raw)<=codec.FRAME_BYTES,"MALFORMED","TRANSPORT")
+    conn=http.client.HTTPConnection("127.0.0.1",port,timeout=10)
+    try:
+        conn.request("POST","/hlt/v2/rpc",body=raw,
+                     headers={"Content-Type":"application/json","Connection":"close"})
+        reply=conn.getresponse()
+        require(reply.status==200 and reply.getheader("Content-Type")=="application/json"
+                and reply.getheader("Transfer-Encoding") is None,
+                "UNCERTAIN_COMMIT","HTTP")
+        lengths=reply.headers.get_all("Content-Length",[])
+        require(len(lengths)==1 and re.fullmatch("[0-9]{1,6}",lengths[0])
+                and 0<int(lengths[0])<=codec.FRAME_BYTES,"UNCERTAIN_COMMIT","HTTP_LENGTH")
+        data=reply.read(int(lengths[0])+1)
+        require(len(data)==int(lengths[0]),"UNCERTAIN_COMMIT","HTTP_LENGTH")
+        return data
+    except (OSError,http.client.HTTPException):
+        raise codec.CodecError("UNCERTAIN_COMMIT","TRANSPORT") from None
+    finally:conn.close()
 
 
 class Client:

@@ -49,12 +49,14 @@ def checkpoint_evidence(cp,*,common,provider_lineage_sha256,kernel_sha256,storag
          and type(common["schema"]) is int and common["schema"]==1
          and number(common["committed"],1,40)
          and _hex(common["common_prefix_sha256"])
+         and number(cp.get("committed"),1,40)
          and cp.get("committed")==common["committed"]
          and cp.get("common_prefix_sha256")==common["common_prefix_sha256"],"RCV_MANIFEST_PREFIX")
     need(_hex(provider_lineage_sha256) and _hex(kernel_sha256)
          and (storage_binding_sha256 is None or _hex(storage_binding_sha256)),"RCV_MANIFEST_EVIDENCE")
     rem=remaining(budget)
     need(number(cp.get("saved_decisions"),0,10)
+         and number(cp.get("original_mutation_limit"),1,40)
          and budget["mutations_used"]==common["committed"]
          and budget["mutations_limit"]==cp.get("original_mutation_limit")
          and budget["judgments_used"]>=cp["saved_decisions"],"RCV_MANIFEST_CUMULATIVE")
@@ -80,6 +82,15 @@ def child_authorization(e,child,*,consent_sha256,issued,expires,allowances,now,c
     b=e["budget"]; rem=remaining(b)
     need(exact(e["remaining"],COUNTS) and all(type(e["remaining"][k]) is int and
         e["remaining"][k]==rem[k] for k in COUNTS),"RCV_MANIFEST_REMAINING")
+    common=e["common"]
+    need(exact(common,("schema","committed","common_prefix_sha256"))
+        and type(common["schema"]) is int and common["schema"]==1
+        and number(common["committed"],1,40)
+        and common["committed"]==b["mutations_used"]
+        and _hex(common["common_prefix_sha256"])
+        and all(_hex(e[k]) for k in ("checkpoint_sha256","kernel_sha256","provider_lineage_sha256"))
+        and (e["storage_binding_sha256"] is None or _hex(e["storage_binding_sha256"])),
+        "RCV_MANIFEST_EVIDENCE_VALUES")
     need(_hex(consent_sha256) and number(now,1,2**63-1)
         and number(issued,b["issued"],now) and number(expires,now+1,b["expires"]),
         "RCV_MANIFEST_EXPIRED_OR_CONSENT")
@@ -89,3 +100,34 @@ def child_authorization(e,child,*,consent_sha256,issued,expires,allowances,now,c
         checkpoint_evidence_sha256=digest("RCV01-CHECKPOINT-EVIDENCE-V1",e),child=c,
         consent_sha256=consent_sha256,issued=issued,expires=expires,
         allowances=dict(allowances),authority="NOT_ESTABLISHED")
+
+# Isolated fixture registry only. Store serializes threads in one process;
+# a production cross-process/peer claim and authenticated storage binding
+# must be established separately. No runtime calls this function.
+FIXTURE_CLAIMS="rcv01_fixture_parent_claims_v1"
+
+def fixture_claim(store,evidence,child,**kwargs):
+    """Persist a non-authorizing HOLD record before any simulated effect.
+    Never clear/retry it automatically, including after an ambiguous save.
+    Only disposable offline fixture stores are supported by this candidate.
+    """
+    def tx(state):
+        rows=state.setdefault(FIXTURE_CLAIMS,{})
+        need(type(rows) is dict,"RCV_FIXTURE_CLAIMS")
+        for key,row in rows.items():
+            need(_hex(key) and exact(row,("schema","state","parent_use_sha256",
+                "child_candidate_sha256","record_sha256"))
+                and type(row["schema"]) is int and row["schema"]==1
+                and row["state"]=="HOLD_REVIEW" and row["parent_use_sha256"]==key
+                and _hex(row["child_candidate_sha256"])
+                and row["record_sha256"]==digest("RCV01-FIXTURE-CLAIM-V1",
+                    {k:v for k,v in row.items() if k!="record_sha256"}),
+                "RCV_FIXTURE_CLAIMS")
+        candidate=child_authorization(evidence,child,consumed_parent_ids=frozenset(rows),**kwargs)
+        key=candidate["parent_use_sha256"]
+        row=dict(schema=1,state="HOLD_REVIEW",parent_use_sha256=key,
+            child_candidate_sha256=digest("RCV01-CHILD-AUTHORIZATION-V1",candidate))
+        row["record_sha256"]=digest("RCV01-FIXTURE-CLAIM-V1",row)
+        rows[key]=row
+        return dict(row,authority="NOT_ESTABLISHED")
+    return store.change(tx)

@@ -56,6 +56,39 @@ class JointHTTP(unittest.TestCase):
                 lab.child_authorization(peer,dict(child,session_id="9"*32),**dict(args,**changes))
         with self.assertRaises(provider.BudgetError):
             hub.checkpoint_evidence(cp,**dict(kwargs,budget=dict(budget,unknown_liability=True)))
+        for change in (dict(checkpoint_sha256="invalid"),dict(storage_binding_sha256=True),
+                dict(common=dict(common,committed=8))):
+            with self.assertRaisesRegex(provider.BudgetError,"EVIDENCE_VALUES"):
+                hub.child_authorization(dict(e,**change),child,**args)
+            with self.assertRaisesRegex(ValueError,"EVIDENCE_VALUES"):
+                lab.child_authorization(dict(peer,**change),child,**args)
+        from concurrent.futures import ThreadPoolExecutor
+        claim_args={k:v for k,v in args.items() if k!="consumed_parent_ids"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"claims.json"
+            def compete(c):
+                try:
+                    return hub.fixture_claim(Store(FileFixtureVault(path)),e,c,**claim_args)
+                except provider.BudgetError as exc:
+                    return str(exc)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results=list(pool.map(compete,[child,dict(child,session_id="9"*32)]))
+            records=[x for x in results if type(x) is dict]
+            self.assertEqual(len(records),1)
+            self.assertEqual(records[0]["state"],"HOLD_REVIEW")
+            self.assertEqual(records[0]["authority"],"NOT_ESTABLISHED")
+            self.assertIn("RCV_MANIFEST_PARENT_CONSUMED",str(results))
+            reopened=Store(FileFixtureVault(path))
+            before=reopened.read()
+            self.assertEqual(len(before[hub.FIXTURE_CLAIMS]),1)
+            # Simulated loss of acknowledgement: no effects, no release.
+            with self.assertRaisesRegex(provider.BudgetError,"PARENT_CONSUMED"):
+                hub.fixture_claim(reopened,e,child,**claim_args)
+            self.assertEqual(reopened.read(),before)
+            reopened.change(lambda d:d[hub.FIXTURE_CLAIMS][e["parent_use_sha256"]].update(state="CLEARED"))
+            with self.assertRaisesRegex(provider.BudgetError,"RCV_FIXTURE_CLAIMS"):
+                hub.fixture_claim(reopened,e,child,**claim_args)
+        print("RCV01_FIXTURE_CLAIM PASS competing threads reopen lost acknowledgement corruption hold",flush=True)
         print("RCV01_MANIFEST_MATCH PASS synthetic canonical evidence and child candidate no authority",flush=True)
 
     def test_two_cycles_actual_dispatch_and_sqlite(self):

@@ -62,6 +62,19 @@ jobs:
           path: candidate-integrated-update-manifest.json
           if-no-files-found: error
       - run: python -m unittest -v dev_cq02_control_test dev_cq02_packaging_test dev_hlt_local_test dev_hlt_desktop_test
+      - name: Install display for actual guided Tk settings
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Required guided GUI test (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CHAPPY_QA01_TK: '1'
+        run: xvfb-run -a python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent
+      - name: Required guided GUI test (Windows)
+        if: runner.os == 'Windows'
+        env:
+          CHAPPY_QA01_TK: '1'
+        run: python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent
 
       - uses: actions/checkout@v4
         with:

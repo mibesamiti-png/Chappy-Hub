@@ -804,8 +804,9 @@ class DesktopLink:
                 render(prep_text,'\n'.join(lines))
             except Exception:render(prep_text,setup_diagnostic('HLT_LOCAL_ERROR'))
         def project_changed(_):
+            self.cancel_setup()
             selected_v2.clear()
-            button.configure(text='接続ファイルを選択')
+            button.configure(state='normal',text='接続ファイルを選択')
             summary.set('対象を変更しました。接続ファイルを選択してください。')
             diagnose()
         chooser.bind('<<ComboboxSelected>>',project_changed)
@@ -824,9 +825,11 @@ class DesktopLink:
             generation=self.begin_setup()
             try:
                 resume=bool(selected_v2)
+                expected_contract=None
                 if resume:
                     h.require(selected_v2['project']==project and selected_v2['root']==root,'HLT_SETUP_STALE')
                     filename=selected_v2['filename']
+                    expected_contract=selected_v2['contract']
                 else:
                     filename=filedialog.askopenfilename(parent=d,title='Labの「接続ファイル場所コピー」で取得したパスを貼り付け',
                         filetypes=[('新通信 v2','hlt_v2_pairing.dpapi'),('既存通信 v1','hlt_pairing.dpapi')])
@@ -836,7 +839,7 @@ class DesktopLink:
                     # Control-plane setup is explicitly approved, independent
                     # of AI model configuration and execution authority.
                     exchange,mode=o.hlt_v2_prepare_control(filename,project,
-                        expected_contract=selected_v2.get('contract') if resume else None)
+                        expected_contract=expected_contract)
                     if not resume and not messagebox.askyesno('v2 通信契約の確認',
                             '対象プロジェクトとの通信契約だけを認証・保存します。AI送信・研究実行・新規実行許可は行いません。続行しますか？',parent=d):
                         self.finish_setup(generation);summary.set('通信契約の確認を取消しました。');return
@@ -851,7 +854,7 @@ class DesktopLink:
                         try:
                             result=exchange(approved=True,allowed=current)
                             if resume:
-                                check_peer=o.hlt_v2_prepare_peer_check(filename,project,selected_v2['contract'])
+                                check_peer=o.hlt_v2_prepare_peer_check(filename,project,expected_contract)
                                 check_peer(allowed=current)
                             response.put(result)
                         except Exception as exc:response.put(setup_diagnostic(exc))
@@ -890,7 +893,7 @@ class DesktopLink:
                             roles={stage:dict(provider='DeepSeek',model=dm) if stage in ('CRITIQUE','REASSESS')
                                 else dict(provider='GPT',model=gm) for stage in h.STAGES}
                             launch=o.hlt_v2_prepare_reported_run(filename,project,roles,
-                                expected_contract=selected_v2['contract'])
+                                expected_contract=expected_contract)
                             msg=('対象: '+state['projects'][project].get('name',project)+
                                 '\nGPT: '+gm+' / DeepSeek: '+dm+
                                 '\n固定人工課題のみ。過去の会話・私有成果・市場・2026データ・実売買は対象外。'+
@@ -911,23 +914,24 @@ class DesktopLink:
                             cancel=self.begin_v2_start(generation)
                             started=queue.Queue()
                             def run_host():
-                                try:started.put(launch(approved=True,allowed=lambda:not cancel.is_set() and not self.closing))
-                                except Exception:started.put(None)
+                                try:started.put((True,launch(approved=True,allowed=lambda:not cancel.is_set() and not self.closing)))
+                                except Exception as exc:started.put((False,setup_diagnostic(exc)))
                             self.setup_worker=threading.Thread(target=run_host,daemon=True)
                             self.setup_worker.start()
                             summary.set('有限実行の準備中…')
                             def launch_ready():
                                 if not d.winfo_exists():return
-                                try:rid=started.get_nowait()
+                                try:ok,rid=started.get_nowait()
                                 except queue.Empty:d.after(100,launch_ready);return
                                 self.finish_v2_start(generation,cancel)
-                                if rid:
+                                success=ok and isinstance(rid,str) and bool(rid) and not cancel.is_set()
+                                if success:
                                     selected_v2.clear()
                                     button.configure(state='normal',text='接続ファイルを選択')
                                 else:button.configure(state='normal')
                                 summary.set('有限実行を開始しました。途中の個別操作は不要です。'
-                                    if rid and not cancel.is_set()
-                                    else '開始不可または停止。保存履歴を確認してください。自動再試行なし。')
+                                    if success else (rid if not ok
+                                    else '開始不可または停止。保存履歴を確認してください。自動再試行なし。'))
                             d.after(100,launch_ready)
                         except Exception as exc:
                             self.cancel_setup();button.configure(state='normal')

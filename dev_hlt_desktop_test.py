@@ -297,6 +297,92 @@ class DesktopIntegrationTests(unittest.TestCase):
             self.assertFalse(link.setup_current(newer))
             self.assertFalse(link.busy())
 
+    def test_v2_guided_settings_one_picker_and_independent_consent(self):
+        import tkinter as tk
+        import time
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        from app.hlt_desktop import DesktopLink
+        try:root=tk.Tk()
+        except tk.TclError:
+            if os.environ.get('CHAPPY_QA01_TK'):raise
+            self.skipTest('Tk display unavailable')
+        root.withdraw()
+        data={'projects':{'p':{'root':'fixture','name':'人工テスト'}},'runs':{}}
+        trace=[];remote_ready=False
+        owner=NS(root=root,store=NS(read=lambda:data),scheduler=NS(jobs={},updating=False),
+            busy=False,lab_open=False,catalog=[],model=NS(current=lambda:0),
+            dsmodel=NS(get=lambda:'deepseek-flash'),deepseek_key='fixture',
+            safe=lambda fn:fn())
+        link=DesktopLink(owner,h)
+        filename=str(Path.cwd()/'hlt_v2_pairing.dpapi')
+        contract='a'*64
+        def prepare(path,project,*,expected_contract=None):
+            self.assertEqual((path,project),(filename,'p'))
+            trace.append(('prepare',expected_contract))
+            def exchange(*,approved,allowed):
+                self.assertTrue(approved and allowed())
+                trace.append('contract')
+                return {'state':'CONTROL_CONFIRMED','contract_sha256':contract}
+            return exchange,'RECONNECT' if expected_contract else 'SETUP'
+        def peer(path,project,expected):
+            self.assertEqual((path,project,expected),(filename,'p',contract))
+            def check(*,allowed):
+                self.assertTrue(allowed())
+                trace.append('peer')
+                if not remote_ready:raise ValueError('UNAUTHORIZED:REMOTE_GRANT')
+                return 1000
+            return check
+        def prepare_run(path,project,roles,*,expected_contract):
+            self.assertEqual((path,project,expected_contract),(filename,'p',contract))
+            self.assertEqual(roles['PLAN']['model'],'gpt-fixture')
+            trace.append('prepare_run')
+            def launch(*,approved,allowed):
+                self.assertTrue(approved and allowed())
+                trace.append('launch')
+                return 'run-fixture'
+            return launch
+        owner.hlt_v2_prepare_control=prepare
+        owner.hlt_v2_prepare_peer_check=peer
+        owner.hlt_v2_prepare_reported_run=prepare_run
+        def settled():
+            end=time.monotonic()+5
+            while time.monotonic()<end:
+                root.update()
+                if not link.busy():return
+                time.sleep(.01)
+            self.fail('guided UI did not settle')
+        try:
+            link.settings()
+            button=link.settings_controls[0]
+            with patch('tkinter.filedialog.askopenfilename',return_value=filename) as picker, \
+                 patch('tkinter.messagebox.askyesno',return_value=True) as approve:
+                button.invoke();settled()
+                self.assertEqual(button.cget('text'),'実行準備を確認')
+                self.assertEqual(picker.call_args.kwargs['filetypes'][0][1],'hlt_v2_pairing.dpapi')
+                self.assertEqual(approve.call_count,1)
+                self.assertNotIn('prepare_run',trace)
+                button.invoke();settled()
+                self.assertEqual(approve.call_count,1)
+                self.assertNotIn('prepare_run',trace)
+                remote_ready=True
+                button.invoke();settled()
+                self.assertEqual(approve.call_count,1)
+                self.assertNotIn('prepare_run',trace)
+                owner.catalog=[{'slug':'gpt-fixture'}]
+                approve.return_value=False
+                button.invoke();settled()
+                self.assertEqual(approve.call_count,2)
+                self.assertNotIn('launch',trace)
+                approve.return_value=True
+                button.invoke();settled()
+                self.assertEqual(approve.call_count,3)
+                self.assertEqual(trace.count('launch'),1)
+                picker.assert_called_once()
+                self.assertEqual(button.cget('text'),'接続ファイルを選択')
+                self.assertEqual(trace.count('peer'),4)
+        finally:root.destroy()
+
     def test_v2_launch_cancel_and_submission_handoff(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace as NS

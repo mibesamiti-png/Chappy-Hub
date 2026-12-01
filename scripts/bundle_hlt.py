@@ -2,16 +2,19 @@
 The old updater's exact allowlist stays valid; no bootstrap migration is required.
 """
 import argparse
+import json
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
 START='# BEGIN REVIEWED HLT BUNDLE\n'
 END='# END REVIEWED HLT BUNDLE\n'
-NAMES={'local':'app/hlt_local.py','desktop':'app/hlt_desktop.py'}
+NAMES={'local':'app/hlt_local.py','desktop':'app/hlt_desktop.py',
+       'v2_codec':'app/hlt_v2_codec.py','v2_contract':'app/hlt_v2_contract.py',
+       'v2_client':'app/hlt_v2_client.py','v2_provider':'app/hlt_v2_provider.py'}
 
 def block():
     sources={name:(ROOT/path).read_text(encoding='utf-8') for name,path in NAMES.items()}
-    return START+'HLT_SOURCES = '+repr(sources)+'\n'+END
+    return START+'HLT_SOURCES = '+json.dumps(sources,ensure_ascii=False,separators=(',',':'))+'\n'+END
 
 def main():
     parser=argparse.ArgumentParser()

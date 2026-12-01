@@ -24,6 +24,40 @@ LAB=os.environ.get("CHAPPY_HLT_LAB")
 
 @unittest.skipUnless(LAB,"pinned independent Lab candidate required")
 class JointHTTP(unittest.TestCase):
+    def test_rcv01_independent_manifest_candidates(self):
+        sys.path[:0]=[str(Path(LAB)/"operations")]
+        import runner_rcv01_manifest as lab
+        from app import hlt_v2_rcv_manifest as hub
+        parent=dict(profile_sha256=codec.PROFILE_SHA256,pairing_id="a"*32,
+            session_id="b"*32,contract_sha256="c"*64)
+        child=dict(parent,pairing_id="d"*32,session_id="e"*32,contract_sha256="f"*64)
+        cp=dict(parent,schema=1,kind="LOCAL_CHECKPOINT_CANDIDATE",authority="NOT_ESTABLISHED",
+            committed=9,common_prefix_sha256="1"*64,original_mutation_limit=40,saved_decisions=4,
+            next_step=dict(kind="NEED_DECISION",cycle=1,stage="ANALYSIS",context_sha256="2"*64))
+        budget=dict(policy="REPORTED_USAGE_STOP",issued=100,expires=1900,
+            mutations_limit=40,judgments_limit=10,tokens_limit=30000,
+            mutations_used=9,judgments_used=4,tokens_used=100,unknown_liability=False)
+        common=dict(schema=1,committed=9,common_prefix_sha256="1"*64)
+        kwargs=dict(common=common,provider_lineage_sha256="3"*64,kernel_sha256="4"*64,
+                    storage_binding_sha256=None,budget=budget)
+        e=hub.checkpoint_evidence(cp,**kwargs); peer=lab.checkpoint_evidence(cp,**kwargs)
+        self.assertEqual(codec.canonical(e),codec.canonical(peer))
+        args=dict(consent_sha256="5"*64,issued=200,expires=900,now=201,
+            allowances=dict(mutations=31,judgments=6,tokens=29900),consumed_parent_ids=frozenset())
+        a=hub.child_authorization(e,child,**args)
+        self.assertEqual(codec.canonical(a),codec.canonical(lab.child_authorization(peer,child,**args)))
+        self.assertEqual(a["authority"],"NOT_ESTABLISHED")
+        for changes in (dict(expires=1901),dict(now=1900),
+                dict(allowances=dict(mutations=32,judgments=6,tokens=29900)),
+                dict(consumed_parent_ids=frozenset({e["parent_use_sha256"]}))):
+            with self.assertRaises(provider.BudgetError):
+                hub.child_authorization(e,dict(child,session_id="9"*32),**dict(args,**changes))
+            with self.assertRaises(ValueError):
+                lab.child_authorization(peer,dict(child,session_id="9"*32),**dict(args,**changes))
+        with self.assertRaises(provider.BudgetError):
+            hub.checkpoint_evidence(cp,**dict(kwargs,budget=dict(budget,unknown_liability=True)))
+        print("RCV01_MANIFEST_MATCH PASS synthetic canonical evidence and child candidate no authority",flush=True)
+
     def test_two_cycles_actual_dispatch_and_sqlite(self):
         self._joint_fixture("normal")
 

@@ -1,0 +1,178 @@
+"""G3 isolated candidate. No provider egress or active runtime wiring.
+Use the existing Store transaction and usage counters; G4 must bind the
+exclusive accounting path, installed provider capability and execution grant.
+"""
+from datetime import date
+import hashlib
+import re
+from app import hlt_local as old
+from app import hlt_v2_codec as codec
+
+ROOT = "cq02_provider_reservations_v1"
+PROMPT_CHARS = 30000
+OLD_RULE = "For textual fields use printable single-line text <=300 characters, no surrounding whitespace. "
+NEW_RULE = ("For textual fields use printable single-line text, no surrounding whitespace. "
+            "Preserve reasoning, caveats and evidence; do not shorten merely to meet an arbitrary field length. "
+            "The assembled decision payload must fit 32768 canonical UTF-8 bytes. "
+            "If the required judgment cannot fit, do not silently truncate or repair it. ")
+
+
+class BudgetError(ValueError):
+    pass
+
+
+def need(ok, code):
+    if not ok:
+        raise BudgetError(code)
+
+
+def _hex(v, n=64):
+    return type(v) is str and re.fullmatch("[0-9a-f]{%d}" % n, v) is not None
+
+
+def _int(v, low=0):
+    return type(v) is int and low <= v < 2**63
+
+
+def prepare_prompt(request, template, *, typed_analysis=False):
+    old.validate_tick(dict(state="NEED_DECISION", request=request,
+                           completed_cycles=request["cycle"]-1))
+    original = old.acceptance_prompt(request, template, typed_analysis=typed_analysis)
+    instructions, context = original.rsplit("\n", 1)
+    need(instructions.count(OLD_RULE) == 1, "PROMPT_RULE_CHANGED")
+    projected = codec.canonical(__import__("json").loads(context)).decode("utf-8")
+    prompt = instructions.replace(OLD_RULE, NEW_RULE, 1) + "\n" + projected
+    need(len(prompt) <= PROMPT_CHARS, "PROMPT_CAPACITY")
+    return prompt
+
+
+def assemble_payload(model_value, template, request, *, checked_numeric_claims=None):
+    # Typed claims must be verified by the existing receipt verifier before
+    # this adapter; an unverified claim object is never silently removed.
+    need(type(model_value) is dict, "MODEL_SCHEMA")
+    value = dict(model_value)
+    if "numeric_claims" in value:
+        need(request["stage"] == "ANALYSIS" and
+             checked_numeric_claims is not None and
+             codec.canonical(value["numeric_claims"]) == codec.canonical(checked_numeric_claims),
+             "TYPED_CLAIMS_NOT_CHECKED")
+        del value["numeric_claims"]
+    elif checked_numeric_claims is not None:
+        raise BudgetError("TYPED_CLAIMS_MISSING")
+    assembled = old.assemble_provider_payload(value, template, request)
+    old.validate_provider_payload(assembled, template)
+    old.validate_acceptance_payload(assembled, template, request,
+                                    communication_profile=codec.PROFILE_SHA256)
+    return assembled
+
+
+def installed_provider_bound(provider, model, request_body):
+    """No installed adapter has proved BOTH full input and enforced output bounds.
+    A byte count, estimated tokenizer or requested cap is not evidence.
+    This fail-closed capability is intentional; no network call here.
+    """
+    raise BudgetError("UNSUPPORTED_CAPABILITY:PROVIDER_HARD_TOKEN_BOUND")
+
+
+def _usage(row):
+    need(type(row) is dict and all(_int(row.get(k)) for k in
+         ("requests","input_tokens","output_tokens","usage_missing")), "ACCOUNTING_CORRUPT")
+    return row["input_tokens"] + row["output_tokens"]
+
+
+def _initial():
+    return dict(requests=0,input_tokens=0,output_tokens=0,usage_missing=0)
+
+
+class Reservations:
+    """Candidate accounting path for a single exclusive G3/G4 runtime.
+
+    Trusted host supplies a proved bound adapter, exact provider request bytes,
+    stable decision identity and current authorization. No AI/wire-supplied
+    capability or quota. Existing Store serializes same-vault transactions.
+    Not enabled alongside legacy before_request/on_response until G4.
+    """
+    def __init__(self, store, *, bound_adapter=installed_provider_bound):
+        self.store=store
+        self._bound=bound_adapter
+
+    def reserve(self, *, run_id, provider, model, decision_sha256, request_body,
+                day, authorized):
+        need(_hex(run_id,32) and _hex(decision_sha256) and type(provider) is str
+             and type(model) is str and bool(provider) and bool(model)
+             and type(request_body) is bytes and bool(request_body), "RESERVATION_IDENTITY")
+        need(type(day) is str and date.fromisoformat(day).isoformat()==day, "ACCOUNTING_DAY")
+        need(authorized() is True, "UNAUTHORIZED")
+        # The bound must describe the exact bytes actually sent, including
+        # provider overhead/reasoning where applicable; test adapter only today.
+        bound=self._bound(provider,model,request_body)
+        req_sha=hashlib.sha256(request_body).hexdigest()
+        need(type(bound) is dict and set(bound)=={"input_bound","output_bound","request_sha256","evidence"}
+             and bound["request_sha256"]==req_sha and _int(bound["input_bound"],1)
+             and _int(bound["output_bound"],1) and type(bound["evidence"]) is str
+             and bool(bound["evidence"]), "UNSUPPORTED_CAPABILITY:UNPROVEN_BOUND")
+        reserved=bound["input_bound"]+bound["output_bound"]
+        rid=hashlib.sha256((run_id+":"+decision_sha256).encode("ascii")).hexdigest()
+        def tx(s):
+            need(authorized() is True,"UNAUTHORIZED")
+            runs=s.get("runs",{})
+            run=runs.get(run_id)
+            need(type(run) is dict and run.get("id")==run_id and
+                 run.get("phase")=="checkpoint" and run.get("state") in ("queued","running"),
+                 "RUN_NOT_CHECKPOINT")
+            project=run["project"]
+            rows=s.setdefault(ROOT,{})
+            need(rid not in rows,"RESERVATION_REPLAY")
+            need(not any(r["state"] in ("PENDING","UNKNOWN","BOUND_VIOLATION") for r in rows.values()),
+                 "ACCOUNTING_UNCERTAIN_OR_BUSY")
+            # A legacy request already in flight cannot be bounded here.
+            need(not any(r.get("phase")=="request_in_flight" for r in runs.values()),
+                 "LEGACY_IN_FLIGHT")
+            need(_usage(run)>=0 and run["usage_missing"]==0,"USAGE_UNKNOWN")
+            budget=run["budget"];limits=s.get("usage_limits",{})
+            pk=day+" / "+project
+            daily=s.setdefault("usage_daily",{}).setdefault(day,_initial())
+            per=s.setdefault("usage_project_daily",{}).setdefault(pk,_initial())
+            for row,tc,rc in ((run,budget["tokens"],budget["requests"]),
+                (daily,limits.get("daily_tokens",0),limits.get("daily_requests",0)),
+                (per,limits.get("project_tokens",0),limits.get("project_requests",0))):
+                used=_usage(row)
+                need(row["usage_missing"]==0,"USAGE_UNKNOWN")
+                need(_int(tc) and _int(rc),"ACCOUNTING_CAP")
+                need((not tc or used+reserved<=tc) and (not rc or row["requests"]<rc),
+                     "INSUFFICIENT_BUDGET")
+            row=dict(run_id=run_id,project=project,day=day,provider=provider,model=model,
+                     decision_sha256=decision_sha256,request_sha256=req_sha,
+                     input_bound=bound["input_bound"],output_bound=bound["output_bound"],
+                     evidence=bound["evidence"],state="PENDING")
+            rows[rid]=row
+            for target in (run,daily,per):target["requests"]+=1
+            run["phase"]="request_in_flight";run["request_day"]=day
+            return rid
+        return self.store.change(tx)
+
+    def settle(self,rid,usage):
+        need(_hex(rid),"RESERVATION_IDENTITY")
+        def tx(s):
+            row=s.get(ROOT,{}).get(rid)
+            need(type(row) is dict and row["state"]=="PENDING","NO_PENDING_RESERVATION")
+            run=s["runs"][row["run_id"]]
+            day=row["day"];pk=day+" / "+row["project"]
+            need(run["phase"]=="request_in_flight" and run["request_day"]==day,
+                 "ACCOUNTING_UNCERTAIN")
+            targets=(run,s["usage_daily"][day],s["usage_project_daily"][pk])
+            if not isinstance(usage,dict) or any(not _int(usage.get(k)) for k in
+                                              ("input_tokens","output_tokens")):
+                row["state"]="UNKNOWN"
+                for target in targets:target["usage_missing"]+=1
+                return "UNKNOWN"
+            i,o=usage["input_tokens"],usage["output_tokens"]
+            row.update(actual_input=i,actual_output=o)
+            for target in targets:
+                target["input_tokens"]+=i;target["output_tokens"]+=o
+            if i>row["input_bound"] or o>row["output_bound"]:
+                row["state"]="BOUND_VIOLATION"
+                return "BOUND_VIOLATION"
+            row["state"]="SETTLED";run["phase"]="response_received"
+            return "SETTLED"
+        return self.store.change(tx)

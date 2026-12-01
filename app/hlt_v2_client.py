@@ -319,3 +319,117 @@ def exchange_control(store,pairing,project,*,mode,approved,allowed,
                     contract_sha256=binding["contract_sha256"],authority="NOT_ESTABLISHED",
                     production_execution=False)
     finally:cc.connection.invalidate()
+
+
+class ExecutionLink:
+    """Trusted execution-host adapter, separate from contract-only desktop setup.
+
+    Requires existing explicit finite local consent and the host's current
+    authorization callback. It creates no grant or Runtime, invokes no AI,
+    and cannot infer consent from a peer's status. Installed host must own
+    the project/egress locks and provider-capability gate before using it.
+    """
+    def __init__(self,store,pairing,project,*,approved,authorized,max_ticks,
+                 control_transport=control_post,data_transport=loopback_post,
+                 now=lambda:int(time.time())):
+        from app import hlt_v2_contract as control
+        require(approved is True and authorized() is True,"UNAUTHORIZED","EXECUTION_CONSENT")
+        require(legacy.integer(max_ticks,1,40),"MALFORMED","TICK_LIMIT")
+        self.store=store;self.pairing=pairing;self.project=project
+        self.authorized=authorized;self.now=now;self.data_transport=data_transport
+        self.max_ticks=max_ticks
+        self.lock=threading.Lock()
+        state=store.read();sid=pairing.session_id
+        row=state.get(control.CONTROL_INTENTS,{}).get(sid)
+        root=state.get("projects",{}).get(project,{}).get("root")
+        require(type(root) is str and bool(root) and type(row) is dict
+                and row.get("state")=="CONFIRMED" and row.get("project")==project
+                and row.get("project_root_sha256")==control.digest(root)
+                and row.get("pairing_id")==pairing.pairing_id
+                and row.get("session_id")==sid and row.get("profile_sha256")==PROFILE
+                and sid not in state.get("hlt_project_bindings",{})
+                and sid not in state.get("hlt_sessions",{}),
+                "PROFILE_MISMATCH","EXECUTION_BINDING")
+        self.root=root;self.intent=row
+        self.control=control.ControlClient(store,pairing,transport=control_transport,
+                                          allowed=self.current,now=now)
+        self.journal=None;self.client=None
+        try:
+            pin=self.control.reconnect()
+            require(pin["contract_sha256"]==row.get("contract_sha256"),
+                    "PROFILE_MISMATCH","EXECUTION_CONTRACT")
+            # Check signed current peer state before creating a mutation journal.
+            status=self._status()
+            require(status["authorized"] is True and type(status["expires"]) is int
+                    and self.now()<status["expires"] and status["max_ticks"]==max_ticks,
+                    "UNAUTHORIZED","REMOTE_GRANT")
+            existing=sid in store.read().get(NAMESPACE,{})
+            if not existing:
+                require(status["next_seq"]==1 and status["last_receipt"] is None
+                        and status["state"]=="WAITING","STALE","REMOTE_NOT_NEW")
+            kw=dict(contract_sha256=pin["contract_sha256"],pin_reader=self.control.connection.read)
+            self.journal=Journal(store,pairing,project,**kw) if existing else Journal(
+                store,pairing,project,create=True,max_ticks=max_ticks,**kw)
+            local=self.journal.snapshot()
+            require(local["max_ticks"]==max_ticks and not local["stop_latched"],
+                    "UNAUTHORIZED","LOCAL_STOP_OR_LIMIT")
+            self.client=Client(self.journal,allowed=lambda op:self.current(),
+                               transport=data_transport,now=now)
+            # A pending request may be reconciled, never reissued.
+            if self.journal.pending() is not None:
+                require(self.client.reconcile()=="FOUND","UNCERTAIN_COMMIT","PENDING_RECEIPT")
+                status=self._status()
+            self._match(status)
+        except BaseException:
+            self.close()
+            raise
+
+    def current(self):
+        from app import hlt_v2_contract as control
+        state=self.store.read();sid=self.pairing.session_id
+        return (self.authorized() is True
+                and state.get("projects",{}).get(self.project,{}).get("root")==self.root
+                and state.get(control.CONTROL_INTENTS,{}).get(sid)==self.intent
+                and sid not in state.get("hlt_project_bindings",{})
+                and sid not in state.get("hlt_sessions",{}))
+
+    def _status(self):
+        self.control.connection.read()
+        require(self.current(),"UNAUTHORIZED","CURRENT_GRANT")
+        p=self.pairing
+        req=dict(v=2,kind="request",profile_sha256=PROFILE,pairing_id=p.pairing_id,
+                 session_id=p.session_id,request_id=uuid.uuid4().hex,issued=self.now(),
+                 op="status",seq=None,body={})
+        raw=codec.sign_request(req,p.key,pairing_id=p.pairing_id,
+                               session_id=p.session_id,now=self.now())
+        out=validate_response(self.data_transport(p.port,raw),p.key,req,p.app)
+        self.control.connection.read()
+        require(self.current(),"UNAUTHORIZED","CURRENT_GRANT")
+        return out
+
+    def _match(self,status):
+        row=self.journal.snapshot();ticks=row["ticks"]
+        last=None if not ticks else {k:ticks[-1][k] for k in ("seq","request_sha256")}
+        require(status["authorized"] is True and type(status["expires"]) is int
+                and self.now()<status["expires"] and status["max_ticks"]==self.max_ticks
+                and status["next_seq"]==len(ticks)+1 and status["last_receipt"]==last
+                and status["state"] not in ("STOPPED","NEEDS_REVIEW","ERROR","BLOCKED"),
+                "UNCERTAIN_COMMIT","REMOTE_CHECKPOINT")
+
+    def tick(self,answer):
+        require(self.lock.acquire(blocking=False),"STALE","BUSY")
+        try:
+            self._match(self._status())
+            seq=self.journal.next_seq()
+            result=self.client.call("tick",{"response":answer},seq=seq)
+            require(self.client.reconcile()=="FOUND","UNCERTAIN_COMMIT","RECEIPT")
+            require(self.journal.snapshot()["ticks"][-1]["result"]==result,
+                    "UNCERTAIN_COMMIT","RECEIPT_CHANGED")
+            return result
+        except BaseException:
+            self.close()
+            raise
+        finally:self.lock.release()
+
+    def close(self):
+        self.control.connection.invalidate()

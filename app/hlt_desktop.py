@@ -694,8 +694,20 @@ class DesktopLink:
                     ('別処理なし',not(self.active() or self.busy() or o.scheduler.jobs or o.busy or o.scheduler.updating or o.lab_open))]
                 lines=[name+'：'+('設定あり' if ok else '要確認') for name,ok in checks]
                 lines+=['GPT/DeepSeekの実認証・Lab接続先・有限許可：接続設定時に照合',
-                        '接続情報：Lab側で保存した hlt_pairing.dpapi を選択',
+                        '接続情報：Lab側で保存した v1 または v2 の暗号化ファイルを選択',
                         'AI送信：別途明示承認（この診断では送信・許可作成なし）']
+                if project_ok and hasattr(o,'hlt_v2_readiness'):
+                    v2=o.hlt_v2_readiness(ids[chooser.current()])
+                    labels={
+                        'PROVIDER_HARD_TOKEN_BOUND_UNPROVEN':'実AIの送信前トークン総量保証が未証明',
+                        'INSTALLED_EXECUTION_GRANT_UNAVAILABLE':'v2 実行許可の製品経路が未有効',
+                        'NO_CONFIRMED_LOCAL_CONTRACT':'保存済み契約なし',
+                        'CONTROL_STATE_NEEDS_REVIEW':'契約記録の確認が必要',
+                        'STRICT_ACCOUNTING_NEEDS_REVIEW':'予算記録の確認が必要'}
+                    lines+=['','新通信 v2：実行不可（契約確認は可能）',
+                            '保存済み契約：'+str(v2['local_confirmed_contracts'])+'件（現在の接続は未確認）']
+                    lines+=['・'+labels.get(code,'要確認') for code in v2['blockers']]
+                    lines+=['実行許可・AI送信・予算方針の変更は行いません。']
                 render(prep_text,'\n'.join(lines))
             except Exception:render(prep_text,setup_diagnostic('HLT_LOCAL_ERROR'))
         chooser.bind('<<ComboboxSelected>>',lambda _:diagnose())

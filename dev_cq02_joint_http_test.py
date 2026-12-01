@@ -196,7 +196,15 @@ class JointHTTP(unittest.TestCase):
             self.assertEqual(len(hs.read()[provider.ROOT]),8)
             self.assertTrue(all(x["state"]=="SETTLED" for x in hs.read()[provider.ROOT].values()))
             self.assertEqual(decisions,8)
-            link=open_link(hs);j=link.journal;c=link.client
+            # A terminal STOPPED run must not reopen the execution adapter.
+            # Renew only the control proof for explicit status/stop/receipt.
+            cc=control.ControlClient(hs,p,transport=control_transport,
+                allowed=lambda:True,now=lambda:101)
+            cc.reconnect()
+            j=client.Journal(hs,p,"fixture",contract_sha256=contract,
+                pin_reader=cc.connection.read)
+            c=client.Client(j,allowed=lambda op:op in ("status","stop","receipt"),
+                transport=transport,now=lambda:101)
             self.assertEqual(len(j.snapshot()["ticks"]),18)
             for entry in j.snapshot()["ticks"]:
                 self.assertEqual(entry["result_sha256"],lab_codec.journal_result_digest(entry["result"]))

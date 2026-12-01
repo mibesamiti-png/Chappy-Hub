@@ -9,7 +9,6 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
-import types
 import unittest
 
 from app import hlt_local as legacy
@@ -32,7 +31,8 @@ class JointHTTP(unittest.TestCase):
         import runner_hlt_v2_host as lab_host
         import runner_hlt_v2_validators as lab_validators
         from runner_hlt_lifecycle import ListenerLifecycle
-        import runner_hlt_v2_contract as lab_control
+        import runner_hlt_v2_control as lab_control
+        from runner_hlt_v2_records import RecordIO
         import runner_hlt_v2_journal as db
         import runner_hlt_v2_plan as planner
         import runner_hlt_journal as old_db
@@ -49,18 +49,8 @@ class JointHTTP(unittest.TestCase):
             return original_compute()
         f.s["pilot_compare"]=compute
         (f.root/cycles.SESSION).write_bytes(lab_codec.canonical(f.session))
-        def snapshot():
-            return {name:(f.root/name).read_bytes() for name in planner.FILES
-                    if (f.root/name).exists()}
-        def read(path):return lab_codec.decode(path.read_bytes())
-        def once(path,value):
-            raw=lab_codec.canonical(value)
-            if len(raw)>lab_codec.LIMIT:raise ValueError("CAPACITY:RECORD")
-            with path.open("xb") as stream:
-                stream.write(raw);stream.flush();os.fsync(stream.fileno())
-        record_io=types.SimpleNamespace(directory=cycles._directory,read=read,once=once,
-            exists=os.path.lexists,mkdir=lambda path:path.mkdir(exist_ok=True),
-            encode_decision=lambda obj:json.dumps(obj,ensure_ascii=False))
+        record_io=RecordIO(f.root)
+        snapshot=record_io.snapshot
         pair="a"*32;sid=f.session["session_id"];key=capacity.KEY
         ids=dict(pairing_id=pair,session_id=sid)
         old_db.provision(f.root,pair,sid,40)
@@ -69,25 +59,12 @@ class JointHTTP(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root=Path(tmp.name)
         hs=Store(FileFixtureVault(root/"hub.json"))
-        lab_root=root/"lab-control"
-        lab_root.mkdir()
-        offers=(control.offer("HUB","1"*32),lab_control.offer("2"*32))
-        t=control.transcript(*offers,**ids)
-        lt=lab_control.transcript(*offers,pair,sid)
-        self.assertEqual(codec.canonical(t),lab_codec.canonical(lt))
-        contract=control.digest(t)
-        self.assertEqual(contract,lab_control.digest(lt))
-        proofs=dict(hub_confirmation=control.confirmation(key,"HUB",t),
-                    lab_confirmation=lab_control.confirmation(key,"LAB",lt))
-        hp=control.pin_candidate(key,"HUB",*offers,**ids,**proofs)
-        lp=lab_control.candidate(key,*offers,pair,sid,proofs["hub_confirmation"],proofs["lab_confirmation"])
-        control.save_pin(hs,key,"HUB",hp,**ids)
-        lab_control.save_pin(lab_root,key,pair,sid,lp)
-        self.assertEqual(hp["body"]["contract"],lp["body"]["contract"])
-        db.provision(f.root,pair,sid,40,profile=lab_codec.PROFILE,contract_sha256=contract)
-        with self.assertRaisesRegex(ValueError,"PROFILE_MISMATCH"):
-            db.status(f.root,pair,sid,lab_codec.PROFILE,contract_sha256="0"*64)
-        allowed=True;cancel=threading.Event()
+        hs.change(lambda state:state.setdefault("projects",{}).update(fixture={"root":str(root)}))
+        lab_control.provision(f.root,pair,sid,approved=True)
+        peer=lab_control.ControlHost(f.root,key,pair,sid,allowed=lambda:True,
+                                    now=lambda:101,fixture_ephemeral=True)
+        combined=lab_control.CombinedHost(peer)
+        allowed=False;cancel=threading.Event()
         public=dict(state="WAITING",reason=None,completed_cycles=0)
         calls=[]
         def authority():return allowed
@@ -101,59 +78,67 @@ class JointHTTP(unittest.TestCase):
             nonlocal allowed
             allowed=False
             return True
-        outer=self
-        # Control transcript uses pairing/session/key, not the port.
-        # The ephemeral fixture port is assigned by the actual Lab listener.
-        p=legacy.Pairing(1,pair,sid,key)
-        hc=control.ConnectionProof(hs,p,"HUB")
-        lc=lab_control.Connection(lab_root,key,pair,sid)
-        def connect():
-            ch=hc.begin();hc.accept(lab_control.proof(lab_root,key,pair,sid,ch))
-            ch=lc.begin();lc.accept(control.proof(hs,key,"HUB",challenge=ch,**ids))
-            outer.assertEqual(hc.read(),lc.read())
-        connect()
-        def pin():
-            return lc.read()
-        args=dict(root=f.root,key=key,pairing=pair,session=f.session,runtime=f.s,
-            now=lambda:101,pin=pin,authorized=authority,can_read=authority,
-            snapshot=snapshot,transition=transition,mutation_lock=threading.Lock(),
-            cancel=cancel,revoke=revoke,public_status=lambda:dict(public),
-            app_version="CQ2_FIXTURE",fixed_result_bound=f.s["pilot_expected"]())
-        host=lab_host.Host(fixture_ephemeral=True,**args)
-        lifecycle=ListenerLifecycle(host,0)
+        lifecycle=ListenerLifecycle(combined,0)
         self.assertFalse(lifecycle.blocks_update())
         lifecycle.start()
+        control_calls=[]
+        def control_transport(port,raw):
+            control_calls.append(codec.decode(raw)["op"])
+            return client.control_post(port,raw)
+        def transport(port,raw):
+            calls.append(codec.decode(raw)["op"])
+            return client.loopback_post(port,raw)
+        link=None
         try:
             self.assertTrue(lifecycle.blocks_update())
             p=legacy.Pairing(lifecycle._server.server_port,pair,sid,key)
-            def transport(port,raw):
-                calls.append(codec.decode(raw)["op"])
-                return client.loopback_post(port,raw)
-            kw=dict(contract_sha256=control.digest(t),pin_reader=hc.read)
-            j=client.Journal(hs,p,"fixture",create=True,max_ticks=40,**kw)
-            c=client.Client(j,allowed=lambda op:authority() or op in ("status","receipt","stop"),
-                            transport=transport,now=lambda:101)
-            self.assertEqual(c.call("status")["next_seq"],1)
+            cc=control.ControlClient(hs,p,transport=control_transport,
+                                      allowed=lambda:True,now=lambda:101)
+            binding=cc.setup("fixture")
+            self.assertEqual(binding,peer.read_binding())
+            contract=binding["contract_sha256"]
+            cc.connection.invalidate()
+            # Contract authentication alone must never create a data journal.
+            self.assertFalse((f.root/db.NAME).exists())
+            self.assertFalse(hs.read().get(client.NAMESPACE))
+            def open_link(store,approved=True):
+                return client.ExecutionLink(store,p,"fixture",approved=approved,
+                    authorized=lambda:True,max_ticks=40,control_transport=control_transport,
+                    data_transport=transport,now=lambda:101)
+            with self.assertRaises(codec.CodecError):open_link(hs,approved=False)
+            self.assertEqual(len(control_calls),4)
+            with self.assertRaises(codec.CodecError):open_link(hs)
+            self.assertFalse(hs.read().get(client.NAMESPACE))
+            self.assertFalse((f.root/db.NAME).exists())
+            # Separate explicit fixture authority, not granted by control HTTP.
+            db.provision(f.root,pair,sid,40,profile=lab_codec.PROFILE,contract_sha256=contract)
+            with self.assertRaisesRegex(ValueError,"PROFILE_MISMATCH"):
+                db.status(f.root,pair,sid,lab_codec.PROFILE,contract_sha256="0"*64)
+            args=dict(root=f.root,key=key,pairing=pair,session=f.session,runtime=f.s,
+                now=lambda:101,pin=peer.read_binding,authorized=authority,can_read=authority,
+                snapshot=snapshot,transition=transition,mutation_lock=threading.Lock(),
+                cancel=cancel,revoke=revoke,public_status=lambda:dict(public),
+                app_version="CQ2_FIXTURE",fixed_result_bound=f.s["pilot_expected"]())
+            host=lab_host.Host(fixture_ephemeral=True,**args)
+            allowed=True
+            combined.attach(host,approved=True)
+            link=open_link(hs)
+            j=link.journal;c=link.client
             answer=None;decisions=0;long_fields=0;max_prompt=0
             for n in range(1,31):
                 seq=j.next_seq()
                 self.assertEqual(seq,n)
-                out=c.call("tick",{"response":answer},seq=seq)
-                self.assertEqual(c.reconcile(),"FOUND")
+                out=link.tick(answer)
                 pending=j.snapshot()["ticks"][-1]
                 self.assertEqual(pending["result"],out)
                 self.assertEqual(pending["result_sha256"],lab_codec.journal_result_digest(out))
                 if n==1:
-                    # Reopen Hub journal and both pin stores, reauthenticate,
-                    # then continue without replaying the confirmed tick.
-                    hc.invalidate();lc.invalidate()
+                    # Reopen durable Hub Store and renew the real same-port
+                    # proof, matching the remote checkpoint before resuming.
+                    link.close()
                     hs=Store(FileFixtureVault(root/"hub.json"))
-                    hc=control.ConnectionProof(hs,p,"HUB")
-                    lc=lab_control.Connection(lab_root,key,pair,sid)
-                    connect();kw["pin_reader"]=hc.read
-                    j=client.Journal(hs,p,"fixture",**kw)
-                    c=client.Client(j,allowed=lambda op:authority() or op in ("status","receipt","stop"),
-                                    transport=transport,now=lambda:101)
+                    link=open_link(hs)
+                    j=link.journal;c=link.client
                     self.assertEqual(j.next_seq(),2)
                 if out["state"] in ("COMPLETE","STOPPED"):
                     self.assertEqual(out["completed_cycles"],2);break
@@ -183,6 +168,7 @@ class JointHTTP(unittest.TestCase):
             self.assertEqual(len(j.snapshot()["ticks"]),18)
             self.assertEqual((f.root/old_db.NAME).read_bytes(),old_bytes)
             self.assertEqual(c.call("status")["completed_cycles"],2)
+            j.latch_stop()
             self.assertEqual(c.call("stop")["state"],"STOPPED")
             self.assertEqual(c.call("status")["state"],"STOPPED")
             last=j.snapshot()["ticks"][-1]
@@ -193,13 +179,15 @@ class JointHTTP(unittest.TestCase):
             self.assertEqual(f.computations,1)
             print("CQ02_JOINT_HTTP "+json.dumps(dict(cycles=2,ticks=18,decisions=decisions,
                 actual_compute=1,long_fields=long_fields,max_prompt_chars=max_prompt,
-                http_calls=len(calls),hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
+                http_calls=len(calls),control_http_calls=len(control_calls),same_port_control=True,
+                explicit_execution_link=True,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
                 independent_dispatch=True,fixture_listener=False,independent_control=True,
                 lab_host_candidate=True,product_source_modules=True,
                 dynamic_kernel_clone=False,ast_validator_rewrite=False,
                 contract_bound_sqlite=True,
                 real_ai=0,activated=False),sort_keys=True),flush=True)
         finally:
+            if link is not None:link.close()
             lifecycle.begin_drain()
             lifecycle._drain.join(timeout=15)
             self.assertTrue(lifecycle.drained())

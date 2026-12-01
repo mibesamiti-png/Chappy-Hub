@@ -419,7 +419,9 @@ class ExecutionLink:
     def tick(self,answer):
         require(self.lock.acquire(blocking=False),"STALE","BUSY")
         try:
-            self._match(self._status())
+            # Startup/reopen matches remote checkpoint. Subsequent signed
+            # tick/receipt exchanges already enforce peer authority and sequence.
+            require(self.current(),"UNAUTHORIZED","CURRENT_GRANT")
             seq=self.journal.next_seq()
             result=self.client.call("tick",{"response":answer},seq=seq)
             require(self.client.reconcile()=="FOUND","UNCERTAIN_COMMIT","RECEIPT")

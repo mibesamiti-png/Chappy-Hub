@@ -122,18 +122,30 @@ class JointHTTP(unittest.TestCase):
             host=lab_host.Host(fixture_ephemeral=True,**args)
             allowed=True
             combined.attach(host,approved=True)
-            link=open_link(hs)
-            j=link.journal;c=link.client
-            from app.foundation_runtime import Runtime,Budget,Control,Scheduler
+            from app.foundation_runtime import Control,Scheduler
             from app.collaboration_ledger import Ledger
-            from dev_cq02_g3_test import fixture_bound
-            import time
-            rt=Runtime(hs,"hlt-v2:"+sid,"fixture",Budget(turns=40,tools=40,
-                requests=11,tokens=30000,seconds=600,interval=0,early_done=False),Control())
-            dj=provider.DecisionJournal(j,rt,create=True,max_decisions=10,deadline=700)
+            import time,hashlib
             ledger=Ledger(FileFixtureVault(root/"ledger.json"))
             ledger_lock=threading.RLock()
             scheduler=Scheduler()
+            roles={stage:dict(provider="DeepSeek",model="deepseek-flash") if stage in ("CRITIQUE","REASSESS")
+                   else dict(provider="GPT",model="fixture-gpt") for stage in legacy.STAGES}
+            identity={"GPT":"1"*64,"DeepSeek":"2"*64}
+            consent=provider.ExecutionConsent.provision(hs,p,"fixture",issued=100,deadline=700,
+                roles=roles,provider_identity=identity,catalog=[{"slug":"fixture-gpt"}],
+                current_identity=lambda:identity,approved=True,capability_ready=lambda:True)
+            def prepare():
+                return provider.prepare_consented_execution(consent,scheduler,Control(),
+                    allowed=lambda:True,control_transport=control_transport,
+                    data_transport=transport,now=lambda:101)
+            link,rt,dj=prepare()
+            j=link.journal;c=link.client
+            self.assertEqual(hs.read()[provider.EXECUTION_LAUNCHES][sid]["run_id"],rt.id)
+            self.assertEqual(rt.budget.tokens,30000)
+            def fixture_bound(name,model,body):
+                self.assertIn(dict(provider=name,model=model),roles.values())
+                return dict(input_bound=30,output_bound=40,request_sha256=hashlib.sha256(body).hexdigest(),
+                            evidence="ARTIFICIAL_EXACT_BOUND_NOT_PROVIDER_PROOF")
             decisions=0;long_fields=0;max_prompt=0
             def decide(q,runtime):
                 nonlocal decisions,long_fields,max_prompt
@@ -163,9 +175,11 @@ class JointHTTP(unittest.TestCase):
                     wrong=[dict(x) for x in model["numeric_claims"]];wrong[0]["value"]+=1
                     self.assertEqual(provider.verify_analysis(runtime.store.read(),runtime.id,q,wrong)["status"],"HOLD_MISMATCH")
                 raw=prompt.encode("utf-8")
-                response=provider.execute_bounded_request(runtime,ledger,ledger_lock,provider="fixture",
-                    model="fixture-bounded",decision_sha256=q["request_sha256"],
-                    request_body=raw,authorized=lambda:True,bound_adapter=fixture_bound,
+                role=roles[q["stage"]]
+                response=provider.execute_bounded_request(runtime,ledger,ledger_lock,provider=role["provider"],
+                    model=role["model"],decision_sha256=q["request_sha256"],
+                    request_body=raw,authorized=lambda:consent.egress(role["provider"],role["model"],q,101),
+                    bound_adapter=fixture_bound,
                     send=lambda body:dict(text=json.dumps(model,ensure_ascii=False),
                                           usage=dict(input_tokens=10,output_tokens=15)))
                 assembled=provider.validate_decision_response(q,runtime,response)
@@ -185,13 +199,15 @@ class JointHTTP(unittest.TestCase):
             rt.state("stopped")
             link.close()
             hs=Store(FileFixtureVault(root/"hub.json"))
-            link=open_link(hs)
+            consent=provider.ExecutionConsent(hs,p,"fixture",current_identity=lambda:identity,
+                capability_ready=lambda:True)
+            previous_run=rt.id
+            link,rt,dj=prepare()
             j=link.journal
-            rt=Runtime(hs,"hlt-v2:"+sid,"fixture",rt.budget,Control(),run_id=rt.id)
-            dj=provider.DecisionJournal(j,rt)
+            self.assertEqual(rt.id,previous_run)
             self.assertEqual(j.next_seq(),2)
             provider.submit_execution(link,rt,dj,scheduler,allowed=lambda:True,
-                decide=decide,capability_ready=lambda:True)
+                decide=decide,capability_ready=lambda:True,consent=consent)
             until=time.monotonic()+60
             while time.monotonic()<until:
                 with scheduler.lock:
@@ -199,6 +215,12 @@ class JointHTTP(unittest.TestCase):
                 time.sleep(.02)
             else:self.fail("scheduler did not finish bounded fixture")
             saved=hs.read()["runs"][rt.id]
+            self.assertFalse(consent.active(101))
+            self.assertTrue(hs.read()[provider.EXECUTION_CONSENTS][sid]["revoked"])
+            before_terminal=hs.read()
+            with self.assertRaisesRegex(provider.BudgetError,"EXECUTION_AUTHORITY"):prepare()
+            self.assertEqual(hs.read(),before_terminal)
+            print("CQ02_CONSENT_START PASS durable_claim same_run_resume role_bound terminal_revocation",flush=True)
             self.assertIn(saved["state"],("completed","stopped"))
             self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
             self.assertEqual((saved["turns"],saved["tools"],saved["requests"]), (18,18,8))
@@ -308,7 +330,7 @@ class JointHTTP(unittest.TestCase):
             print("CQ02_JOINT_HTTP "+json.dumps(dict(cycles=2,ticks=18,decisions=decisions,
                 actual_compute=1,long_fields=long_fields,max_prompt_chars=max_prompt,
                 http_calls=len(calls),control_http_calls=len(control_calls),same_port_control=True,
-                explicit_execution_link=True,scheduler=True,strict_reservations=8,typed_matches=14,knowledge_facts=7,fixture_usage_tokens=200,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
+                explicit_execution_link=True,consented_start=True,scheduler=True,strict_reservations=8,typed_matches=14,knowledge_facts=7,fixture_usage_tokens=200,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
                 independent_dispatch=True,fixture_listener=False,independent_control=True,
                 lab_host_candidate=True,product_source_modules=True,
                 dynamic_kernel_clone=False,ast_validator_rewrite=False,

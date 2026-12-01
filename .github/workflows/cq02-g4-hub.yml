@@ -4,6 +4,7 @@ on:
     branches: ['chappy-work/communication-audit-20261130']
     paths:
       - 'app/hlt_v2_client.py'
+      - 'app/hlt_v2_contract.py'
       - 'app/hlt_v2_codec.py'
       - 'app/hlt_local.py'
       - 'dev_cq02_g4_hub_test.py'
@@ -25,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: '55068ac8c6393d485a84e1394f67b8f234dcc426'
+          ref: 'faf72cbad03b772e5b0d93e5be1ac6527143debe'
           path: .cq-lab
           persist-credentials: false
       - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'

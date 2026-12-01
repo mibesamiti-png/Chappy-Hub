@@ -267,8 +267,15 @@ class DesktopLink:
         h.require(self._identity(roles)==identity,'HLT_PROVIDER_IDENTITY')
         return list(o.catalog)
 
+    def v2_job_ids(self):
+        # Scheduler jobs are tuples; do not load optional v2 modules or
+        # inspect credentials in the existing GUI refresh loop.
+        return [rid for rid,job in list(self.o.scheduler.jobs.items())
+                if isinstance(job,tuple) and job and
+                getattr(job[0],"cid","").startswith("hlt-v2:")]
+
     def active(self):
-        return any(r.runtime is not None and r.runtime.id in self.o.scheduler.jobs for r in self.runs.values())
+        return bool(self.v2_job_ids()) or any(r.runtime is not None and r.runtime.id in self.o.scheduler.jobs for r in self.runs.values())
 
     def snapshot(self,state=None):
         # Redacted local GUI view; never return the pairing key/config record.
@@ -298,6 +305,26 @@ class DesktopLink:
                 max_decisions=cfg.get('max_decisions'),tokens=run.get('input_tokens',0)+run.get('output_tokens',0),
                 token_limit=cfg.get('tokens'),cycles=(last or {}).get('completed_cycles'),
                 reason=run.get('error') or (last or {}).get('reason'),remote_stop=stop.get('state','未要求')))
+        # Local v2 contract history only; never infer live authority from it.
+        for sid,intent in state.get('cq02_v2_setup_intents',{}).items():
+            cfg=state.get('hlt_v2_execution_consents',{}).get(sid,{})
+            launch=state.get('hlt_v2_execution_launches',{}).get(sid,{})
+            rid=launch.get('run_id')
+            run=state.get('runs',{}).get(rid,{})
+            ticks=state.get('hlt_v2_sessions',{}).get(sid,{}).get('ticks',[])
+            last=(ticks[-1].get('result') or {}) if ticks else {}
+            authority=('REVOKED' if cfg.get('revoked') is True else
+                'EXPIRED' if type(cfg.get('deadline')) is int and now>=cfg['deadline'] else
+                'LOCAL_ONLY' if cfg else 'NOT_ESTABLISHED')
+            terminal=run.get('hlt_terminal') or {}
+            rows.append(dict(session='v2:'+sid,project=intent.get('project'),deadline=cfg.get('deadline'),
+                authority=authority,runtime=run.get('state','NOT_STARTED'),terminal=terminal.get('state'),
+                scheduled=rid in jobs,blocked='v2 実AI有効化未承認' if not cfg.get('revoked') else None,
+                state=intent.get('state','UNKNOWN'),ticks=len(ticks),max_ticks=cfg.get('max_ticks'),
+                requests=run.get('requests',0),max_decisions=cfg.get('max_decisions'),
+                tokens=run.get('input_tokens',0)+run.get('output_tokens',0),token_limit=cfg.get('tokens'),
+                cycles=last.get('completed_cycles'),reason=None,
+                remote_stop='未確認（v2）'))
         return rows
 
     def evidence_source(self,state,sid):
@@ -613,12 +640,42 @@ class DesktopLink:
             '\n人工サイクル: {cycles}/2  理由: {reason} / 要確認: {blocked}'
             '\n研究・2026: ロック中'.format(**r) for r in rows)
 
+    def stop_v2_local(self,state):
+        """Revoke v2 consent independently of pin/root/provider readiness.
+        Current installed UI has no v2 execution transport/key after setup.
+        Never claim remote stop from local cancellation.
+        """
+        o=self.o
+        jobs=self.v2_job_ids()
+        # Stop any queued or active v2 worker even if the saved consent
+        # cannot be written. No generic chat job is affected.
+        for rid in jobs:
+            o.scheduler.stop(rid)
+        rows=state.get('hlt_v2_execution_consents',{})
+        if not any(isinstance(cfg,dict) and cfg.get('revoked') is not True for cfg in rows.values()):
+            return
+        def revoke(fresh):
+            for sid,cfg in fresh.get('hlt_v2_execution_consents',{}).items():
+                if isinstance(cfg,dict):
+                    cfg['revoked']=True
+                    j=fresh.get('hlt_v2_sessions',{}).get(sid)
+                    if isinstance(j,dict) and j.get('schema')==2:
+                        j['stop_latched']=True
+        try:
+            o.store.change(revoke)
+            self.stop_notice='UNKNOWN'
+        except Exception:
+            self.stop_notice='UNKNOWN'
+            for sid in rows:self.blocked['v2:'+sid]='取消保存要確認'
+
     def stop_all(self):
         # Local revocation happens before network I/O; no remote success is inferred.
         self.cancel_setup()
         self.report_cancel.set()
         h=self.hlt
-        for sid,cfg in self.o.store.read().get('hlt_project_bindings',{}).items():
+        state=self.o.store.read()
+        self.stop_v2_local(state)
+        for sid,cfg in state.get('hlt_project_bindings',{}).items():
             if cfg.get('revoked'):continue
             try:
                 svc=self.runs.get(sid)
@@ -643,6 +700,7 @@ class DesktopLink:
         self.report_cancel.set()
         for svc in self.runs.values():
             if svc.runtime is not None:self.o.scheduler.stop(svc.runtime.id)
+        for rid in self.v2_job_ids():self.o.scheduler.stop(rid)
 
     def settings(self):
         import tkinter as tk

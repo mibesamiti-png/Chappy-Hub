@@ -23,6 +23,39 @@ class ProtocolError(ValueError):
     pass
 
 
+# Shared process-local inference boundary. Ordinary calls retain their
+# existing concurrency. Strict accounting must own the whole reservation /
+# dispatch / settlement interval exclusively, not just the HTTP stream.
+from contextlib import contextmanager
+import threading
+
+_egress_lock=threading.Lock()
+_ordinary_in_flight=0
+_strict_in_flight=False
+
+@contextmanager
+def ordinary_provider_egress():
+    global _ordinary_in_flight
+    with _egress_lock:
+        if _strict_in_flight:raise ProtocolError("STRICT_PROVIDER_EGRESS_BUSY")
+        _ordinary_in_flight+=1
+    try:yield
+    finally:
+        with _egress_lock:_ordinary_in_flight-=1
+
+@contextmanager
+def strict_provider_egress():
+    global _strict_in_flight
+    with _egress_lock:
+        if _strict_in_flight or _ordinary_in_flight:
+            raise ProtocolError("PROVIDER_EGRESS_BUSY")
+        _strict_in_flight=True
+    try:yield
+    finally:
+        with _egress_lock:_strict_in_flight=False
+
+
+
 def new_host_id():
     # Caller must persist once per installation, not regenerate on every login.
     return "urn:uuid:" + str(uuid.uuid4())

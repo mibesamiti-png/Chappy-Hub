@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: '0daaa04da0e1695b91b28d833afdfd27259cd18e'
+          ref: 'cebc4ad81e35b4a6987f19d62800d43a2e995485'
           path: .cq-lab
           persist-credentials: false
       - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'

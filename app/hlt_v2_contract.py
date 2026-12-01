@@ -171,3 +171,177 @@ class ConnectionProof:
 
     def invalidate(self):
         self.challenge=None;self.verified=None
+
+
+# Product-control envelope proposal, separate from the frozen data-plane.
+# Peer interop requires explicit Lab review. No authority is established here.
+CONTROL_PATH="/hlt/v2/control"
+CONTROL_BYTES=8192
+CONTROL_OPS=("OFFER","CONFIRM","RECONNECT","PROVE")
+CONTROL_INTENTS="cq02_v2_setup_intents"
+
+
+def _control_shape(value,pairing,kind):
+    fields={"schema","protocol","kind","pairing_id","session_id","request_id","op","body"}
+    fields.add("issued" if kind=="request" else "request_sha256")
+    require(type(value) is dict and set(value)==fields
+            and type(value["schema"]) is int and value["schema"]==1
+            and value["protocol"]==PROTOCOL and value["kind"]==kind
+            and value["pairing_id"]==pairing.pairing_id
+            and value["session_id"]==pairing.session_id
+            and legacy.hexstr(value["request_id"],32)
+            and value["op"] in CONTROL_OPS and type(value["body"]) is dict,
+            "CONTROL_ENVELOPE")
+    body_fields={
+        "request":{"OFFER":("hub",),"CONFIRM":("hub","lab","hub_confirmation","lab_confirmation"),
+                   "RECONNECT":("challenge",),"PROVE":("proof",)},
+        "response":{"OFFER":("lab","lab_confirmation"),"CONFIRM":("contract_sha256",),
+                    "RECONNECT":("proof","challenge"),"PROVE":("contract_sha256",)}
+    }
+    require(legacy.keys(value["body"],body_fields[kind][value["op"]]),"CONTROL_BODY")
+    if kind=="request":
+        require(legacy.integer(value["issued"],1,2**63-1),"CONTROL_CLOCK")
+    else:
+        require(legacy.hexstr(value["request_sha256"],64),"CONTROL_REQUEST_DIGEST")
+
+
+def _control_sign(value,pairing,kind):
+    _control_shape(value,pairing,kind)
+    raw=codec.canonical(dict(value,mac=_tag(pairing.key,PROTOCOL,value)))
+    require(len(raw)<=CONTROL_BYTES,"CONTROL_CAPACITY")
+    return raw
+
+
+def _control_verify(raw,pairing,kind):
+    value=codec.decode(raw,ceiling=CONTROL_BYTES)
+    require(type(value) is dict and legacy.hexstr(value.get("mac"),64),"CONTROL_MAC")
+    unsigned=dict(value)
+    mac=unsigned.pop("mac")
+    require(hmac.compare_digest(mac,_tag(pairing.key,PROTOCOL,unsigned)),"CONTROL_MAC")
+    _control_shape(unsigned,pairing,kind)
+    return unsigned
+
+
+def verify_control_request(raw,pairing,now):
+    req=_control_verify(raw,pairing,"request")
+    require(type(now) is int and abs(now-req["issued"])<=60,"CONTROL_STALE")
+    return req
+
+
+def sign_control_response(request,pairing,body):
+    _control_shape(request,pairing,"request")
+    unsigned=dict(schema=1,protocol=PROTOCOL,kind="response",
+        pairing_id=pairing.pairing_id,session_id=pairing.session_id,
+        request_id=request["request_id"],op=request["op"],
+        request_sha256=digest(request),body=body)
+    return _control_sign(unsigned,pairing,"response")
+
+
+class ControlClient:
+    """Explicit setup/reconnect only; trusted caller owns host/egress lock.
+    Initial uncertainty is durable and never automatically renegotiated.
+    No journal, grant, scheduler or provider calls. Injected transport must
+    make exactly one bounded exchange with the paired loopback endpoint.
+    """
+    def __init__(self,store,pairing,*,transport,allowed,now):
+        import threading
+        self.store=store;self.pairing=pairing;self.transport=transport
+        self.allowed=allowed;self.now=now
+        self.connection=ConnectionProof(store,pairing,"HUB")
+        self._lock=threading.Lock()
+
+    def _check(self):
+        require(self.allowed() is True,"CONTROL_NOT_ALLOWED")
+
+    def _call(self,op,body):
+        self._check()
+        p=self.pairing
+        req=dict(schema=1,protocol=PROTOCOL,kind="request",pairing_id=p.pairing_id,
+            session_id=p.session_id,request_id=new_nonce(),issued=self.now(),op=op,body=body)
+        raw=_control_sign(req,p,"request")
+        reply=_control_verify(self.transport(p.port,raw),p,"response")
+        require(reply["request_id"]==req["request_id"] and reply["op"]==op
+                and hmac.compare_digest(reply["request_sha256"],digest(req)),
+                "CONTROL_RESPONSE_BINDING")
+        self._check()
+        return reply["body"]
+
+    def _claim_setup(self,project,hub):
+        p=self.pairing
+        def tx(state):
+            self._check()
+            row=state.get("projects",{}).get(project)
+            require(type(row) is dict and type(row.get("root")) is str and bool(row["root"]),"CONTROL_PROJECT")
+            sid=p.session_id
+            for ns in ("hlt_project_bindings","hlt_sessions","hlt_v2_sessions",PIN_KEY,CONTROL_INTENTS):
+                require(sid not in state.get(ns,{}),"CONTROL_SESSION_ALREADY_BOUND")
+            rows=state.setdefault(CONTROL_INTENTS,{})
+            require(len(rows)<MAX_PINS,"CONTROL_CAPACITY")
+            rows[sid]=dict(state="PENDING",project=project,project_root_sha256=digest(row["root"]),
+                pairing_id=p.pairing_id,session_id=sid,profile_sha256=codec.PROFILE_SHA256,
+                hub_offer_sha256=digest(hub))
+        self.store.change(tx)
+
+    def _confirmed(self,project,sha):
+        p=self.pairing
+        def tx(state):
+            self._check()
+            row=state[CONTROL_INTENTS][p.session_id]
+            require(row["state"]=="PENDING" and row["project"]==project
+                    and row["pairing_id"]==p.pairing_id
+                    and row["project_root_sha256"]==digest(state["projects"][project]["root"]),
+                    "CONTROL_SETUP_CHANGED")
+            row.update(state="CONFIRMED",contract_sha256=sha)
+        self.store.change(tx)
+
+    def setup(self,project):
+        require(self._lock.acquire(blocking=False),"CONTROL_BUSY")
+        try:
+            self.connection.invalidate()
+            p=self.pairing;self._check()
+            hub=offer("HUB",new_nonce())
+            self._claim_setup(project,hub)
+            first=self._call("OFFER",dict(hub=hub))
+            lab=first["lab"];ids=dict(pairing_id=p.pairing_id,session_id=p.session_id)
+            t=transcript(hub,lab,**ids)
+            proofs=dict(hub_confirmation=confirmation(p.key,"HUB",t),
+                        lab_confirmation=first["lab_confirmation"])
+            candidate=pin_candidate(p.key,"HUB",hub,lab,**ids,**proofs)
+            sha=digest(t)
+            ack=self._call("CONFIRM",dict(hub=hub,lab=lab,**proofs))
+            require(ack==dict(contract_sha256=sha),"CONTROL_CONFIRM_BINDING")
+            save_pin(self.store,p.key,"HUB",candidate,**ids)
+            binding=self._reconnect()
+            self._confirmed(project,sha)
+            return binding
+        except BaseException:
+            self.connection.invalidate()
+            raise
+        finally:self._lock.release()
+
+    def _reconnect(self):
+        p=self.pairing
+        first=self._call("RECONNECT",dict(challenge=self.connection.begin()))
+        require(legacy.hexstr(first["challenge"],32),"CONTROL_CHALLENGE")
+        binding=self.connection.accept(first["proof"])
+        ours=proof(self.store,p.key,"HUB",pairing_id=p.pairing_id,
+                   session_id=p.session_id,challenge=first["challenge"])
+        ack=self._call("PROVE",dict(proof=ours))
+        require(ack==dict(contract_sha256=binding["contract_sha256"]),"CONTROL_PROVE_BINDING")
+        return self.connection.read()
+
+    def reconnect(self):
+        require(self._lock.acquire(blocking=False),"CONTROL_BUSY")
+        try:
+            self.connection.invalidate()
+            row=self.store.read().get(CONTROL_INTENTS,{}).get(self.pairing.session_id)
+            require(type(row) is dict and row.get("state")=="CONFIRMED"
+                    and row.get("pairing_id")==self.pairing.pairing_id,
+                    "CONTROL_SETUP_NOT_CONFIRMED")
+            binding=self._reconnect()
+            require(binding["contract_sha256"]==row.get("contract_sha256"),"CONTROL_PIN_CHANGED")
+            return binding
+        except BaseException:
+            self.connection.invalidate()
+            raise
+        finally:self._lock.release()

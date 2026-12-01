@@ -36,10 +36,13 @@ class JointHTTP(unittest.TestCase):
     def test_reported_adapter_two_cycles_with_mocked_provider_http(self):
         self._joint_fixture("reported_normal")
 
+    def test_fresh_reported_host_start_with_mocked_provider_http(self):
+        self._joint_fixture("host_start")
+
     def _joint_fixture(self,mode):
         exact_boundary=mode=="exact"
         reported_boundary=mode=="reported"
-        reported=mode in ("reported","reported_normal")
+        reported=mode in ("reported","reported_normal","host_start")
         threshold=100 if reported_boundary else 70 if exact_boundary else 30000
         policy=provider.REPORTED_POLICY if reported else provider.STRICT_POLICY
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
@@ -165,6 +168,71 @@ class JointHTTP(unittest.TestCase):
                 self.assertFalse(hs.read().get(client.NAMESPACE))
                 self.assertEqual(calls.count("tick"),0)
                 print("CQ02_PEER_DEADLINE PASS signed read_only no_grant_or_tick",flush=True)
+            if mode=="host_start":
+                # Exercise the actual fresh installed host entry, not a
+                # manually provisioned consent or manually resumed Runtime.
+                original=provider.ReportedProviderDecision.__call__
+                def mocked_transport(adapter,q,runtime):
+                    answer=f.answer(dict(state="NEED_DECISION",request=q,
+                                         completed_cycles=q["cycle"]-1))
+                    payload=answer["payload"]
+                    if q["cycle"]==2 and q["stage"]=="PLAN":
+                        prior=q["context"]["previous"]["response"]
+                        for dest,src in (("question","next_question"),("method","next_method"),
+                                ("expected_evidence","next_expected_evidence"),("stop_condition","next_stop_condition")):
+                            payload[dest]=prior[src]
+                    model=dict(payload);template=legacy.trading_lab_template(q)
+                    if q["stage"]=="ANALYSIS":
+                        model["numeric_claims"]=[dict(field=k,value=v,unit=legacy.HLT_MEASUREMENT_UNITS[k])
+                                                 for k,v in template["observed"].items()]
+                    response=dict(status="completed",output=[dict(type="message",role="assistant",
+                        content=[dict(type="output_text",text=json.dumps(model,ensure_ascii=False))])],
+                        usage=dict(input_tokens=10,output_tokens=15))
+                    role=roles[q["stage"]];is_gpt=role["provider"]=="GPT"
+                    opener="app.siwc_transport.build_opener" if is_gpt else "app.deepseek_provider.build_opener"
+                    parser="app.siwc_transport.parse_http_response" if is_gpt else "app.deepseek_provider.parse_sse"
+                    with patch(opener) as net,patch(parser,return_value=response):
+                        net.return_value.open.return_value.__enter__.return_value.headers.get_content_type.return_value="text/event-stream"
+                        assembled=original(adapter,q,runtime)
+                        self.assertEqual(net.return_value.open.call_count,1)
+                        provider_calls.append(role["provider"])
+                        return assembled
+                kwargs=dict(allowed=lambda:True,roles=roles,provider_identity=identity,
+                    current_identity=lambda:identity,catalog=[{"slug":"fixture-gpt"}],
+                    session_for=lambda:session,deepseek_client=ds,capability_ready=lambda:True,
+                    now=lambda:101,control_transport=control_transport,data_transport=transport)
+                before=hs.read();before_calls=(len(calls),len(control_calls))
+                with self.assertRaises(provider.BudgetError):
+                    provider.start_reported_host(hs,p,"fixture",scheduler,Control(),ledger,ledger_lock,
+                        approved=False,**kwargs)
+                self.assertEqual(hs.read(),before)
+                self.assertEqual((len(calls),len(control_calls)),before_calls)
+                with patch.object(provider.ReportedProviderDecision,"__call__",mocked_transport):
+                    rid=provider.start_reported_host(hs,p,"fixture",scheduler,Control(),ledger,ledger_lock,
+                        approved=True,**kwargs)
+                    until=time.monotonic()+60
+                    while time.monotonic()<until:
+                        with scheduler.lock:
+                            if not scheduler.jobs:break
+                        time.sleep(.02)
+                    else:self.fail("fresh host did not finish")
+                state=hs.read();saved=state["runs"][rid]
+                cfg=state[provider.EXECUTION_CONSENTS][sid]
+                self.assertTrue(cfg["revoked"])
+                self.assertEqual(cfg["deadline"],f.session["expires"])
+                self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
+                self.assertEqual((saved["turns"],saved["tools"],saved["requests"]),(18,18,8))
+                self.assertEqual((saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),(80,120,0))
+                self.assertEqual((provider_calls.count("GPT"),provider_calls.count("DeepSeek")),(5,3))
+                self.assertEqual(f.computations,1)
+                self.assertEqual(calls.count("tick"),18)
+                self.assertEqual(calls.count("stop"),1)
+                self.assertEqual(state[provider.EXECUTION_STOPS][sid]["state"],"STOPPED")
+                self.assertTrue(db.stopped(f.root,pair,sid,lab_codec.PROFILE,contract_sha256=contract))
+                self.assertEqual((f.root/old_db.NAME).read_bytes(),old_bytes)
+                self.assertEqual(saved["hlt_memory_capture"]["count"],7)
+                print("CQ02_FRESH_HOST PASS two_cycles 18_ticks 8_AI_mocked 200_tokens one_stop no_manual_runtime",flush=True)
+                return
             consent=provider.ExecutionConsent.provision(hs,p,"fixture",issued=100,deadline=700,
                 roles=roles,provider_identity=identity,catalog=[{"slug":"fixture-gpt"}],
                 current_identity=lambda:identity,approved=True,capability_ready=lambda:True,

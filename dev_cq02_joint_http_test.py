@@ -202,6 +202,19 @@ class JointHTTP(unittest.TestCase):
                 self.assertTrue(all(x['diagnosis']=='REUSE_COMMITTED_DECISION_CANDIDATE'
                     for x in ev['recovery']['reservations']))
                 self.assertEqual(hs.read(),before_view)
+                proof=provider.saved_common_prefix(before_view,saved)
+                self.assertEqual(proof["committed"],18)
+                # Compare against the independent Lab candidate's actual
+                # durable journal and pure record projection, not Hub ticks.
+                from runner_rcv01_checkpoint_audit import audit_prefix
+                peer=audit_prefix(fresh.root, fresh.host._args["runtime"],
+                    pairing_id=p.pairing_id,session_id=p.session_id,
+                    contract_sha256=out["contract_sha256"])
+                self.assertEqual(peer["state"],"PREFIX_VERIFIED_LOCAL_ONLY")
+                self.assertEqual(provider.compare_common_prefix(proof,
+                    dict(schema=1,committed=peer["committed"],
+                         common_prefix_sha256=peer["common_prefix_sha256"]))["state"],"MATCH")
+                print("RCV01_COMMON_PREFIX PASS independent Hub and Lab full 18 committed rows",flush=True)
                 import copy
                 bad=copy.deepcopy(before_view)
                 bad['hlt_v2_sessions'][p.session_id]['ticks'][0]['result_sha256']='0'*64

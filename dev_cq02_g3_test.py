@@ -381,6 +381,25 @@ class G3Tests(unittest.TestCase):
         self.assertEqual(self.store.read(),state)
         self.assertEqual(calls,[b"fixture"])
 
+    def test_rcv01_common_prefix_canonical_and_exact(self):
+        entries=[dict(seq=1,request_sha256="a"*64,result_sha256="b"*64),
+                 dict(seq=2,request_sha256="c"*64,result_sha256="d"*64)]
+        kw=dict(pairing_id="1"*32,session_id="2"*32,contract_sha256="3"*64)
+        local=g3.common_prefix_proof(**kw,entries=entries)
+        payload=dict(schema=1,profile_sha256=codec.PROFILE_SHA256,**kw,entries=entries)
+        expected=hashlib.sha256(b"RCV01-COMMITTED-PREFIX-V1"+bytes([0])+
+            json.dumps(payload,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+        self.assertEqual(local,dict(schema=1,committed=2,common_prefix_sha256=expected))
+        self.assertEqual(g3.compare_common_prefix(local,local)["state"],"MATCH")
+        for peer in (g3.common_prefix_proof(**kw,entries=entries[:1]),
+            g3.common_prefix_proof(**dict(kw,session_id="4"*32),entries=entries),
+            g3.common_prefix_proof(**kw,entries=[dict(entries[0],result_sha256="f"*64),entries[1]])):
+            self.assertEqual(g3.compare_common_prefix(local,peer)["state"],"HOLD_REVIEW")
+        self.assertFalse(g3.compare_common_prefix(local,local)["automatic_retry"])
+        for bad in (entries[::-1],[dict(entries[0],result_sha256=None)],
+                    [dict(entries[0],seq=True)],[dict(entries[0],extra=1)]):
+            with self.assertRaises(g3.BudgetError):g3.common_prefix_proof(**kw,entries=bad)
+
     def test_old_foundation_distribution_without_v2_modules(self):
         import subprocess
         import zipfile

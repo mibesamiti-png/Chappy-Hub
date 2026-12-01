@@ -799,6 +799,47 @@ def _saved_journals(state,run):
     return ticks,decisions
 
 
+def common_prefix_proof(*,pairing_id,session_id,contract_sha256,entries):
+    """RCV-01 shared digest, identical to the independent Lab proposal.
+    Not a signature, current authorization, or continuation manifest.
+    """
+    need(_hex(pairing_id,32) and _hex(session_id,32) and _hex(contract_sha256),
+         "RCV_COMMON_IDENTITY")
+    need(type(entries) is list and len(entries)<=40,"RCV_COMMON_ENTRIES")
+    for i,row in enumerate(entries,1):
+        need(type(row) is dict and set(row)=={"seq","request_sha256","result_sha256"}
+             and type(row["seq"]) is int and row["seq"]==i
+             and _hex(row["request_sha256"]) and _hex(row["result_sha256"]),
+             "RCV_COMMON_ENTRY")
+    payload=dict(schema=1,profile_sha256=codec.PROFILE_SHA256,pairing_id=pairing_id,
+        session_id=session_id,contract_sha256=contract_sha256,entries=entries)
+    digest=hashlib.sha256(b"RCV01-COMMITTED-PREFIX-V1\x00"+codec.canonical(payload)).hexdigest()
+    return dict(schema=1,committed=len(entries),common_prefix_sha256=digest)
+
+
+def saved_common_prefix(state,run):
+    """Independent Hub proof from fully checked historical journal, no I/O."""
+    ticks,_=_saved_journals(state,run)
+    need(all(t["result"] is not None for t in ticks),"RCV_PENDING_MUTATION")
+    jb=run["hlt_v2_memory_binding"]["journal"]
+    return common_prefix_proof(pairing_id=jb["pairing_id"],session_id=jb["session_id"],
+        contract_sha256=jb["contract_sha256"],entries=[
+            {k:t[k] for k in ("seq","request_sha256","result_sha256")} for t in ticks])
+
+
+def compare_common_prefix(local,peer):
+    """Exact complete-prefix match only. Caller must independently authenticate
+    peer evidence and verify identity/closure; equality alone grants nothing.
+    """
+    for proof in (local,peer):
+        need(type(proof) is dict and set(proof)=={"schema","committed","common_prefix_sha256"}
+             and type(proof["schema"]) is int and proof["schema"]==1
+             and type(proof["committed"]) is int and 0<=proof["committed"]<=40
+             and _hex(proof["common_prefix_sha256"]),"RCV_COMMON_PROOF")
+    return dict(state="MATCH" if local==peer else "HOLD_REVIEW",
+        authority="NOT_ESTABLISHED",automatic_retry=False)
+
+
 def memory_projection(state,run):
     ticks,decisions=_saved_journals(state,run)
     return old.project_saved_hlt(ticks,decisions,communication_profile=codec.PROFILE_SHA256)

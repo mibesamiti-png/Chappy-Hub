@@ -8,6 +8,7 @@ import json
 import re
 from app import hlt_local as old
 from app import hlt_v2_codec as codec
+from app.siwc_protocol import strict_provider_egress
 
 from app.foundation_runtime import (STRICT_ROOT as ROOT, STRICT_MODE as ACCOUNTING_MODE,
     BudgetError, legacy_accounting_guard, sync_strict_runtime as sync_runtime,
@@ -214,13 +215,15 @@ class Reservations:
         return self.store.change(tx)
 
 
+@strict_provider_egress()
 def execute_bounded_request(runtime,ledger,ledger_lock,*,provider,model,
                             decision_sha256,request_body,authorized,send,
                             bound_adapter=installed_provider_bound,day=None):
     """Candidate Runtime + existing Ledger integration. No provider is enabled
     by this helper. A trusted installed adapter must send exactly these bytes
     once, prove total input/output limits, and return provider usage.
-    Caller must hold the application's exclusive host/egress control.
+    The shared process-local egress gate owns the reservation through settlement.
+    Current real transports remain ordinary-only; no strict live route is enabled.
     """
     from datetime import datetime,timezone
     runtime.check()

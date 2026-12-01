@@ -62,7 +62,8 @@ class JointHTTP(unittest.TestCase):
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
             old_path=desktop.prepare_setup(owner,approved=True,port=port,crypto=crypto)
-            old=desktop.DesktopBinding(owner,capacity.existing.scope,now=lambda:101,crypto=crypto)
+            runtime=dict(f.s,VERSION="0.8.62")
+            old=desktop.DesktopBinding(owner,runtime,now=lambda:101,crypto=crypto)
             owner.hlt_link=old
             old.revoke_inactive(approved=True)
             self.assertEqual(trials.previous_closed(old.root,crypto=crypto),"SETUP_ONLY_CLOSED")
@@ -72,7 +73,7 @@ class JointHTTP(unittest.TestCase):
             path=desktop.prepare_setup(owner,approved=True,port=port,crypto=crypto,fresh=True)
             self.assertEqual(path.parent,base/trials.TRIALS/"trial-01")
             self.assertEqual(path.name,old_path.name)
-            fresh=desktop.DesktopBinding(owner,capacity.existing.scope,now=lambda:101,crypto=crypto)
+            fresh=desktop.DesktopBinding(owner,runtime,now=lambda:101,crypto=crypto)
             owner.hlt_link=fresh
             self.assertEqual(fresh.root,path.parent)
             self.assertEqual(trials.roots(base),(old.root,fresh.root))
@@ -96,7 +97,7 @@ class JointHTTP(unittest.TestCase):
                 self.assertFalse(hs.read().get(provider.EXECUTION_CONSENTS))
                 with self.assertRaises(ValueError):
                     fresh.authorize_execution(f.f.record,approved=False)
-                fresh.authorize_execution(f.f.record,approved=True,seconds=600)
+                fresh.authorize_execution(f.session["queue_record"],approved=True,seconds=600)
                 fresh.attach_existing(approved=True)
                 self.assertEqual(client.fresh_execution_deadline(hs,p,"fixture",
                     allowed=lambda:True,now=lambda:101),701)

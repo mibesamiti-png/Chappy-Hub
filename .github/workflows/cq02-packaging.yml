@@ -69,12 +69,12 @@ jobs:
         if: runner.os == 'Linux'
         env:
           CHAPPY_QA01_TK: '1'
-        run: xvfb-run -a python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent
+        run: xvfb-run -a python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent dev_hlt_desktop_test.DesktopIntegrationTests.test_rcv01_actual_mixed_evidence_gui
       - name: Required guided GUI test (Windows)
         if: runner.os == 'Windows'
         env:
           CHAPPY_QA01_TK: '1'
-        run: python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent
+        run: python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent dev_hlt_desktop_test.DesktopIntegrationTests.test_rcv01_actual_mixed_evidence_gui
 
       - uses: actions/checkout@v4
         with:

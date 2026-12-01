@@ -182,6 +182,26 @@ class JointHTTP(unittest.TestCase):
                     recovery_wire.PROFILE,contract_sha256=out["contract_sha256"]))
                 self.assertEqual(saved["hlt_memory_capture"]["count"],7)
                 self.assertEqual(snapshot(old.root),before)
+                # Verify actual persisted v2 journals, not mocked evidence.
+                from app.hlt_desktop import DesktopLink
+                owner_view=NS(store=hs,scheduler=scheduler,ledger=ledger,ledger_lock=ledger_lock,
+                    hlt_v2_saved_journals=provider._saved_journals)
+                view=DesktopLink(owner_view,legacy)
+                sid='v2:'+p.session_id
+                before_view=hs.read()
+                ev=view.v2_evidence_view(before_view,sid)
+                self.assertEqual(ev['mutation_receipts'],18)
+                self.assertEqual(ev['decisions_committed'],8)
+                self.assertTrue(ev['provider_usage']['runtime_ledger_reconciled'])
+                self.assertEqual(ev['stop']['state'],'STOPPED')
+                self.assertEqual(hs.read(),before_view)
+                import copy
+                bad=copy.deepcopy(before_view)
+                bad['hlt_v2_sessions'][p.session_id]['ticks'][0]['result_sha256']='0'*64
+                with self.assertRaises((ValueError,provider.BudgetError)):
+                    view.v2_evidence_view(bad,sid)
+                self.assertEqual(hs.read(),before_view)
+                print("RCV01_V2_EVIDENCE PASS 18_committed 8_decisions ledger_match corrupted_digest_refused read_only",flush=True)
                 print("CQ02_RECOVERY_E2E PASS canceled_to_fresh_two_cycles old_bytes_unchanged 18_ticks 8_mocked_AI 200_tokens",flush=True)
             finally:
                 if fresh.lifecycle is not None:

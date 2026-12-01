@@ -529,7 +529,11 @@ class DesktopLink:
         ttk.Button(footer,text='閉じる',command=d.destroy).pack(side='right',padx=6,pady=6)
         state=self.o.store.read();ids=self.evidence_ids(state)
         chooser=ttk.Combobox(d,values=ids,state='readonly');chooser.pack(fill='x',padx=6,pady=4)
-        if ids:chooser.current(len(ids)-1)
+        if ids:
+            # Prefer latest executed v2, not a newer unexecuted setup.
+            executed=[i for i,sid in enumerate(ids) if sid.startswith('v2:')
+                and state.get('hlt_v2_execution_launches',{}).get(sid[3:],{}).get('run_id')]
+            chooser.current(executed[-1] if executed else len(ids)-1)
         info=tk.StringVar(value='実行を選択してください。公開・AI送信なし。')
         label=ttk.Label(d,textvariable=info,wraplength=650);label.pack(fill='x',padx=6)
         scroll=ttk.Scrollbar(d);scroll.pack(side='right',fill='y')
@@ -555,6 +559,7 @@ class DesktopLink:
                 text.configure(state='normal');text.delete('1.0','end')
                 text.insert('1.0',json.dumps(value,ensure_ascii=False,indent=2));text.configure(state='disabled')
             except Exception:
+                save_btn.configure(state='disabled');publish_btn.configure(state='disabled')
                 info.set('NEEDS_REVIEW / 証拠読み取り失敗')
                 text.configure(state='normal');text.delete('1.0','end');text.configure(state='disabled')
         def save():
@@ -711,7 +716,8 @@ class DesktopLink:
             self.settings_summary.set('実行終了 / '+str(row['runtime'])+
                 ' / 理由: '+str(row.get('reason') or '要確認')+
                 ' / 相手側停止: '+str(row['remote_stop'])+' / 保存履歴を確認')
-            self.settings_launch_run=None
+            # Retain selected identity while final peer-stop evidence settles.
+            if row['remote_stop']=='STOPPED':self.settings_launch_run=None
 
     def current_summary(self,rows):
         scheduled=[r for r in rows if r['scheduled']]
@@ -1082,6 +1088,7 @@ class DesktopLink:
                     if d.winfo_exists():button.configure(state='normal')
             d.after(100,ready)
         def setup_safe():
+            self.settings_launch_run=None
             try:setup()
             except Exception as exc:summary.set(setup_diagnostic(exc))
         def close_settings():

@@ -152,13 +152,24 @@ class JointHTTP(unittest.TestCase):
                         marker=f"{q['cycle']}:{q['stage']}:{k}:"
                         obj[k]=marker+capacity.sample("判",600-len(marker))
                         long_fields+=1
-                assembled=provider.assemble_payload(payload,template,q)
-                self.assertEqual(assembled,payload)
+                model=dict(payload)
+                if q["stage"]=="ANALYSIS":
+                    model["numeric_claims"]=[dict(field=k,value=v,unit=legacy.HLT_MEASUREMENT_UNITS[k])
+                                             for k,v in template["observed"].items()]
+                    prompt=provider.prepare_prompt(q,template,typed_analysis=True)
+                    max_prompt=max(max_prompt,len(prompt))
+                    checked=provider.verify_analysis(runtime.store.read(),runtime.id,q,model["numeric_claims"])
+                    self.assertEqual(checked["status"],"ALL_TYPED_VALUES_MATCH")
+                    wrong=[dict(x) for x in model["numeric_claims"]];wrong[0]["value"]+=1
+                    self.assertEqual(provider.verify_analysis(runtime.store.read(),runtime.id,q,wrong)["status"],"HOLD_MISMATCH")
                 raw=prompt.encode("utf-8")
-                provider.execute_bounded_request(runtime,ledger,ledger_lock,provider="fixture",
+                response=provider.execute_bounded_request(runtime,ledger,ledger_lock,provider="fixture",
                     model="fixture-bounded",decision_sha256=q["request_sha256"],
                     request_body=raw,authorized=lambda:True,bound_adapter=fixture_bound,
-                    send=lambda body:dict(usage=dict(input_tokens=10,output_tokens=15)))
+                    send=lambda body:dict(text=json.dumps(model,ensure_ascii=False),
+                                          usage=dict(input_tokens=10,output_tokens=15)))
+                assembled=provider.validate_decision_response(q,runtime,response)
+                self.assertEqual(assembled,payload)
                 decisions+=1
                 return assembled
             before=hs.read()
@@ -196,6 +207,30 @@ class JointHTTP(unittest.TestCase):
             self.assertEqual(len(hs.read()[provider.ROOT]),8)
             self.assertTrue(all(x["state"]=="SETTLED" for x in hs.read()[provider.ROOT].values()))
             self.assertEqual(decisions,8)
+            from app.foundation_store import LocalKnowledge
+            self.assertEqual(saved["hlt_memory_capture"]["status"],"CAPTURED")
+            self.assertEqual(saved["hlt_memory_capture"]["count"],7)
+            checks=[a for a in saved["hlt_provider_attempts"] if a["stage"]=="ANALYSIS"]
+            self.assertEqual(len(checks),2)
+            self.assertEqual(sum(len(a["numeric_review"]["comparisons"]) for a in checks),14)
+            reopened=Store(FileFixtureVault(root/"hub.json"))
+            knowledge=LocalKnowledge(reopened,"fixture")
+            self.assertEqual(knowledge.find(provider.knowledge_facts)["total"],7)
+            self.assertEqual(provider.capture_terminal_memory(reopened,"fixture",rt.id)["knowledge_ids"],
+                             saved["hlt_memory_capture"]["knowledge_ids"])
+            # Tamper only a copied local snapshot, never the original results.
+            import copy
+            altered=copy.deepcopy(reopened.read())
+            altered["runs"][rt.id]["hlt_provider_attempts"][0]["response_validation"]="REJECTED"
+            # Numeric review corruption must prevent new capture in a disposable copy.
+            a=next(a for a in altered["runs"][rt.id]["hlt_provider_attempts"] if a["stage"]=="ANALYSIS")
+            a["numeric_review"]["status"]="HOLD_MISMATCH"
+            bad=Store(FileFixtureVault(root/"bad-memory.json"))
+            bad.change(lambda s:s.update(altered))
+            before_bad=bad.read()
+            with self.assertRaises(provider.BudgetError):provider.capture_terminal_memory(bad,"fixture",rt.id)
+            self.assertEqual(bad.read(),before_bad)
+            print("CQ02_TYPED_MEMORY PASS 14_matches 7_unique_facts durable_reopen no_duplicate mismatch_refused",flush=True)
             # A terminal STOPPED run must not reopen the execution adapter.
             # Renew only the control proof for explicit status/stop/receipt.
             cc=control.ControlClient(hs,p,transport=control_transport,
@@ -225,7 +260,7 @@ class JointHTTP(unittest.TestCase):
             print("CQ02_JOINT_HTTP "+json.dumps(dict(cycles=2,ticks=18,decisions=decisions,
                 actual_compute=1,long_fields=long_fields,max_prompt_chars=max_prompt,
                 http_calls=len(calls),control_http_calls=len(control_calls),same_port_control=True,
-                explicit_execution_link=True,scheduler=True,strict_reservations=8,fixture_usage_tokens=200,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
+                explicit_execution_link=True,scheduler=True,strict_reservations=8,typed_matches=14,knowledge_facts=7,fixture_usage_tokens=200,hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
                 independent_dispatch=True,fixture_listener=False,independent_control=True,
                 lab_host_candidate=True,product_source_modules=True,
                 dynamic_kernel_clone=False,ast_validator_rewrite=False,

@@ -26,6 +26,39 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
       - run: python scripts/bundle_hlt.py --check
+      - name: Build reviewed candidate manifest from exact Git blobs
+        if: runner.os == 'Linux'
+        run: |
+          python - <<'PY'
+          import hashlib, json, pathlib, subprocess
+          from app.integrated_update import CHANNEL, UPDATE_FILES, validate
+          def blob(ref, name):
+              return subprocess.check_output(["git","show",f"{ref}:{name}"])
+          commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
+          official=json.loads(blob("HEAD","integrated-update-manifest.json"))
+          assert official["revision"]==35 and official["channel"]==CHANNEL
+          files={}
+          for name in UPDATE_FILES:
+              data=blob(commit,name)
+              assert len(data)<=2*1024*1024
+              compile(data,name,"exec")
+              files[name]=hashlib.sha256(data).hexdigest()
+          assert sum(len(blob(commit,name)) for name in UPDATE_FILES)<=8*1024*1024
+          changed=[name for name,digest in files.items() if official["files"][name]!=digest]
+          assert "app/integrated_ui.py" in changed and "app/siwc_transport.py" in changed
+          candidate=validate(dict(channel=CHANNEL,commit=commit,revision=36,
+              notes="CQ02 candidate only: v2 fixed synthetic communication and explicit finite reported-use consent. No automatic execution. Release requires coordinated Lab version and owner-approved local run.",files=files))
+          out=pathlib.Path("candidate-integrated-update-manifest.json")
+          out.write_text(json.dumps(candidate,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+          print("CQ02_DISTRIBUTION_CANDIDATE",commit,len(files),"changed",changed)
+          PY
+      - name: Retain unpublished candidate manifest
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cq02-unpublished-integrated-manifest
+          path: candidate-integrated-update-manifest.json
+          if-no-files-found: error
       - run: python -m unittest -v dev_cq02_control_test dev_cq02_packaging_test dev_hlt_local_test dev_hlt_desktop_test
 
       - uses: actions/checkout@v4

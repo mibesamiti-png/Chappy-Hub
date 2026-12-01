@@ -453,7 +453,11 @@ def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
             raise
         finally:
             try:
-                if consent is not None:consent.revoke()
+                if consent is not None:
+                    # Separate stop authority; local consent is revoked before
+                    # reconnecting solely to send the authenticated stop.
+                    stop_consented_peer(consent,control_transport=link.control.transport,
+                        data_transport=link.data_transport,now=link.now)
             finally:link.close()
     with scheduler.lock:
         need(not scheduler.updating and (consent is None or not scheduler.jobs) and not any(
@@ -833,3 +837,77 @@ def prepare_consented_execution(consent,scheduler,control,*,allowed,
         if link is not None:link.close()
         consent.revoke()
         raise
+
+
+EXECUTION_STOPS="hlt_v2_stop_observations"
+
+
+def stop_consented_peer(consent,*,control_transport=None,data_transport=None,now=None):
+    """Separate stop-only authority for the exact previously bound peer.
+    Persist local revocation/latch and one stop intent before network.
+    A lost reply or process interruption is UNKNOWN, never automatic resend.
+    No saved key duplication, provider call, new execution grant or v1 fallback.
+    """
+    import time
+    from app import hlt_v2_client as client, hlt_v2_contract as contract
+    now=now or (lambda:int(time.time()))
+    need(type(consent) is ExecutionConsent,"EXECUTION_CONSENT_BINDING")
+    p=consent.pairing;store=consent.store;sid=p.session_id
+    consent.revoke()
+    def local(state):
+        row=state.get(EXECUTION_CONSENTS,{}).get(sid)
+        launch=state.get(EXECUTION_LAUNCHES,{}).get(sid)
+        need(type(row) is dict and consent._static(row)==consent.identity
+             and row.get("revoked") is True and row.get("pairing_id")==p.pairing_id
+             and row.get("port")==p.port and row.get("app")==p.app
+             and row.get("session_id")==sid
+             and type(launch) is dict and launch.get("consent_sha256")==consent.identity
+             and launch.get("state")=="BOUND","STOP_BINDING")
+        j=state.get(client.NAMESPACE,{}).get(sid)
+        need(type(j) is dict and j.get("schema")==2 and j.get("binding")=={
+             k:row[k] for k in ("profile_sha256","contract_sha256","pairing_id","session_id","project","app","port")},
+             "STOP_BINDING")
+        return row,j
+    def claim(state):
+        row,j=local(state);j["stop_latched"]=True
+        stops=state.setdefault(EXECUTION_STOPS,{})
+        prior=stops.get(sid)
+        if prior is not None:
+            need(prior.get("consent_sha256")==consent.identity,"STOP_BINDING")
+            return False
+        stops[sid]=dict(consent_sha256=consent.identity,state="PENDING",reason="STOP_UNCONFIRMED")
+        return True
+    if not store.change(claim):
+        saved=store.read()[EXECUTION_STOPS][sid]
+        return "STOPPED" if saved.get("state")=="STOPPED" else "UNKNOWN"
+    def permitted():
+        state=store.read();row,j=local(state)
+        stop=state[EXECUTION_STOPS][sid]
+        return (j["stop_latched"] is True and stop==dict(consent_sha256=consent.identity,
+                    state="PENDING",reason="STOP_UNCONFIRMED"))
+    result="UNKNOWN";reason="STOP_UNCONFIRMED";cc=None
+    try:
+        cc=contract.ControlClient(store,p,transport=control_transport or client.control_post,
+                                  allowed=permitted,now=now)
+        pin=cc.reconnect()
+        row,_=local(store.read())
+        need(pin["contract_sha256"]==row["contract_sha256"],"STOP_BINDING")
+        journal=client.Journal(store,p,consent.project,contract_sha256=pin["contract_sha256"],
+                               pin_reader=cc.connection.read)
+        c=client.Client(journal,allowed=lambda op:op=="stop" and permitted(),
+                        transport=data_transport or client.loopback_post,now=now)
+        reply=c.call("stop")
+        if reply==dict(state="STOPPED",reason="REVOKED"):
+            result="STOPPED";reason="REVOKED"
+    except Exception:
+        pass
+    finally:
+        if cc is not None:cc.connection.invalidate()
+    def finish(state):
+        local(state)
+        stop=state[EXECUTION_STOPS][sid]
+        need(stop==dict(consent_sha256=consent.identity,state="PENDING",reason="STOP_UNCONFIRMED"),
+             "STOP_BINDING")
+        stop.update(state=result,reason=reason)
+    store.change(finish)
+    return result

@@ -72,3 +72,82 @@ class ControlTests(unittest.TestCase):
             with self.assertRaisesRegex(codec.CodecError,"CONTROL_SESSION_ALREADY_BOUND"):initial.setup("p")
             with self.assertRaisesRegex(codec.CodecError,"CONTROL_SETUP_NOT_CONFIRMED"):initial.reconnect()
             print("CQ02_CONTROL_CLIENT PASS four_step_setup two_step_reconnect no_retry no_grant fixture_peer")
+
+
+    def test_desktop_exchange_with_independent_lab_http(self):
+        import os
+        import sys
+        import ast
+        from types import SimpleNamespace as NS
+        lab=os.environ.get("CHAPPY_HLT_V2_LAB")
+        if not lab:self.skipTest("pinned independent Lab source required")
+        sys.path[:0]=[str(Path(lab)/"operations"),str(Path(lab)/"tests")]
+        from runner_hlt_v2_control import ControlHost,provision,NAME
+        from runner_hlt_lifecycle import ListenerLifecycle
+        from runner_hlt_v2_journal import NAME as JOURNAL
+        from runner_synthetic_cycles import SESSION
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            lr=root/"lab";lr.mkdir()
+            hs=Store(FileFixtureVault(root/"hub.json"))
+            hs.change(lambda s:s.setdefault("projects",{}).update(p={"root":str(root)}))
+            pair="a"*32;sid="b"*32;key=b"x"*32
+            provision(lr,pair,sid,approved=True)
+            host=ControlHost(lr,key,pair,sid,allowed=lambda:True,now=lambda:101,fixture_ephemeral=True)
+            life=ListenerLifecycle(host,0);life.start()
+            try:
+                p=old.Pairing(life._server.server_port,pair,sid,key)
+                before=hs.read();lab_before=(lr/NAME).read_bytes()
+                self.assertEqual(wire.control_setup_mode(hs,p,"p"),"SETUP")
+                with self.assertRaises(codec.CodecError):
+                    wire.exchange_control(hs,p,"p",mode="SETUP",approved=False,allowed=lambda:True,now=lambda:101)
+                self.assertEqual(hs.read(),before)
+                self.assertEqual((lr/NAME).read_bytes(),lab_before)
+                calls=[]
+                def transport(port,raw):
+                    calls.append(codec.decode(raw)["op"])
+                    return wire.control_post(port,raw)
+                # Exercise the actual desktop method, with only the protected
+                # file decoding replaced by its already verified fixture key.
+                source=Path(__file__).resolve().parent/"app/integrated_ui.py"
+                cls=next(n for n in ast.parse(source.read_text(encoding="utf-8")).body
+                         if isinstance(n,ast.ClassDef) and n.name=="IntegratedApp")
+                method=next(n for n in cls.body if isinstance(n,ast.FunctionDef)
+                            and n.name=="hlt_v2_prepare_control")
+                def exchange(*args,**kw):
+                    return wire.exchange_control(*args,**kw,transport=transport,now=lambda:101)
+                ns={"hlt_v2_modules":lambda:{"v2_client":NS(
+                    import_protected_pairing=lambda _:p,control_setup_mode=wire.control_setup_mode,
+                    exchange_control=exchange)},"ProtocolError":old.HLTError}
+                exec(compile(ast.Module(body=[method],type_ignores=[]),"<desktop>","exec"),ns)
+                owner=NS(store=hs,scheduler=NS(jobs={},updating=False),busy=False,lab_open=False,
+                         hlt_link=NS(active=lambda:False))
+                prepare=ns["hlt_v2_prepare_control"]
+                run,mode=prepare(owner,"fixture","p")
+                self.assertEqual(mode,"SETUP")
+                self.assertEqual(hs.read(),before)
+                out=run(approved=True,allowed=lambda:True)
+                self.assertEqual(out["state"],"CONTROL_CONFIRMED")
+                self.assertEqual(out["contract_sha256"],host.read_binding()["contract_sha256"])
+                self.assertEqual(out["authority"],"NOT_ESTABLISHED")
+                self.assertFalse(out["production_execution"])
+                self.assertEqual(calls,["OFFER","CONFIRM","RECONNECT","PROVE"])
+                owner.store=Store(FileFixtureVault(root/"hub.json"))
+                run,mode=prepare(owner,"fixture","p")
+                self.assertEqual(mode,"RECONNECT")
+                self.assertEqual(run(approved=True,allowed=lambda:True),out)
+                self.assertEqual(calls[-2:],["RECONNECT","PROVE"])
+                self.assertEqual(len(calls),6)
+                state=owner.store.read()
+                self.assertFalse(state.get("hlt_project_bindings"))
+                self.assertFalse(state.get("hlt_v2_sessions"))
+                self.assertFalse(state.get("runs"))
+                self.assertFalse((lr/JOURNAL).exists())
+                self.assertFalse((lr/SESSION).exists())
+                owner.store.change(lambda s:s["projects"]["p"].update(root=str(lr)))
+                with self.assertRaises(codec.CodecError):prepare(owner,"fixture","p")
+                self.assertEqual(len(calls),6)
+                print("CQ02_DESKTOP_CONTROL PASS independent_http four_setup two_reconnect no_grant no_ai")
+            finally:
+                life.begin_drain();life._drain.join(timeout=15)
+                self.assertTrue(life.drained())

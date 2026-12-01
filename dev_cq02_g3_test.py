@@ -459,3 +459,65 @@ assert 'app.hlt_v2_provider' not in sys.modules
         self.assertIn("CONTROL_STATE_NEEDS_REVIEW",out["blockers"])
         self.assertIn("STRICT_ACCOUNTING_NEEDS_REVIEW",out["blockers"])
         print("CQ02_READINESS PASS saved_not_live blocked no_authority no_mutation",flush=True)
+
+
+    def test_finite_v2_consent_separate_from_control(self):
+        from app import hlt_v2_contract as c
+        from copy import deepcopy
+        store=self.store
+        p=legacy.Pairing(47831,"a"*32,"b"*32,b"x"*32)
+        ids=dict(pairing_id=p.pairing_id,session_id=p.session_id)
+        hub=c.offer("HUB","c"*32);lab=c.offer("LAB","d"*32)
+        t=c.transcript(hub,lab,**ids)
+        pin=c.pin_candidate(p.key,"HUB",hub,lab,**ids,
+            hub_confirmation=c.confirmation(p.key,"HUB",t),lab_confirmation=c.confirmation(p.key,"LAB",t))
+        project="fixture-project";root=str(Path(self.tmp.name).resolve())
+        def setup(s):
+            s.setdefault("projects",{})[project]={"root":root}
+            s[c.PIN_KEY]={p.session_id:pin}
+            s[c.CONTROL_INTENTS]={p.session_id:dict(state="CONFIRMED",project=project,**ids,
+                profile_sha256=codec.PROFILE_SHA256,contract_sha256=c.digest(t),
+                project_root_sha256=c.digest(root))}
+        store.change(setup)
+        roles={stage:dict(provider="DeepSeek",model="deepseek-flash") if stage in ("CRITIQUE","REASSESS")
+               else dict(provider="GPT",model="fixture-gpt") for stage in legacy.STAGES}
+        identities={"GPT":"1"*64,"DeepSeek":"2"*64}
+        current=[dict(identities)];ready=[True]
+        kw=dict(issued=100,deadline=700,roles=roles,provider_identity=identities,
+                catalog=[{"slug":"fixture-gpt"}],current_identity=lambda:current[0],approved=True)
+        before=store.read()
+        with self.assertRaisesRegex(g3.BudgetError,"UNSUPPORTED_CAPABILITY"):
+            g3.ExecutionConsent.provision(store,p,project,**kw)
+        for changes in (dict(approved=False),dict(policy="REPORTED_USAGE_STOP"),dict(tokens=30001),
+                        dict(deadline=1901),dict(max_decisions=11),dict(catalog=[])):
+            with self.assertRaises(g3.BudgetError):
+                g3.ExecutionConsent.provision(store,p,project,capability_ready=lambda:True,**dict(kw,**changes))
+            self.assertEqual(store.read(),before)
+        consent=g3.ExecutionConsent.provision(store,p,project,capability_ready=lambda:ready[0],**kw)
+        row=consent.snapshot()
+        self.assertNotIn("key",row)
+        self.assertNotIn(p.key.hex(),str(row))
+        self.assertTrue(consent.active(100))
+        self.assertFalse(consent.active(99));self.assertFalse(consent.active(700))
+        self.assertNotIn("hlt_v2_sessions",store.read())
+        self.assertEqual(store.read()["runs"],before["runs"])
+        self.assertEqual(store.read()[c.CONTROL_INTENTS],before[c.CONTROL_INTENTS])
+        reopened=Store(FileFixtureVault(self.path))
+        cc=g3.ExecutionConsent(reopened,p,project,current_identity=lambda:current[0],
+                               capability_ready=lambda:ready[0])
+        self.assertTrue(cc.active(101))
+        current[0]={"GPT":"3"*64,"DeepSeek":"2"*64}
+        self.assertFalse(cc.active(101))
+        current[0]=dict(identities);ready[0]=False
+        self.assertFalse(cc.active(101))
+        ready[0]=True
+        with self.assertRaisesRegex(g3.BudgetError,"EXECUTION_CONSENT_EXISTS"):
+            g3.ExecutionConsent.provision(reopened,p,project,capability_ready=lambda:True,**kw)
+        # A changed project must stop execution but not prevent local revocation.
+        reopened.change(lambda s:s["projects"][project].update(root=root+"/changed"))
+        self.assertFalse(cc.active(101))
+        cc.revoke()
+        reopened.change(lambda s:s["projects"][project].update(root=root))
+        self.assertFalse(cc.active(101))
+        self.assertTrue(reopened.read()[g3.EXECUTION_CONSENTS][p.session_id]["revoked"])
+        print("CQ02_EXECUTION_CONSENT PASS strict_default_refusal finite_identity expiry revoke no_grant_from_control",flush=True)

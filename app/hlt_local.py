@@ -1203,7 +1203,11 @@ def local_memory_projection(state, run):
     pairing=Pairing(cfg["port"],cfg["pairing_id"],sid,bytes.fromhex(cfg["key"]),cfg["app"])
     j=StoreJournal(snapshot,pairing,project)
     d=DecisionJournal(j,SimpleNamespace(store=snapshot,project=project,id=rid))
-    ticks=j.snapshot()["ticks"];decisions=d.snapshot()["decisions"]
+    return project_saved_hlt(j.snapshot()["ticks"],d.snapshot()["decisions"])
+
+
+def project_saved_hlt(ticks,decisions,*,communication_profile=None):
+    """Shared saved receipt/decision projection; caller validates journal identity."""
     contexts={};measurements=[];compute=0
     for t in ticks:
         result=t["result"]
@@ -1244,7 +1248,7 @@ def local_memory_projection(state, run):
         q=contexts[identity];p=entry["answer"]["payload"]
         template=trading_lab_template(q)
         validate_provider_payload(p,template)
-        validate_acceptance_payload(p,template,q)
+        validate_acceptance_payload(p,template,q,communication_profile=communication_profile)
         last={"provenance":"SAVED_DECISION_UNVERIFIED_CLAIM","status":"SAVED",
             "cycle":entry["cycle"],"stage":entry["stage"],"answer_sha256":entry["answer_sha256"],
             "payload":p}
@@ -1271,7 +1275,13 @@ def verify_hlt_analysis_claims(state,run_id,request,claims):
     from app.foundation_store import LocalKnowledge
     r=state.get("runs",{}).get(run_id)
     require(type(r) is dict and r.get("id")==run_id and request["stage"]=="ANALYSIS","HLT_TYPED_ANALYSIS_SCOPE")
-    view=local_memory_projection(state,r)
+    return compare_hlt_analysis_claims(r,request,claims,local_memory_projection(state,r))
+
+
+def compare_hlt_analysis_claims(r,request,claims,view):
+    """Shared typed comparison with a validated version-specific projection."""
+    from app.foundation_store import LocalKnowledge
+    run_id=r["id"]
     matches=[x for x in view["measurements"]["results"]
              if x["cycle"]==request["cycle"] and x["request_sha256"]==request["request_sha256"]]
     require(len(matches)==1,"HLT_TYPED_ANALYSIS_EVIDENCE")

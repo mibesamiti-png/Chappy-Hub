@@ -34,7 +34,8 @@ def hlt_modules():
     # Signed/pinned application source only. No sys.path installation or model code.
     import types
     modules={}
-    for name,source in HLT_SOURCES.items():
+    for name in ('local','desktop'):
+        source=HLT_SOURCES[name]
         module=types.ModuleType('app._bundled_hlt_'+name)
         exec(compile(source,'<reviewed-hlt/'+name+'>','exec'),module.__dict__)
         modules[name]=module

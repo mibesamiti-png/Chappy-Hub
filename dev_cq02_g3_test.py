@@ -384,3 +384,78 @@ assert 'app.hlt_v2_provider' not in sys.modules
             with self.assertRaisesRegex(DeepSeekError,"通信エラー"):ds.response([],"fixture")
             self.assertEqual(gpt.call_count,1);self.assertEqual(deep.call_count,1)
         print("CQ02_EGRESS PASS ordinary_concurrency strict_exclusion both_transports release",flush=True)
+
+
+    def test_settled_invalid_response_is_recorded_without_retry(self):
+        import threading
+        from app.collaboration_ledger import Ledger
+        from unittest.mock import patch
+        cases=[(None,"PLAN","MODEL_FORMAT",False),
+               ("not JSON","PLAN","MODEL_FORMAT",True),
+               ("x"*(codec.FRAME_BYTES+1),"PLAN","MODEL_FORMAT",False),
+               ("\ud800","PLAN","MODEL_FORMAT",False),
+               ("{}","ANALYSIS","TYPED_EVIDENCE",True)]
+        for i,(raw,stage,reason,retained) in enumerate(cases):
+            with self.subTest(i=i):
+                store=Store(FileFixtureVault(Path(self.tmp.name)/("invalid-"+str(i)+".json")))
+                rt=Runtime(store,"fixture","fixture-project",Budget(tokens=100),Control())
+                ledger=Ledger(FileFixtureVault(Path(self.tmp.name)/("invalid-ledger-"+str(i)+".json")))
+                q=dict(cycle=1,stage=stage,request_sha256="a"*64)
+                calls=[]
+                def send(body):
+                    calls.append(body)
+                    return dict(text=raw,usage=dict(input_tokens=10,output_tokens=15))
+                def execute(_,runtime):
+                    response=g3.execute_bounded_request(runtime,ledger,threading.RLock(),
+                        provider="fixture",model="fixture-bounded",decision_sha256=q["request_sha256"],
+                        request_body=b"fixture",authorized=lambda:True,send=send,
+                        bound_adapter=fixture_bound,day=self.day)
+                    return g3.validate_decision_response(q,runtime,response)
+                with self.assertRaises(g3.BudgetError):
+                    rt.run("fixture",execute,lambda *_:self.fail("unexpected commit"))
+                saved=store.read()["runs"][rt.id]
+                a=saved["hlt_provider_attempts"][0]
+                self.assertEqual((a["response_validation"],a["validation_error"]),("REJECTED",reason))
+                self.assertEqual(a["response_text_retained"],retained)
+                self.assertEqual(a["provider_response"],raw if retained else None)
+                if type(raw) is str and raw!="\ud800":
+                    self.assertEqual(a["provider_response_sha256"],hashlib.sha256(raw.encode()).hexdigest())
+                self.assertEqual((saved["requests"],saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),(1,10,15,0))
+                self.assertEqual(saved["state"],"needs_review")
+                self.assertEqual(calls,[b"fixture"])
+        print("CQ02_INVALID_RESPONSE PASS 5_rejected exact_or_hash_only settled_usage no_retry",flush=True)
+
+    def test_installed_readiness_is_closed_and_read_only(self):
+        from app import hlt_v2_contract as c
+        from copy import deepcopy
+        state=dict(projects={"fixture":{"root":"private fixture root"}})
+        self.assertIn("NO_CONFIRMED_LOCAL_CONTRACT",g3.installed_execution_readiness(state,"fixture")["blockers"])
+        pair="a"*32;sid="b"*32;key=b"x"*32
+        hub=c.offer("HUB","c"*32);lab=c.offer("LAB","d"*32)
+        ids=dict(pairing_id=pair,session_id=sid)
+        t=c.transcript(hub,lab,**ids)
+        pin=c.pin_candidate(key,"HUB",hub,lab,**ids,
+            hub_confirmation=c.confirmation(key,"HUB",t),lab_confirmation=c.confirmation(key,"LAB",t))
+        state[c.PIN_KEY]={sid:pin}
+        state[c.CONTROL_INTENTS]={sid:dict(state="CONFIRMED",project="fixture",**ids,
+            profile_sha256=codec.PROFILE_SHA256,contract_sha256=c.digest(t),
+            project_root_sha256=c.digest(state["projects"]["fixture"]["root"]))}
+        before=deepcopy(state)
+        out=g3.installed_execution_readiness(state,"fixture")
+        self.assertEqual(out["local_confirmed_contracts"],1)
+        self.assertEqual(out["live_peer"],"NOT_CHECKED")
+        self.assertEqual(out["state"],"BLOCKED")
+        self.assertFalse(out["production_execution"])
+        self.assertEqual(out["authority"],"NOT_ESTABLISHED")
+        self.assertIn("PROVIDER_HARD_TOKEN_BOUND_UNPROVEN",out["blockers"])
+        self.assertIn("INSTALLED_EXECUTION_GRANT_UNAVAILABLE",out["blockers"])
+        self.assertNotIn("private fixture root",str(out))
+        self.assertNotIn(sid,str(out))
+        self.assertEqual(state,before)
+        state["projects"]["fixture"]["root"]="changed"
+        state[g3.ROOT]={"fixture":{"state":"UNKNOWN"}}
+        out=g3.installed_execution_readiness(state,"fixture")
+        self.assertEqual(out["local_confirmed_contracts"],0)
+        self.assertIn("CONTROL_STATE_NEEDS_REVIEW",out["blockers"])
+        self.assertIn("STRICT_ACCOUNTING_NEEDS_REVIEW",out["blockers"])
+        print("CQ02_READINESS PASS saved_not_live blocked no_authority no_mutation",flush=True)

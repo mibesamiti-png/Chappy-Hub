@@ -319,3 +319,68 @@ assert 'app.hlt_v2_provider' not in sys.modules
         result=subprocess.run([sys.executable,"-I","-c",script,str(dest)],
                               cwd=dest,capture_output=True,text=True,timeout=30)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_provider_transport_interlock(self):
+        """Actual installed transport entry points, fake HTTP only."""
+        import threading
+        import time
+        from unittest.mock import patch
+        from app.siwc_protocol import ProtocolError
+        from app.siwc_login import Session
+        from app.siwc_transport import infer_once
+        from app.deepseek_provider import DeepSeekClient,DeepSeekError
+        from app.collaboration_ledger import Ledger
+        session=Session("fixture","subject","secret","id","refresh",
+                        "resource.invoke chatgpt.tokens.use.direct",time.time()+100)
+        request=dict(model="fixture",input=[],store=False,stream=True)
+        ds=DeepSeekClient("sk-syntheticfixture")
+        ledger=Ledger(FileFixtureVault(Path(self.tmp.name)/"egress-ledger.json"))
+        lock=threading.RLock()
+        kw=dict(provider="fixture",model="fixture-bounded",decision_sha256="a"*64,
+                request_body=b"fixture",authorized=lambda:True,bound_adapter=fixture_bound,day=self.day)
+        entered=threading.Barrier(3)
+        release=threading.Event()
+        def interrupted(*args,**kwargs):
+            entered.wait(timeout=5)
+            if not release.wait(5):raise AssertionError("fixture deadline")
+            raise OSError("fixture")
+        # Normal GPT and DeepSeek calls can still overlap. Strict acquisition
+        # must refuse before either Store reservation or Ledger mutation.
+        with patch("app.siwc_transport.build_opener") as gpt,patch("app.deepseek_provider.build_opener") as deep:
+            gpt.return_value.open.side_effect=interrupted
+            deep.return_value.open.side_effect=interrupted
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a=pool.submit(infer_once,session,request)
+                b=pool.submit(ds.response,[],"fixture")
+                try:
+                    entered.wait(timeout=5)
+                    before=self.store.read()
+                    with self.assertRaisesRegex(ProtocolError,"PROVIDER_EGRESS_BUSY"):
+                        g3.execute_bounded_request(self.rt,ledger,lock,send=lambda _:self.fail("sent"),**kw)
+                    self.assertEqual(self.store.read(),before)
+                    self.assertFalse(ledger._rows()[1])
+                finally:release.set()
+                with self.assertRaisesRegex(ProtocolError,"transport interrupted"):a.result(timeout=5)
+                with self.assertRaisesRegex(DeepSeekError,"通信エラー"):b.result(timeout=5)
+        # While strict reservation is in flight, neither real provider
+        # entry point may reach the HTTP opener, even from the same thread.
+        with patch("app.siwc_transport.build_opener") as gpt,patch("app.deepseek_provider.build_opener") as deep:
+            def send(raw):
+                with self.assertRaisesRegex(ProtocolError,"STRICT_PROVIDER_EGRESS_BUSY"):
+                    infer_once(session,request)
+                with self.assertRaisesRegex(DeepSeekError,"STRICT_PROVIDER_EGRESS_BUSY"):
+                    ds.response([],"fixture")
+                with self.assertRaisesRegex(ProtocolError,"PROVIDER_EGRESS_BUSY"):
+                    g3.execute_bounded_request(self.rt,ledger,lock,send=lambda _:self.fail("sent"),**kw)
+                gpt.assert_not_called();deep.assert_not_called()
+                return {"usage":{"input_tokens":10,"output_tokens":15}}
+            g3.execute_bounded_request(self.rt,ledger,lock,send=send,**kw)
+            self.assertEqual(self.rt.data["requests"],1)
+            # Verify the gate releases after settlement; no actual network.
+            gpt.return_value.open.side_effect=OSError("fixture")
+            deep.return_value.open.side_effect=OSError("fixture")
+            with self.assertRaisesRegex(ProtocolError,"transport interrupted"):infer_once(session,request)
+            with self.assertRaisesRegex(DeepSeekError,"通信エラー"):ds.response([],"fixture")
+            self.assertEqual(gpt.call_count,1);self.assertEqual(deep.call_count,1)
+        print("CQ02_EGRESS PASS ordinary_concurrency strict_exclusion both_transports release",flush=True)

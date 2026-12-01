@@ -80,6 +80,8 @@ class Runtime:
         self.check()
         # Reserve request capacity atomically across parallel sessions.
         def reserve(s):
+            from app.hlt_v2_provider import legacy_accounting_guard
+            legacy_accounting_guard(s,self.id)
             limits=s.get('usage_limits',{})
             day=datetime.now(timezone.utc).astimezone().date().isoformat()
             project_key=day+' / '+self.project
@@ -101,6 +103,10 @@ class Runtime:
         self.notify('run',self.id)
 
     def on_response(self,response):
+        # A strict reservation owns its response accounting. Never use both paths.
+        from app.hlt_v2_provider import ACCOUNTING_MODE, BudgetError
+        if self.store.read().get('runs',{}).get(self.id,{}).get('provider_accounting')==ACCOUNTING_MODE:
+            raise BudgetError('STRICT_RUNTIME_NO_LEGACY_ACCOUNTING')
         usage=response.get('usage')
         measured={'input_tokens':0,'output_tokens':0,'usage_missing':0}
         if not isinstance(usage,dict) or any(type(usage.get(k))is not int or usage[k]<0 for k in ('input_tokens','output_tokens')):
@@ -143,7 +149,11 @@ class Runtime:
             self.state('stopped' if self.control.stop.is_set() else 'budget_reached')
         except Exception as exc:
             # Only reviewed checkpoints may resume. No automatic replay of ambiguous tool effects.
-            if self.data['phase']=='request_in_flight':
+            from app.hlt_v2_provider import ACCOUNTING_MODE, mark_strict_failure
+            if self.data.get('provider_accounting')==ACCOUNTING_MODE:
+                # Already recorded strict uncertainty or settle it exactly once.
+                mark_strict_failure(self)
+            elif self.data['phase']=='request_in_flight':
                 self.data['usage_missing']+=1
                 def missing(s):
                     day=self.data.get('request_day')

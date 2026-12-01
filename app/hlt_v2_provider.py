@@ -269,3 +269,112 @@ def execute_bounded_request(runtime,ledger,ledger_lock,*,provider,model,
     finally:
         if lid is not None:
             with ledger_lock:ledger.finish_unknown(lid)
+
+
+class DecisionJournal(old.DecisionJournal):
+    """Reuse claim/clock/replay logic with a separate v2 storage namespace."""
+    namespace="hlt_v2_decisions"
+    def answer_digest(self,answer):
+        return codec.journal_result_digest(answer)
+    def record_bytes(self,row):
+        return codec.canonical(row)
+    def validate_saved_answer(self,answer):
+        old.decision(answer)
+        need(len(codec.canonical(answer["payload"]))<=codec.PAYLOAD_BYTES,"DECISION_CAPACITY")
+        return answer
+    def validate_answer(self,answer):
+        return self.validate_saved_answer(answer)
+
+
+def unsupported_execution_capability():
+    # The installed provider route is not proven. Never treat a fixture
+    # adapter or successful control exchange as an execution capability.
+    return False
+
+
+def submit_execution(link,runtime,decisions,scheduler,*,allowed,decide,
+                     capability_ready=unsupported_execution_capability):
+    """Connect an already authorized ExecutionLink to the existing scheduler.
+    No grant is created here. Trusted host must provide current consent,
+    provider identity, exclusive application egress and a proven capability.
+    The default installed path refuses. A decision adapter must use strict
+    reservations; normal Runtime accounting is not sufficient.
+    """
+    from app.foundation_projects import validate_root,project_lock
+    need(capability_ready() is True,"UNSUPPORTED_CAPABILITY:PROVIDER_HARD_TOKEN_BOUND")
+    need(decisions.j is link.journal and decisions.rt is runtime
+         and runtime.store is link.store and runtime.project==link.project,
+         "EXECUTION_RUNTIME_BINDING")
+    journal=link.journal
+    d=decisions.snapshot();r=journal.snapshot();b=runtime.budget
+    need(b.requests==d["max_decisions"]+1 and b.tools==b.turns==r["max_ticks"]
+         and b.seconds<=1800 and b.tokens<=30000 and not b.early_done
+         and not b.end_text and not b.objective_path,"EXECUTION_RUNTIME_LIMIT")
+    root=str(validate_root(link.root))
+    def guard():
+        runtime.check()
+        need(allowed() is True and link.current() and capability_ready() is True
+             and not journal.snapshot()["stop_latched"],"EXECUTION_AUTHORITY")
+        decisions.clock(link.now())
+    def last():
+        ticks=journal.snapshot()["ticks"]
+        return ticks[-1]["result"] if ticks else None
+    def bounded_decide(q,rt):
+        guard()
+        before=rt.data["requests"]
+        payload=decide(q,rt)
+        need(rt.data["requests"]==before+1
+             and rt.data.get("provider_accounting")==ACCOUNTING_MODE,
+             "STRICT_PROVIDER_ACCOUNTING")
+        state=rt.store.read()
+        rid=rt.data.get("strict_reservation_id")
+        row=state.get(ROOT,{}).get(rid)
+        need(type(row) is dict and row.get("state")=="SETTLED"
+             and row.get("run_id")==rt.id and row.get("decision_sha256")==q["request_sha256"],
+             "STRICT_PROVIDER_RECEIPT")
+        guard()
+        return payload
+    def work():
+        out=[None]
+        try:
+            with project_lock(root):
+                guard()
+                ticks=journal.snapshot()["ticks"]
+                need(runtime.data["phase"]=="checkpoint"
+                     and runtime.data["turns"]==runtime.data["tools"]==len(ticks)
+                     and journal.pending() is None,"EXECUTION_CHECKPOINT")
+                end=last()
+                if end and end["state"] not in ("NEED_DECISION","SAVED"):
+                    need(False,"EXECUTION_ALREADY_TERMINAL")
+                def execute(_prompt,rt):
+                    guard()
+                    prev=last();answer=None
+                    if prev and prev["state"]=="NEED_DECISION":
+                        answer=decisions.resolve(prev["request"],
+                            allowed=lambda _:allowed() is True and link.current(),
+                            now=link.now,decide=bounded_decide)
+                    guard()
+                    rt.on_tool()
+                    out[0]=link.tick(answer)
+                    return out[0]["state"]
+                def commit(_prompt,_answer):
+                    runtime.data["hlt_session_id"]=journal.sid
+                    runtime.data["hlt_last_state"]=out[0]["state"]
+                runtime.run("HLT v2 fixed artificial control",execute,commit,
+                    objective=lambda:out[0] is not None and out[0]["state"]=="COMPLETE",
+                    checkpoint_stop=lambda:out[0] is not None and out[0]["state"] not in ("NEED_DECISION","SAVED"))
+                if out[0] is not None and out[0]["state"] not in ("NEED_DECISION","SAVED"):
+                    runtime.data["hlt_terminal"]={k:out[0].get(k) for k in ("state","reason","completed_cycles")}
+                    runtime.save()
+        except Exception:
+            if runtime.data["state"]=="queued":runtime.state("needs_review")
+            raise
+        finally:
+            link.close()
+    with scheduler.lock:
+        need(not scheduler.updating and not any(
+            item[0].project==runtime.project for item in scheduler.jobs.values()),
+            "EXECUTION_PROJECT_BUSY")
+        guard()
+        scheduler.submit(runtime,work,root)
+    return runtime.id

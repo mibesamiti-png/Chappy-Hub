@@ -805,14 +805,19 @@ def acceptance_prompt(request,template,*,typed_analysis=False):
     return objective+instruction+"\n"+canonical({"stage":stage,"cycle":cycle,
         "context":request["context"],"response_template":model_template}).decode("ascii")
 
-def validate_acceptance_payload(value,template,request):
+def validate_acceptance_payload(value,template,request,*,communication_profile=None):
     """Preflight the existing Lab semantic contract; Lab remains authoritative.
     Reject before tick mutation, without repair, fallback or automatic retry.
     """
     stage=request["stage"];ctx=request["context"]
-    require(len(json.dumps(value,ensure_ascii=False))<=(4096 if stage=="PLAN" else 8192),"HLT_PROVIDER_SIZE")
+    if communication_profile is None:
+        require(len(json.dumps(value,ensure_ascii=False))<=(4096 if stage=="PLAN" else 8192),"HLT_PROVIDER_SIZE")
+    else:
+        from app.hlt_v2_codec import PROFILE_SHA256, PAYLOAD_BYTES, canonical as v2_canonical
+        require(communication_profile==PROFILE_SHA256,"HLT_PROVIDER_PROFILE")
+        require(len(v2_canonical(value))<=PAYLOAD_BYTES,"HLT_PROVIDER_SIZE")
     def txt(v,needed=True):
-        return type(v) is str and len(v)<=300 and v==v.strip() and all(c.isprintable() for c in v) and (bool(v) or not needed)
+        return type(v) is str and (communication_profile is not None or len(v)<=300) and v==v.strip() and all(c.isprintable() for c in v) and (bool(v) or not needed)
     def budget(obj,lo=1):
         return integer(obj.get("budget_minutes"),lo,30 if lo else 0) and integer(obj.get("max_tests"),lo,3 if lo else 0)
     def plan(p,t):

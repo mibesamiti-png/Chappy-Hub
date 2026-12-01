@@ -270,3 +270,52 @@ class G3Tests(unittest.TestCase):
                 model="fixture-bounded",decision_sha256="b"*64,request_body=b"fixture",
                 authorized=lambda:True,send=fail,bound_adapter=fixture_bound,day=self.day)
         self.assertEqual(sent,[b"fixture"])
+
+
+    def test_old_foundation_distribution_without_v2_modules(self):
+        import subprocess
+        import zipfile
+        from build_foundation_package import build
+        root=Path(__file__).resolve().parent
+        tmp=Path(self.tmp.name)
+        archive=build(root,tmp/"foundation.zip")
+        dest=tmp/"installed"
+        with zipfile.ZipFile(archive) as z:
+            self.assertNotIn("app/hlt_v2_provider.py",z.namelist())
+            z.extractall(dest)
+        script=r"""
+import importlib.util
+import sys
+from copy import deepcopy
+sys.path.insert(0,sys.argv[1])
+from app.foundation_runtime import Runtime,Budget,Control,BudgetError,STRICT_ROOT
+from app.foundation_store import Store
+assert importlib.util.find_spec('app.hlt_v2_provider') is None
+class Vault:
+    def __init__(self): self.data={}
+    def load(self):return deepcopy(self.data)
+    def save(self,s):self.data=deepcopy(s)
+store=Store(Vault())
+rt=Runtime(store,'a','p',Budget(tokens=100),Control())
+rt.before_request()
+rt.on_response({'usage':{'input_tokens':2,'output_tokens':3}})
+assert rt.data['requests']==1 and rt.data['output_tokens']==3
+bad=Runtime(store,'b','p',Budget(tokens=100),Control())
+def fail(_,r):
+    r.before_request()
+    raise OSError('fixture')
+try: bad.run('fixture',fail,lambda *_:None)
+except OSError:pass
+else:raise AssertionError('missing exception')
+assert bad.data['state']=='needs_review' and bad.data['usage_missing']==1
+blocked=Runtime(store,'c','p',Budget(tokens=100),Control())
+store.change(lambda s:s.setdefault(STRICT_ROOT,{}).update({'fixture':{'state':'PENDING'}}))
+try:blocked.before_request()
+except BudgetError as e:assert str(e)=='STRICT_RESERVATION_IN_FLIGHT'
+else:raise AssertionError('missing strict interlock')
+assert blocked.data['requests']==0
+assert 'app.hlt_v2_provider' not in sys.modules
+"""
+        result=subprocess.run([sys.executable,"-I","-c",script,str(dest)],
+                              cwd=dest,capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)

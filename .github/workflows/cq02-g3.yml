@@ -4,6 +4,7 @@ on:
     branches: ['chappy-work/communication-audit-20261130']
     paths:
       - 'app/hlt_v2_provider.py'
+      - 'app/foundation_runtime.py'
       - 'app/hlt_local.py'
       - 'dev_cq02_g3_test.py'
       - '.github/workflows/cq02-g3.yml'

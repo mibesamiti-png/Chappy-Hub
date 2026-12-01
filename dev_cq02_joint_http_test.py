@@ -1,7 +1,7 @@
 """One finite cross-repository G4 fixture: Hub HTTP client -> independent Lab
-dispatcher -> actual synthetic kernel and SQLite. The HTTP listener and
-host adapter is a test harness, not an installed peer host. Control-plane
-implementations and durable pin formats are independent.
+Host/ListenerLifecycle -> independent dispatcher -> actual synthetic kernel
+and SQLite. Only the grant, key, kernel setup and model judgments are fixture
+inputs; the candidate host is not wired to the installed desktop.
 """
 import json
 import os
@@ -11,7 +11,6 @@ import tempfile
 import threading
 import types
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from app import hlt_local as legacy
 from app import hlt_v2_codec as codec
@@ -30,7 +29,8 @@ class JointHTTP(unittest.TestCase):
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
         import cq01_capacity_candidates as capacity
         import cq02_g1_codec_candidate as lab_codec
-        import cq02_g2_dispatch_candidate as dispatch
+        import cq02_g4_host_candidate as lab_host
+        from runner_hlt_lifecycle import ListenerLifecycle
         import cq02_g4_contract_candidate as lab_control
         import cq02_g2_journal_candidate as db
         import cq02_g2_plan_candidate as planner
@@ -92,7 +92,7 @@ class JointHTTP(unittest.TestCase):
             db.status(f.root,pair,sid,lab_codec.PROFILE,contract_sha256="0"*64)
         allowed=True;cancel=threading.Event()
         public=dict(state="WAITING",reason=None,completed_cycles=0)
-        calls=[];errors=[]
+        calls=[]
         def authority():return allowed
         def transition(answer):
             out=tick(f.root,f.session,f.s,now=lambda:101,authorized=lambda _:authority(),
@@ -105,24 +105,9 @@ class JointHTTP(unittest.TestCase):
             allowed=False
             return True
         outer=self
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self,*args):pass
-            def do_POST(self):
-                if self.path!="/hlt/v2/rpc":
-                    self.send_error(404);return
-                try:
-                    raw=self.rfile.read(int(self.headers["Content-Length"]))
-                    calls.append(lab_codec.decode(raw)["op"])
-                    reply=dispatch.dispatch(raw,**args)
-                    self.send_response(200)
-                    self.send_header("Content-Type","application/json")
-                    self.send_header("Content-Length",str(len(reply)))
-                    self.end_headers();self.wfile.write(reply)
-                except Exception as exc:
-                    errors.append(repr(exc))
-                    self.send_error(500)
-        server=HTTPServer(("127.0.0.1",0),Handler)
-        p=legacy.Pairing(server.server_port,pair,sid,key)
+        # Control transcript uses pairing/session/key, not the port.
+        # The ephemeral fixture port is assigned by the actual Lab listener.
+        p=legacy.Pairing(1,pair,sid,key)
         hc=control.ConnectionProof(hs,p,"HUB")
         lc=lab_control.Connection(lab_root,key,pair,sid)
         def connect():
@@ -137,20 +122,27 @@ class JointHTTP(unittest.TestCase):
             snapshot=snapshot,transition=transition,mutation_lock=threading.Lock(),
             cancel=cancel,revoke=revoke,public_status=lambda:dict(public),
             app_version="CQ2_FIXTURE",fixed_result_bound=f.s["pilot_expected"]())
-        thread=threading.Thread(target=server.serve_forever,daemon=True)
-        thread.start()
+        host=lab_host.Host(fixture_ephemeral=True,**args)
+        lifecycle=ListenerLifecycle(host,0)
+        self.assertFalse(lifecycle.blocks_update())
+        lifecycle.start()
         try:
+            self.assertTrue(lifecycle.blocks_update())
+            p=legacy.Pairing(lifecycle._server.server_port,pair,sid,key)
+            def transport(port,raw):
+                calls.append(codec.decode(raw)["op"])
+                return client.loopback_post(port,raw)
             kw=dict(contract_sha256=control.digest(t),pin_reader=hc.read)
             j=client.Journal(hs,p,"fixture",create=True,max_ticks=40,**kw)
             c=client.Client(j,allowed=lambda op:authority() or op in ("status","receipt","stop"),
-                            transport=client.loopback_post,now=lambda:101)
+                            transport=transport,now=lambda:101)
             self.assertEqual(c.call("status")["next_seq"],1)
             answer=None;decisions=0;long_fields=0;max_prompt=0
             for n in range(1,31):
                 seq=j.next_seq()
                 self.assertEqual(seq,n)
                 out=c.call("tick",{"response":answer},seq=seq)
-                self.assertEqual(c.reconcile(),"FOUND",errors)
+                self.assertEqual(c.reconcile(),"FOUND")
                 pending=j.snapshot()["ticks"][-1]
                 self.assertEqual(pending["result"],out)
                 self.assertEqual(pending["result_sha256"],lab_codec.journal_result_digest(out))
@@ -164,7 +156,7 @@ class JointHTTP(unittest.TestCase):
                     connect();kw["pin_reader"]=hc.read
                     j=client.Journal(hs,p,"fixture",**kw)
                     c=client.Client(j,allowed=lambda op:authority() or op in ("status","receipt","stop"),
-                                    transport=client.loopback_post,now=lambda:101)
+                                    transport=transport,now=lambda:101)
                     self.assertEqual(j.next_seq(),2)
                 if out["state"] in ("COMPLETE","STOPPED"):
                     self.assertEqual(out["completed_cycles"],2);break
@@ -188,7 +180,6 @@ class JointHTTP(unittest.TestCase):
                     self.assertEqual(answer["payload"],payload)
                     decisions+=1
             else:self.fail("finite chain exceeded")
-            self.assertFalse(errors,errors)
             self.assertEqual(n,18);self.assertEqual(decisions,8)
             self.assertEqual(f.computations,1)
             self.assertEqual(db.status(f.root,pair,sid,lab_codec.PROFILE,contract_sha256=contract)["next_seq"],19)
@@ -200,12 +191,20 @@ class JointHTTP(unittest.TestCase):
             last=j.snapshot()["ticks"][-1]
             self.assertEqual(c.call("receipt",{"seq":last["seq"],"request_sha256":last["request_sha256"]})["state"],"METADATA_ONLY")
             self.assertEqual(calls.count("tick"),18)
+            self.assertTrue(db.stopped(f.root,pair,sid,lab_codec.PROFILE,contract_sha256=contract))
+            self.assertTrue(lifecycle.blocks_update())
             self.assertEqual(f.computations,1)
             print("CQ02_JOINT_HTTP "+json.dumps(dict(cycles=2,ticks=18,decisions=decisions,
                 actual_compute=1,long_fields=long_fields,max_prompt_chars=max_prompt,
                 http_calls=len(calls),hub_saved=18,lab_sqlite_saved=18,legacy_unchanged=True,
-                independent_dispatch=True,fixture_listener=True,independent_control=True,
+                independent_dispatch=True,fixture_listener=False,independent_control=True,
+                lab_host_candidate=True,
                 contract_bound_sqlite=True,
                 real_ai=0,activated=False),sort_keys=True),flush=True)
         finally:
-            server.shutdown();server.server_close();thread.join(timeout=2)
+            lifecycle.begin_drain()
+            lifecycle._drain.join(timeout=15)
+            self.assertTrue(lifecycle.drained())
+            self.assertFalse(lifecycle.blocks_update())
+        self.assertTrue(db.stopped(f.root,pair,sid,lab_codec.PROFILE,contract_sha256=contract))
+        print("CQ02_JOINT_LIFECYCLE PASS actual_lab_host drain update_gate durable_stop fixture_only",flush=True)

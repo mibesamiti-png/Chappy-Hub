@@ -272,6 +272,57 @@ class G3Tests(unittest.TestCase):
         self.assertEqual(sent,[b"fixture"])
 
 
+    def test_rcv01_boundary_fault_matrix_persists_without_replay(self):
+        import threading
+        from unittest.mock import patch
+        from app.collaboration_ledger import Ledger
+        cases=("before_send","during_send","before_settlement","before_ledger","complete")
+        for k,case in enumerate(cases):
+            with self.subTest(case=case):
+                path=Path(self.tmp.name)/("rcv-%d.json"%k)
+                store=Store(FileFixtureVault(path))
+                rt=Runtime(store,"fixture-chat","fixture-project",
+                           Budget(tokens=100,requests=4),Control())
+                ledger=Ledger(FileFixtureVault(path.with_suffix(".ledger")))
+                calls=[]
+                response=dict(status="completed",output=[],usage=dict(input_tokens=10,output_tokens=15))
+                def send(raw):
+                    calls.append(raw)
+                    if case=="during_send":raise OSError("fixture")
+                    return response
+                kw=dict(provider="fixture",model="fixture-bounded",decision_sha256="a"*64,
+                    request_body=b"fixture",authorized=lambda:True,send=send,
+                    bound_adapter=fixture_bound,day=self.day)
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    if case=="before_send":
+                        stack.enter_context(patch.object(ledger,"begin",side_effect=OSError("fixture")))
+                    elif case=="before_settlement":
+                        stack.enter_context(patch.object(g3.Reservations,"settle",side_effect=OSError("fixture")))
+                    elif case=="before_ledger":
+                        stack.enter_context(patch.object(ledger,"record",side_effect=OSError("fixture")))
+                    if case=="complete":
+                        g3.execute_bounded_request(rt,ledger,threading.RLock(),**kw)
+                    else:
+                        with self.assertRaises(OSError):
+                            g3.execute_bounded_request(rt,ledger,threading.RLock(),**kw)
+                saved=Store(FileFixtureVault(path)).read()
+                run=saved["runs"][rt.id];row=saved[g3.ROOT][run["strict_reservation_id"]]
+                marker=row["recovery"]
+                self.assertEqual(marker["phase"],dict(before_send="PREPARED",
+                    during_send="DISPATCH_INTENT",before_settlement="RESPONSE_CAPTURED",
+                    before_ledger="ACCOUNTING_RECORDED",complete="LEDGER_RECORDED")[case])
+                self.assertEqual(len(calls),0 if case=="before_send" else 1)
+                if case in ("before_settlement","before_ledger","complete"):
+                    self.assertEqual(marker["response"],response)
+                else:self.assertNotIn("response",marker)
+                self.assertEqual(run["usage_missing"],1 if case in (
+                    "before_send","during_send","before_settlement") else 0)
+                self.assertEqual(run["input_tokens"],10 if case in ("before_ledger","complete") else 0)
+                self.assertEqual(run["requests"],1)
+                self.assertEqual(Store(FileFixtureVault(path)).read(),saved)
+        self.assertEqual(g3.recovery_response({"output":["x"*(129*1024)]})["capture"],"DIGEST_ONLY")
+
     def test_old_foundation_distribution_without_v2_modules(self):
         import subprocess
         import zipfile

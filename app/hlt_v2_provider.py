@@ -191,7 +191,8 @@ class Reservations:
             row=dict(run_id=run_id,project=project,day=day,provider=provider,model=model,
                      decision_sha256=decision_sha256,request_sha256=req_sha,
                      input_bound=bound["input_bound"],output_bound=bound["output_bound"],
-                     evidence=bound["evidence"],state="PENDING")
+                     evidence=bound["evidence"],state="PENDING",
+                     recovery=dict(schema=1,phase="PREPARED"))
             if self.policy==REPORTED_POLICY:row["budget_policy"]=self.policy
             rows[rid]=row
             for target in (run,daily,per):target["requests"]+=1
@@ -276,6 +277,38 @@ def execute_reported_request(runtime,ledger,ledger_lock,*,provider,model,
         send=send,reservations=ReportedReservations(runtime.store,approved_policy=approved_policy),day=day)
 
 
+# RCV-01: durable boundary evidence only. No replay or new authority.
+def recovery_boundary(runtime,rid,previous,phase,**facts):
+    with runtime.store.lock:
+        def tx(state):
+            run=state["runs"][runtime.id];row=state[ROOT][rid]
+            need(row["run_id"]==runtime.id and run.get("strict_reservation_id")==rid,
+                 "RECOVERY_BINDING")
+            marker=row.get("recovery")
+            need(type(marker) is dict and marker.get("schema")==1
+                 and marker.get("phase")==previous,"RECOVERY_PHASE")
+            marker.update(phase=phase,**facts)
+        runtime.store.change(tx)
+        sync_runtime(runtime)
+
+
+def recovery_response(response):
+    # Local encrypted Store only; never record headers, credentials, or raw
+    # exception strings. Bounded normalized response, not a wire receipt.
+    if type(response) is not dict:return dict(capture="UNAVAILABLE")
+    try:
+        value={k:response[k] for k in ("status","output","usage") if k in response}
+        data=json.dumps(value,ensure_ascii=False,sort_keys=True,
+                        separators=(",",":"),allow_nan=False).encode("utf-8")
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        return dict(capture="UNAVAILABLE")
+    out=dict(capture="DIGEST_ONLY",response_sha256=hashlib.sha256(data).hexdigest(),
+             response_bytes=len(data))
+    if len(data)<=128*1024:
+        out.update(capture="RETAINED",response=json.loads(data))
+    return out
+
+
 @strict_provider_egress()
 def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
                             decision_sha256,request_body,authorized,send,
@@ -315,16 +348,25 @@ def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
             runtime.store.change(link)
             sync_runtime(runtime)
         need(current(),"UNAUTHORIZED")
+        # Persist BEFORE invoking send. Crash between marker and actual
+        # dispatch is intentionally ambiguous; absence of response isn't proof.
+        recovery_boundary(runtime,rid,"PREPARED","DISPATCH_INTENT")
+        need(current(),"UNAUTHORIZED")
         if provider in ("GPT","DeepSeek"):
             with accounted_provider_dispatch(provider,request_body,current):
                 response=send(request_body)
         else:response=send(request_body)
+        recovery_boundary(runtime,rid,"DISPATCH_INTENT","RESPONSE_CAPTURED",
+                          **recovery_response(response))
         usage=response.get("usage") if type(response) is dict else None
         with runtime.store.lock:
             outcome=reservations.settle(rid,usage)
             sync_runtime(runtime)
+        recovery_boundary(runtime,rid,"RESPONSE_CAPTURED","ACCOUNTING_RECORDED",
+                          settlement=outcome)
         with ledger_lock:
             ledger.record(lid,response if type(response) is dict else {})
+        recovery_boundary(runtime,rid,"ACCOUNTING_RECORDED","LEDGER_RECORDED")
         need(outcome=="SETTLED",outcome)
         need(current(),"UNAUTHORIZED_AFTER_RESPONSE")
         return response
@@ -627,6 +669,10 @@ def validate_decision_response(request,runtime,response):
              and state[ROOT][rid]["state"]=="SETTLED"
              and state[ROOT][rid]["decision_sha256"]==request["request_sha256"]
              and attempts[-1]["response_validation"]=="PENDING","DECISION_ATTEMPT_BINDING")
+        marker=state[ROOT][rid].get("recovery")
+        if marker is not None:
+            need(marker.get("phase")=="LEDGER_RECORDED","RECOVERY_PHASE")
+            marker["validation"]="VALIDATED" if valid else "REJECTED"
         attempts[-1].update(cycle=request["cycle"],stage=request["stage"],
             decision_request_sha256=request["request_sha256"],
             provider_response=raw if retained else None,

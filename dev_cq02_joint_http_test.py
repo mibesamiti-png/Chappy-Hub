@@ -216,6 +216,48 @@ class JointHTTP(unittest.TestCase):
                          common_prefix_sha256=peer["common_prefix_sha256"]))["state"],"MATCH")
                 print("RCV01_COMMON_PREFIX PASS independent Hub and Lab full 18 committed rows",flush=True)
                 import copy
+                # Reconstruct each of the eight real fixture decisions from
+                # saved normalized provider responses, using original request
+                # bytes, ledger usage and the existing validators.
+                ticks,decisions=provider._saved_journals(before_view,saved)
+                rows=ledger._rows()[1]
+                for claim in decisions:
+                    candidate=provider.reconstruct_saved_decision(before_view,saved,rows,
+                        claim["request_sha256"])
+                    self.assertEqual(candidate["answer"],claim["answer"])
+                    self.assertEqual(candidate["answer_sha256"],claim["answer_sha256"])
+                    self.assertTrue(candidate["already_committed"])
+                    self.assertFalse(candidate["automatic_retry"])
+                # Artificial historical snapshot at the last decision
+                # boundary, after response/usage but before decision commit.
+                partial=copy.deepcopy(before_view)
+                sid0=p.session_id
+                final=decisions[-1]
+                pending=partial["hlt_v2_decisions"][sid0]["decisions"][-1]
+                pending.update(answer=None,answer_sha256=None)
+                prefix=partial["hlt_v2_sessions"][sid0]["ticks"]
+                last_need=next(t["seq"] for t in prefix if t["result"]["state"]=="NEED_DECISION"
+                    and t["result"]["request"]["request_sha256"]==final["request_sha256"])
+                del prefix[last_need:]
+                candidate=provider.reconstruct_saved_decision(partial,partial["runs"][rid],rows,
+                    final["request_sha256"])
+                self.assertEqual(candidate["answer"],final["answer"])
+                self.assertFalse(candidate["already_committed"])
+                self.assertIsNone(pending["answer"])
+                bad=copy.deepcopy(partial)
+                reserved=next(v for v in bad[provider.ROOT].values()
+                    if v["decision_sha256"]==final["request_sha256"])
+                reserved["request_sha256"]="f"*64
+                # Both stored references changed; rebuild from actual context
+                # must still reject the substituted request bytes.
+                attempt=next(a for a in bad["runs"][rid]["hlt_provider_attempts"]
+                    if a["reservation_id"]==candidate["reservation_id"])
+                attempt["request_sha256"]="f"*64
+                with self.assertRaisesRegex(provider.BudgetError,"RCV_REQUEST_BYTES_CHANGED"):
+                    provider.reconstruct_saved_decision(bad,bad["runs"][rid],rows,final["request_sha256"])
+                self.assertEqual(hs.read(),before_view)
+                self.assertEqual(len(provider_calls),8)
+                print("RCV01_DECISION_RECONSTRUCT PASS 8_exact plus_pending no_send no_commit",flush=True)
                 bad=copy.deepcopy(before_view)
                 bad['hlt_v2_sessions'][p.session_id]['ticks'][0]['result_sha256']='0'*64
                 with self.assertRaises((ValueError,provider.BudgetError)):

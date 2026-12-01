@@ -852,6 +852,84 @@ def verify_analysis(state,run_id,request,claims):
     return old.compare_hlt_analysis_claims(run,request,claims,memory_projection(state,run))
 
 
+def reconstruct_saved_decision(state,run,ledger_rows,decision_sha256):
+    """Local-only candidate reconstruction from verified historical evidence.
+
+    Does not commit a decision, change accounting, restart a run, renew
+    consent, or send a request. The caller must independently verify peer
+    closure and obtain new authority before using this in a child session.
+    """
+    from app.siwc_protocol import text_request
+    from app.siwc_transport import answer_text as gpt_text
+    from app.deepseek_provider import request_body,answer_text as ds_text,usage_summary
+    ticks,decisions=_saved_journals(state,run)
+    need(_hex(decision_sha256),"RCV_DECISION_IDENTITY")
+    need(all(t["result"] is not None for t in ticks),"RCV_PENDING_MUTATION")
+    assessment=recovery_assessment(state,run,ledger_rows,decisions)
+    need(assessment["attempt_count_matches"] and assessment["unbound_decisions"]==0,
+         "RCV_ACCOUNTING_LINEAGE")
+    matches=[x for x in assessment["reservations"] if x["decision_sha256"]==decision_sha256]
+    need(len(matches)==1,"RCV_DECISION_IDENTITY")
+    item=matches[0]
+    need(item["capture"]=="RETAINED" and item["usage_reconciled"]
+         and item["validation"]!="REJECTED","RCV_RESPONSE_NOT_REUSABLE")
+    row=state[ROOT][item["reservation_id"]]
+    marker=row["recovery"]
+    response=marker["response"]
+    need(usage_summary(response)==ledger_rows[row["ledger_id"]]["usage"],
+         "RCV_USAGE_MISMATCH")
+    requests=[t["result"]["request"] for t in ticks if t["result"]["state"]=="NEED_DECISION"
+              and t["result"]["request"]["request_sha256"]==decision_sha256]
+    claims=[d for d in decisions if d["request_sha256"]==decision_sha256]
+    need(len(requests)==len(claims)==1,"RCV_DECISION_CONTEXT")
+    q=requests[0];claim=claims[0]
+    identity={k:q[k] for k in ("cycle","stage","request_sha256")}
+    need(all(claim[k]==v for k,v in identity.items()),"RCV_DECISION_CONTEXT")
+    # Reconstruct the exact original request bytes using the reviewed
+    # builders. Historical catalog stub validates only the saved model,
+    # never proves its current availability or grants dispatch authority.
+    jb=run["hlt_v2_memory_binding"]["journal"];sid=jb["session_id"]
+    consent=state.get(EXECUTION_CONSENTS,{}).get(sid)
+    launch=state.get(EXECUTION_LAUNCHES,{}).get(sid)
+    need(type(consent) is dict and consent.get("policy")==REPORTED_POLICY
+         and type(launch) is dict and launch.get("run_id")==run["id"]
+         and launch.get("consent_sha256")==ExecutionConsent._static(consent),
+         "RCV_CONSENT_LINEAGE")
+    role=consent.get("roles",{}).get(q["stage"])
+    need(role==dict(provider=row["provider"],model=row["model"]),"RCV_PROVIDER_ROLE")
+    template=old.trading_lab_template(q);typed=q["stage"]=="ANALYSIS"
+    prompt=prepare_prompt(q,template,typed_analysis=typed)
+    if row["provider"]=="GPT":
+        body=text_request(row["model"],[dict(role="user",content=prompt)],
+                          [dict(slug=row["model"])])
+        extract=gpt_text
+    elif row["provider"]=="DeepSeek":
+        body=request_body([],prompt,row["model"],effort="none",max_output=4096,stream=True)
+        extract=ds_text
+    else:raise BudgetError("RCV_PROVIDER_ROLE")
+    need(hashlib.sha256(json.dumps(body,ensure_ascii=False).encode("utf-8")).hexdigest()
+         ==row["request_sha256"],"RCV_REQUEST_BYTES_CHANGED")
+    need(response.get("status")=="completed" and type(response.get("output")) is list
+         and all(type(x) is dict and x.get("type") in ("message","reasoning")
+                 for x in response["output"]),"RCV_RESPONSE_INCOMPLETE")
+    raw=extract(response)
+    parsed=parse_model_output(raw)
+    review=verify_analysis(state,run["id"],q,parsed.get("numeric_claims")) if typed else None
+    payload=assemble_payload(parsed,template,q,typed_analysis=typed,
+                             receipt_verifier=lambda *_:review)
+    answer=dict(identity,payload=payload)
+    old.decision(answer)
+    need(len(codec.canonical(payload))<=codec.PAYLOAD_BYTES,"DECISION_CAPACITY")
+    digest=codec.journal_result_digest(answer)
+    if claim["answer"] is not None:
+        need(claim["answer"]==answer and claim["answer_sha256"]==digest,
+             "RCV_SAVED_DECISION_CHANGED")
+    return dict(classification="LOCAL_ONLY_RECONSTRUCTED_CANDIDATE",
+        authority="NOT_ESTABLISHED",automatic_retry=False,
+        reservation_id=item["reservation_id"],response_sha256=marker["response_sha256"],
+        answer=answer,answer_sha256=digest,already_committed=claim["answer"] is not None)
+
+
 def validate_decision_response(request,runtime,response):
     """Persist the outcome of every settled response validation, including
     malformed or oversized text. No repair, truncation, retry or Lab egress.

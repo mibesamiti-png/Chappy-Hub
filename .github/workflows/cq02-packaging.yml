@@ -29,12 +29,15 @@ jobs:
       - run: python -m unittest -v dev_cq02_control_test dev_cq02_packaging_test dev_hlt_local_test dev_hlt_desktop_test
 
       - uses: actions/checkout@v4
-        if: runner.os == 'Windows'
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: '343492999c9c14f8d37b5a62692e8af7379fa0ea'
+          ref: 'b74c35517392fa478ad77ce3406aa4a38f383d6e'
           path: .cq-lab
           persist-credentials: false
+      - name: Required independent desktop control exchange
+        env:
+          CHAPPY_HLT_V2_LAB: ${{ github.workspace }}/.cq-lab
+        run: python -m unittest -v dev_cq02_control_test.ControlTests.test_desktop_exchange_with_independent_lab_http
       - name: Required real v2 DPAPI handoff
         if: runner.os == 'Windows'
         env:

@@ -39,6 +39,80 @@ class JointHTTP(unittest.TestCase):
     def test_fresh_reported_host_start_with_mocked_provider_http(self):
         self._joint_fixture("host_start")
 
+    def test_fresh_trial_after_cancellation_actual_desktop_binding(self):
+        import socket
+        from types import SimpleNamespace as NS
+        sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
+        import cq01_capacity_candidates as capacity
+        import runner_hlt_v2_desktop as desktop
+        import runner_hlt_v2_trials as trials
+        import runner_hlt_v2_pairing as pairing
+        import runner_hlt_v2_journal as journal
+        import runner_synthetic_cycles as cycles
+        import test_runner_zip_synthetic_cycles as fixture
+        f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp();self.addCleanup(f.doCleanups)
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve()
+            crypto=lambda data,protect:data
+            owner=NS(path=str(base/"jobs.sqlite3"),busy=False,resident=False,
+                parquet_busy=False,catalog_busy=False,folder_dialog=None,closing=False,
+                saved_token="fixture-auth",token=NS(get=lambda:"fixture-auth"),
+                runner_execution_lock=threading.Lock(),buttons=lambda:None)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+            old_path=desktop.prepare_setup(owner,approved=True,port=port,crypto=crypto)
+            old=desktop.DesktopBinding(owner,capacity.existing.scope,now=lambda:101,crypto=crypto)
+            owner.hlt_link=old
+            old.revoke_inactive(approved=True)
+            self.assertEqual(trials.previous_closed(old.root,crypto=crypto),"SETUP_ONLY_CLOSED")
+            snapshot=lambda root:{str(p.relative_to(root)):p.read_bytes()
+                                  for p in root.rglob("*") if p.is_file()}
+            before=snapshot(old.root)
+            path=desktop.prepare_setup(owner,approved=True,port=port,crypto=crypto,fresh=True)
+            self.assertEqual(path.parent,base/trials.TRIALS/"trial-01")
+            self.assertEqual(path.name,old_path.name)
+            fresh=desktop.DesktopBinding(owner,capacity.existing.scope,now=lambda:101,crypto=crypto)
+            owner.hlt_link=fresh
+            self.assertEqual(fresh.root,path.parent)
+            self.assertEqual(trials.roots(base),(old.root,fresh.root))
+            hs=Store(FileFixtureVault(base/"hub.json"))
+            hs.change(lambda state:state.setdefault("projects",{}).update(fixture={"root":str(base)}))
+            p=client.import_protected_pairing(path,unprotect=lambda raw:raw)
+            prior=client.import_protected_pairing(old_path,unprotect=lambda raw:raw)
+            self.assertNotEqual(p.session_id,prior.session_id)
+            self.assertNotEqual(p.pairing_id,prior.pairing_id)
+            self.assertNotEqual(p.key,prior.key)
+            try:
+                fresh.start(approved=True)
+                self.assertTrue(fresh.blocks_update())
+                self.assertEqual(client.control_setup_mode(hs,p,"fixture"),"SETUP")
+                out=client.exchange_control(hs,p,"fixture",mode="SETUP",
+                    approved=True,allowed=lambda:True,now=lambda:101)
+                self.assertEqual(out["state"],"CONTROL_CONFIRMED")
+                self.assertEqual(fresh.control.read_binding()["contract_sha256"],out["contract_sha256"])
+                self.assertFalse((fresh.root/desktop.EXECUTION_CONSENT).exists())
+                self.assertFalse((fresh.root/journal.NAME).exists())
+                self.assertFalse(hs.read().get(provider.EXECUTION_CONSENTS))
+                with self.assertRaises(ValueError):
+                    fresh.authorize_execution(f.f.record,approved=False)
+                fresh.authorize_execution(f.f.record,approved=True,seconds=600)
+                fresh.attach_existing(approved=True)
+                self.assertEqual(client.fresh_execution_deadline(hs,p,"fixture",
+                    allowed=lambda:True,now=lambda:101),701)
+                self.assertTrue(fresh.execution_allowed())
+                self.assertFalse(hs.read().get(provider.EXECUTION_CONSENTS))
+                self.assertEqual(snapshot(old.root),before)
+                self.assertEqual(f.computations,0)
+                print("CQ02_FRESH_TRIAL PASS old_bytes_unchanged new_key new_contract explicit_lab_grant no_AI",flush=True)
+            finally:
+                if fresh.lifecycle is not None:
+                    fresh.stop(approved=True)
+                    fresh.lifecycle._drain.join(timeout=15)
+                    self.assertTrue(fresh.lifecycle.drained())
+                    fresh.poll()
+            self.assertEqual(snapshot(old.root),before)
+
     def _joint_fixture(self,mode):
         exact_boundary=mode=="exact"
         reported_boundary=mode=="reported"

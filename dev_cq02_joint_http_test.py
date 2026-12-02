@@ -1053,8 +1053,10 @@ finally:
                         child_budget=Budget(turns=aa["mutations"],tools=aa["mutations"],
                             requests=aa["reservations"],tokens=aa["tokens"],
                             seconds=auth["expires"]-auth["issued"])
+                    activation_review=review_view=None
                     @contextmanager
                     def listening():
+                        nonlocal activation_review,review_view
                         listener=None if full else recovery.ReadyListenerFixture(child_link,host)
                         owner_thread=threading.get_ident()
                         original_get=owner.token.get
@@ -1093,8 +1095,26 @@ finally:
                                 live_setup=control.ControlClient(hs,child_pair,transport=client.control_post,
                                     allowed=lambda:True,now=lambda:103)
                                 self.assertEqual(live_setup.reconnect(),child)
-                                proposal=manifest.dispatch_proposal_review(dispatch_store,base,command_args,
-                                    publish=subprocess_propose,**dispatch_args)
+                                # Use the actual unsigned Hub desktop adapter,
+                                # not a manually sequenced happy-path dispatcher.
+                                hub_spec=importlib.util.spec_from_file_location("hub_rcv_desktop_review",
+                                    Path(__file__).resolve().parent/"scripts/bundle_hlt.py")
+                                hub_bundle=importlib.util.module_from_spec(hub_spec);hub_spec.loader.exec_module(hub_bundle)
+                                hub_tree=ast.parse(hub_bundle.unsigned_rcv01_review_source())
+                                hub_sources=ast.literal_eval(next(n.value for n in hub_tree.body
+                                    if isinstance(n,ast.Assign) and any(isinstance(x,ast.Name) and x.id=="HLT_SOURCES"
+                                        for x in n.targets)))
+                                desktop_ns={"__name__":"review_hub_desktop"}
+                                exec(compile(hub_sources["desktop"],"<review-hub-desktop>","exec"),desktop_ns)
+                                review_owner=NS(store=dispatch_store,scheduler=Scheduler(),busy=False,lab_open=False)
+                                review_view=desktop_ns["DesktopLink"](review_owner,legacy)
+                                activation_review=manifest.RecoveryActivationReview(dispatch_store,base,command_args,
+                                    owner_consent=owner_consent,pairing=child_pair,now=lambda:103,
+                                    publish_proposal=subprocess_propose,publish_start=subprocess_publish)
+                                self.assertEqual(review_view.attach_recovery_review(activation_review,approved=True),"WAITING_OWNER")
+                                self.assertTrue(review_view.busy())
+                                self.assertIn("WAITING_OWNER",review_view.poll(force=True))
+                                proposal=activation_review.proposal
                                 self.assertEqual(proposal["state"],"PUBLISHED_REVIEW")
                                 self.assertFalse(manifest.proposal_approval_hint(dispatch_store,base,command_args,now=103))
                                 with self.assertRaisesRegex(provider.BudgetError,"RCV_PROPOSAL_APPROVAL_PENDING"):
@@ -1153,9 +1173,10 @@ finally:
                                     manifest.dispatch_activation_review(lost,base,command_args,**dispatch_args)
                                 print("RCV01_PROPOSAL_HANDOFF_REVIEW PASS independent publisher locally derived parent one owner confirmation",flush=True)
                                 self.assertFalse(published_path.exists())
-                                published=manifest.dispatch_activation_review(dispatch_store,base,command_args,
-                                    publish=subprocess_publish,**dispatch_args)
+                                self.assertIn("WAITING_ACK",review_view.poll(force=True))
+                                published=activation_review.command
                                 self.assertEqual(published["state"],"PUBLISHED_REVIEW")
+                                self.assertIn("WAITING_ACK",review_view.poll(force=True))
                                 self.assertEqual(published["authority"],"NOT_ESTABLISHED")
                                 command_bytes=published_path.read_bytes()
                                 self.assertEqual(hashlib.sha256(command_bytes).hexdigest(),published["command_sha256"])
@@ -1185,8 +1206,10 @@ finally:
                                     manifest.read_activation_review_ack(dispatch_store,base,parent_use,
                                         pairing=child_pair,now=published["expires"])
                                 self.assertEqual(dispatch_store.read()[manifest.ACTIVATION_DISPATCH_REVIEW][parent_use],published)
-                                accepted=manifest.read_activation_review_ack(dispatch_store,base,parent_use,
-                                    pairing=child_pair,now=103)
+                                self.assertIn("QUEUED_REVIEW",review_view.poll(force=True))
+                                accepted=activation_review.ack
+                                self.assertTrue(review_view.busy())
+                                self.assertIn("QUEUED_REVIEW",review_view.poll(force=True))
                                 self.assertEqual(accepted["state"],"QUEUED_REVIEW")
                                 self.assertEqual(accepted["authority"],"NOT_ESTABLISHED")
                                 self.assertEqual(accepted["ack_sha256"],hashlib.sha256(ack_bytes).hexdigest())
@@ -1531,6 +1554,10 @@ finally:
                         self.assertEqual(closed["peer"]["cumulative_saved_decisions"],8)
                         self.assertEqual(closed["cumulative_tokens"],200)
                         self.assertTrue(closed["snapshot_independently_matched"])
+                        self.assertEqual(activation_review.accept_closed(child_runtime.id,account_store=account_store),
+                            "CLOSED_REVIEW")
+                        self.assertFalse(review_view.busy())
+                        print("RCV01_HUB_DESKTOP_LIFECYCLE PASS embedded owner poll proposal approval ACK closure",flush=True)
                         with self.assertRaisesRegex(provider.BudgetError,"RCV_CLOSURE_NOT_OUTSTANDING"):
                             manifest.accept_recovery_closure_review(account_store,base,child_runtime.id,**closure_args)
                         self.assertEqual(closure_path.read_bytes(),closure_bytes)

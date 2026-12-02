@@ -1392,3 +1392,81 @@ def accept_recovery_closure_review(store,base,run_id,*,parent_run_id,evidence,ca
         dst["runs"][run_id]["rcv_closure_review"]=result
     store.change(commit)
     return result
+
+class RecoveryActivationReview:
+    """Bounded owner-loop activation, reusing the frozen IPC contract.
+    Each poll observes one phase; only the initial proposal and the approved
+    START write. No retry after failure, no automatic restart or provider grant.
+    """
+    def __init__(self,store,base,args,*,owner_consent,pairing,now,
+                 publish_proposal=publish_activation_proposal_file,
+                 publish_start=publish_activation_command_file):
+        from copy import deepcopy
+        import threading
+        self.store=store;self.base=base;self.args=deepcopy(args)
+        self.consent=deepcopy(owner_consent);self.pairing=pairing;self.now=now
+        self.publish_proposal=publish_proposal;self.publish_start=publish_start
+        self.parent=self.args["evidence"]["parent_use_sha256"]
+        self.thread=threading.get_ident();self.state="NEW";self.error=None
+        self.proposal=None;self.command=None;self.ack=None
+
+    def _owner(self):
+        import threading
+        need(threading.get_ident()==self.thread,"RCV_ACTIVATION_OWNER_THREAD")
+
+    def _options(self):
+        return dict(owner_consent=self.consent,pairing=self.pairing,now=self.now,approved=True)
+
+    def begin(self,*,approved=False):
+        self._owner()
+        need(approved is True and self.state=="NEW","RCV_ACTIVATION_APPROVAL")
+        self.state="HOLD_REVIEW"
+        try:
+            self.proposal=dispatch_proposal_review(self.store,self.base,self.args,
+                publish=self.publish_proposal,**self._options())
+            self.state="WAITING_OWNER"
+        except Exception:
+            self.error="PROPOSAL_UNCERTAIN"
+            raise
+        return self.state
+
+    def poll(self):
+        self._owner()
+        if self.state not in ("WAITING_OWNER","WAITING_ACK"):return self.state
+        try:
+            if self.state=="WAITING_OWNER":
+                if not proposal_approval_hint(self.store,self.base,self.args,now=self.now()):
+                    return self.state
+                self.command=dispatch_activation_review(self.store,self.base,self.args,
+                    publish=self.publish_start,**self._options())
+                self.state="WAITING_ACK"
+            else:
+                ack=read_activation_review_ack(self.store,self.base,self.parent,
+                    pairing=self.pairing,now=self.now())
+                if ack is not None:
+                    self.ack=ack;self.state="QUEUED_REVIEW"
+        except Exception:
+            self.error="ACTIVATION_UNCERTAIN";self.state="HOLD_REVIEW"
+        return self.state
+
+    def cancel(self):
+        self._owner()
+        if self.state not in ("CLOSED_REVIEW","HOLD_REVIEW"):
+            self.state="HOLD_REVIEW";self.error="LOCAL_CANCEL_NOT_REMOTE_STOP"
+        return self.state
+
+    def accept_closed(self,run_id,*,account_store):
+        self._owner()
+        need(self.state=="QUEUED_REVIEW","RCV_ACTIVATION_NOT_QUEUED")
+        row=account_store.read().get("runs",{}).get(run_id,{})
+        close=row.get("rcv_closure_review",{})
+        need(close.get("state")=="JOINT_CLOSURE_MATCH_REVIEW"
+            and close.get("peer",{}).get("parent_use_sha256")==self.parent
+            and close.get("peer",{}).get("child")==self.args["candidate"]["child"]
+            and close.get("authority")=="NOT_ESTABLISHED","RCV_ACTIVATION_CLOSURE_REQUIRED")
+        self.state="CLOSED_REVIEW"
+        return self.state
+
+    def status(self):
+        return dict(state=self.state,authority="NOT_ESTABLISHED",
+            automatic_retry=False,error=self.error)

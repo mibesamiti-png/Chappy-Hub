@@ -59,6 +59,49 @@ def unsigned_rcv01_review_source():
         raise ValueError('RCV_REVIEW_BASELINE_MISMATCH')
     sources={name:(ROOT/path).read_text(encoding='utf-8') for name,path in NAMES.items()}
     sources['v2_rcv_manifest']=(ROOT/'app/hlt_v2_rcv_manifest.py').read_text(encoding='utf-8')
+    desktop=sources['desktop']
+    def replace_once(value,old,new):
+        if value.count(old)!=1:raise ValueError('RCV_DESKTOP_REVIEW_ANCHOR')
+        return value.replace(old,new,1)
+    desktop=replace_once(desktop,'    def busy(self):\n        return (bool(self.probes)',
+        '''    def attach_recovery_review(self,review,*,approved=False):
+        # Caller must build a reviewed finite proposal from verified context.
+        # No actual owner grant, scheduler submission or real model dispatch.
+        self.hlt.require(approved is True and not self.closing and not self.busy()
+            and not self.active() and not self.o.scheduler.jobs and not self.o.scheduler.updating
+            and not self.o.busy and not self.o.lab_open
+            and getattr(self,"recovery_review",None) is None and review.store is self.o.store,
+            "RCV_DESKTOP_REVIEW_BUSY")
+        self.recovery_review=review
+        return review.begin(approved=True)
+
+    def busy(self):
+        review=getattr(self,"recovery_review",None)
+        return ((review is not None and review.state!="CLOSED_REVIEW") or bool(self.probes)''')
+    desktop=replace_once(desktop,'    def poll(self,*,force=False):\n        h=self.hlt;o=self.o',
+        '''    def poll(self,*,force=False):
+        review=getattr(self,"recovery_review",None)
+        if review is not None and review.state!="CLOSED_REVIEW":
+            if self.closing or self.o.scheduler.updating:
+                review.cancel()
+            else:
+                review.poll()
+            self.status='RCV-01 '+review.state+' / 検証候補・実行権限なし'
+            if self.window is not None and self.window.winfo_exists():
+                if hasattr(self,'current_info'):self.current_info.set(self.status)
+            return self.status
+        h=self.hlt;o=self.o''')
+    desktop=replace_once(desktop,'    def stop_all(self):\n        # Local revocation',
+        '''    def stop_all(self):
+        review=getattr(self,"recovery_review",None)
+        if review is not None:review.cancel()
+        # Local revocation''')
+    desktop=replace_once(desktop,'    def shutdown(self):\n        # Normal close',
+        '''    def shutdown(self):
+        review=getattr(self,"recovery_review",None)
+        if review is not None:review.cancel()
+        # Normal close''')
+    sources['desktop']=desktop
     anchor="('v2_provider','app.hlt_v2_provider'))"
     if V2_LOADER.count(anchor)!=1:raise ValueError('RCV_REVIEW_LOADER_ANCHOR')
     loader=V2_LOADER.replace(anchor,

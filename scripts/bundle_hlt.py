@@ -63,6 +63,6 @@ def unsigned_rcv01_review_source():
     if V2_LOADER.count(anchor)!=1:raise ValueError('RCV_REVIEW_LOADER_ANCHOR')
     loader=V2_LOADER.replace(anchor,
         "('v2_provider','app.hlt_v2_provider'),('v2_rcv_manifest','app.hlt_v2_rcv_manifest'))")
-    candidate=before+START+'HLT_SOURCES = '+json.dumps(sources,ensure_ascii=False,separators=(',',':'))+'\\n'+loader+END+after
+    candidate=before+START+'HLT_SOURCES = '+json.dumps(sources,ensure_ascii=False,separators=(',',':'))+'\n'+loader+END+after
     compile(candidate,'<unsigned-rcv01-review>','exec')
     return candidate

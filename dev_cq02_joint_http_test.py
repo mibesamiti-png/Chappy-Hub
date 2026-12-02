@@ -24,6 +24,24 @@ LAB=os.environ.get("CHAPPY_HLT_LAB")
 
 @unittest.skipUnless(LAB,"pinned independent Lab candidate required")
 class JointHTTP(unittest.TestCase):
+    def test_rcv01_unsigned_bundle_review(self):
+        import ast,importlib.util
+        root=Path(__file__).resolve().parent
+        spec=importlib.util.spec_from_file_location("hub_rcv_review",root/"scripts/bundle_hlt.py")
+        bundle=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundle)
+        path=root/"app/integrated_ui.py"
+        before=path.read_bytes()
+        candidate=bundle.unsigned_rcv01_review_source()
+        tree=ast.parse(candidate)
+        source=next(n for n in tree.body if isinstance(n,ast.Assign)
+            and any(isinstance(t,ast.Name) and t.id=="HLT_SOURCES" for t in n.targets))
+        sources=ast.literal_eval(source.value)
+        self.assertEqual(sources["v2_rcv_manifest"],(root/"app/hlt_v2_rcv_manifest.py").read_text(encoding="utf-8"))
+        self.assertEqual(set(sources),set(bundle.NAMES)|{"v2_rcv_manifest"})
+        self.assertEqual(path.read_bytes(),before)
+        self.assertIn("('v2_rcv_manifest','app.hlt_v2_rcv_manifest')",candidate)
+        print("RCV01_HUB_UNSIGNED_BUNDLE_REVIEW PASS exact reviewed source current distribution unchanged",flush=True)
+
     def test_rcv01_independent_manifest_candidates(self):
         sys.path[:0]=[str(Path(LAB)/"operations")]
         import runner_rcv01_manifest as lab

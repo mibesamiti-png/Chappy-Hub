@@ -116,6 +116,26 @@ class JointHTTP(unittest.TestCase):
                     hub.fixture_claim(store,other,child,
                         **{k:v for k,v in other_opts.items() if k!="consumed_parent_ids"})
         print("RCV01_MANIFEST_V2 PASS independent bytes reservation limits cross-version HOLD no downgrade",flush=True)
+        proof_args=dict(key=b"f"*32,role="HUB",challenge="a"*32,now=201,
+            consumed_parent_ids=frozenset())
+        signed=hub.fixture_child_proof(e2,a2,**proof_args)
+        verified=hub.verify_fixture_child_proof(signed,e2,a2,**proof_args)
+        self.assertEqual(verified["authority"],"NOT_ESTABLISHED")
+        self.assertFalse(verified["automatic_retry"])
+        for changed in (dict(key=b"x"*32),dict(role="LAB"),dict(challenge="b"*32),
+                        dict(now=900),dict(consumed_parent_ids=frozenset({e2["parent_use_sha256"]}))):
+            with self.assertRaises(provider.BudgetError):
+                hub.verify_fixture_child_proof(signed,e2,a2,**dict(proof_args,**changed))
+        for changed in (dict(mac="0"*64),dict(body=dict(signed["body"],role="LAB")),
+                        dict(body=dict(signed["body"],candidate_sha256="0"*64))):
+            with self.assertRaisesRegex(provider.BudgetError,"RCV_PROOF_MISMATCH"):
+                hub.verify_fixture_child_proof(dict(signed,**changed),e2,a2,**proof_args)
+        with self.assertRaises(provider.BudgetError):
+            hub.verify_fixture_child_proof(signed,e2,dict(a2,authority="GRANTED"),**proof_args)
+        with self.assertRaises(provider.BudgetError):
+            hub.verify_fixture_child_proof(signed,e,a,**proof_args)
+        print("RCV01_CHILD_PROOF_FIXTURE PASS role challenge key candidate expiry consumed parent refusal no authority",flush=True)
+
         from concurrent.futures import ThreadPoolExecutor
         claim_args={k:v for k,v in args.items() if k!="consumed_parent_ids"}
         with tempfile.TemporaryDirectory() as tmp:

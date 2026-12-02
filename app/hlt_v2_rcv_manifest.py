@@ -194,3 +194,49 @@ def local_budget_checkpoint(state,run,ledger_rows):
         provider_lineage_sha256=proof["evidence_sha256"],budget=b,remaining=rem,
         reservations_limit=budget["requests"],reservations_used=proof["requests"],
         reservations_remaining=budget["requests"]-proof["requests"])
+
+# Offline fresh-child proof proposal, not a wire message or execution grant.
+# The caller must separately authenticate the fresh protected pairing,
+# reproduce local evidence, establish challenge freshness and parent closure.
+def _fixture_proof_body(evidence,candidate,*,role,challenge,now,consumed_parent_ids):
+    need(role in ("HUB","LAB") and _hex(challenge,32) and challenge!="0"*32,
+         "RCV_PROOF_CHALLENGE")
+    need(type(evidence) is dict and evidence.get("schema")==2
+         and type(candidate) is dict and candidate.get("schema")==2,
+         "RCV_PROOF_SCHEMA")
+    fields=("schema","purpose","parent_use_sha256","checkpoint_evidence_sha256",
+            "child","consent_sha256","issued","expires","allowances","authority")
+    need(exact(candidate,fields),"RCV_PROOF_CANDIDATE")
+    expected=child_authorization(evidence,candidate["child"],
+        consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+        expires=candidate["expires"],allowances=candidate["allowances"],
+        now=now,consumed_parent_ids=consumed_parent_ids)
+    need(codec.canonical(expected)==codec.canonical(candidate),"RCV_PROOF_CANDIDATE")
+    return dict(schema=1,purpose="RCV01_FRESH_CHILD_PROOF_FIXTURE",
+        role=role,challenge=challenge,child=expected["child"],
+        parent_use_sha256=expected["parent_use_sha256"],
+        evidence_sha256=expected["checkpoint_evidence_sha256"],
+        candidate_sha256=digest("RCV01-CHILD-AUTHORIZATION-V2",expected))
+
+def fixture_child_proof(evidence,candidate,*,key,role,challenge,now,consumed_parent_ids):
+    """Pure offline proof using the existing canonical HMAC primitive."""
+    need(type(key) is bytes and len(key)==32,"RCV_PROOF_KEY")
+    body=_fixture_proof_body(evidence,candidate,role=role,challenge=challenge,
+        now=now,consumed_parent_ids=consumed_parent_ids)
+    domain=("RCV01-FRESH-CHILD-PROOF-"+role+"-V1").encode("ascii")
+    return dict(body=body,mac=codec._mac(domain,key,body))
+
+def verify_fixture_child_proof(proof,evidence,candidate,*,key,role,challenge,now,consumed_parent_ids):
+    """Match locally reconstructed bytes and role-specific MAC. No authority.
+
+    Challenge consumption, key provenance and durable claim are external
+    prerequisites; a successful fixture comparison cannot authorize effects.
+    """
+    import hmac
+    expected=fixture_child_proof(evidence,candidate,key=key,role=role,
+        challenge=challenge,now=now,consumed_parent_ids=consumed_parent_ids)
+    need(exact(proof,("body","mac")) and _hex(proof["mac"])
+         and codec.canonical(proof["body"])==codec.canonical(expected["body"])
+         and hmac.compare_digest(proof["mac"],expected["mac"]),"RCV_PROOF_MISMATCH")
+    return dict(state="PROOF_MATCH_FIXTURE_ONLY",authority="NOT_ESTABLISHED",
+                automatic_retry=False)

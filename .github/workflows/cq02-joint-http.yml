@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: '44cd17dd4391ddd2aa29167a97dfa116a5202f50'
+          ref: '5a6d9341ce4e216d6159303190af2c08c496bb43'
           path: .cq-lab
           persist-credentials: false
       - name: Verify pinned unpublished Lab recovery candidate and exact six Git blobs

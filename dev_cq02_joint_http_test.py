@@ -1052,6 +1052,12 @@ finally:
                         child_runtime.save()
                         child_ledger=Ledger(FileFixtureVault(base/"child-accounted-ledger.json"))
                         child_ledger_lock=threading.RLock()
+                        controller_args=dict(parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],
+                            ledger=child_ledger,transport=lambda raw:client.loopback_post(child_port,raw),
+                            current_proof=current_proof,now=lambda:103,fixture_approved=True)
+                        runner=manifest.RecoveryControllerFixture(child_runtime,child_pair,e,auth,**controller_args)
+                        with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_ALREADY_STARTED"):
+                            manifest.RecoveryControllerFixture(child_runtime,child_pair,e,auth,**controller_args)
                         accounted_calls=[];first_accounted_answer=None
                         answer=None;projected=initial;judgments=0
                         for seq in range(1,ceiling+1):
@@ -1062,23 +1068,9 @@ finally:
                                 now=103,authorized=True,key=child_pair.key,
                                 fixed_result_bound=replay_rt["pilot_expected"]())
                             self.assertEqual(step["compute_intents"],())
-                            actual,raw=rpc(request,capture=True)
+                            actual=runner.tick(request)
                             self.assertEqual(actual,step["result"])
-                            receipt_req=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
-                                pairing_id=pair2,session_id=sid2,request_id=secrets.token_hex(16),
-                                issued=103,op="receipt",seq=None,body=dict(seq=seq,
-                                    request_sha256=codec.request_digest(request)))
-                            readback,receipt_raw=rpc(receipt_req,capture=True)
-                            self.assertEqual(readback["result"],actual)
-                            entry=dict(request=request,response_hex=raw,receipt_request=receipt_req,receipt_hex=receipt_raw)
-                            def save_child_receipt(dst):
-                                run=dst["runs"][child_runtime.id]
-                                history=run.setdefault("rcv_fixture_receipts",[])
-                                self.assertEqual(len(history),seq-1)
-                                history.append(deepcopy(entry))
-                                run["phase"]="checkpoint"
-                            account_store.change(save_child_receipt)
-                            child_runtime.data=account_store.read()["runs"][child_runtime.id]
+                            self.assertIsNone(child_runtime.data["rcv_controller_fixture"]["pending"])
                             projected=dict(projected,**dict(step["writes"]))
                             self.assertEqual(replay_io.snapshot(),projected)
                             self.assertEqual({n:projected[n] for n in verified},verified)
@@ -1180,12 +1172,16 @@ finally:
                         self.assertEqual(judgments,judgment_cap)
                         accounting=account_store.read()
                         ar=accounting["runs"][child_runtime.id]
-                        final_lineage=manifest.child_accounting_fixture(accounting,accounting["runs"][rid],ar,e,auth,
-                            ledger._rows()[1],child_ledger._rows()[1],child_pair,now=103)
+                        final_lineage=runner.finish()
+                        self.assertEqual(child_runtime.data["rcv_controller_fixture"]["state"],"ACCOUNTING_CLOSED")
+                        self.assertEqual(child_runtime.data["turns"],ceiling)
+                        with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_HOLD"):
+                            runner.tick(request)
                         self.assertIsNone(final_lineage["pending_request"])
                         self.assertEqual(final_lineage["committed_judgments"],judgments)
                         self.assertEqual(final_lineage["cumulative_tokens"],budget["tokens_used"]+25*judgments)
                         self.assertEqual(len(accounted_calls),judgments)
+                        print("RCV01_RECOVERY_CONTROLLER PASS durable mutation intent authenticated commit accounting closure",flush=True)
                         print("RCV01_ALL_CHILD_ACCOUNTED PASS all authenticated decisions and retained provider ledger cumulative usage",flush=True)
                         if full:
                             # Existing uninterrupted fixture intentionally ends

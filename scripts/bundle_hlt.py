@@ -48,3 +48,21 @@ def chat_provider(chat):""",1)
     else:p.write_text(updated,encoding='utf-8',newline='')
 
 if __name__=='__main__':main()
+
+def unsigned_rcv01_review_source():
+    """In-memory only: preserve current distribution and add reviewed
+    recovery code to the existing lazy loader. No UI activation or grant."""
+    raw=(ROOT/'app/integrated_ui.py').read_text(encoding='utf-8')
+    before,tail=raw.split(START,1)
+    old,after=tail.split(END,1)
+    if START+old+END!=block():
+        raise ValueError('RCV_REVIEW_BASELINE_MISMATCH')
+    sources={name:(ROOT/path).read_text(encoding='utf-8') for name,path in NAMES.items()}
+    sources['v2_rcv_manifest']=(ROOT/'app/hlt_v2_rcv_manifest.py').read_text(encoding='utf-8')
+    anchor="('v2_provider','app.hlt_v2_provider'))"
+    if V2_LOADER.count(anchor)!=1:raise ValueError('RCV_REVIEW_LOADER_ANCHOR')
+    loader=V2_LOADER.replace(anchor,
+        "('v2_provider','app.hlt_v2_provider'),('v2_rcv_manifest','app.hlt_v2_rcv_manifest'))")
+    candidate=before+START+'HLT_SOURCES = '+json.dumps(sources,ensure_ascii=False,separators=(',',':'))+'\\n'+loader+END+after
+    compile(candidate,'<unsigned-rcv01-review>','exec')
+    return candidate

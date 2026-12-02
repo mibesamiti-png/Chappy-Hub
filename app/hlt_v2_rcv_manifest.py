@@ -808,3 +808,118 @@ def child_accounting_fixture(state,parent,run,evidence,candidate,parent_ledger_r
         and b["reservations_used"]+len(answers)<=b["reservations_limit"],"RCV_CHILD_REQUEST_CAP")
     return dict(committed_judgments=len(answers),pending_request=pending,
         cumulative_tokens=b["tokens_used"]+total_i+total_o,authority="NOT_ESTABLISHED")
+
+class RecoveryControllerFixture:
+    """Consolidated bounded data path; disposable candidate, not a grant.
+    A durable intent precedes every mutation. Only authenticated readback
+    clears it. Ambiguous delivery blocks repeat even after reopening.
+    """
+    def __init__(self,runtime,pairing,evidence,candidate,*,parent_run_id,
+                 parent_ledger_rows,ledger,transport,current_proof,now,
+                 fixture_approved=False):
+        from threading import Lock
+        need(fixture_approved is True and callable(current_proof)
+            and callable(transport),"RCV_CONTROLLER_APPROVAL")
+        self.rt=runtime;self.pairing=pairing;self.evidence=evidence;self.candidate=candidate
+        self.parent_run_id=parent_run_id;self.parent_ledger_rows=parent_ledger_rows
+        self.ledger=ledger;self.transport=transport;self.proof=current_proof
+        self.now=now;self.lock=Lock()
+        expected=child_authorization(evidence,candidate["child"],
+            consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+            expires=candidate["expires"],allowances=candidate["allowances"],now=now(),
+            consumed_parent_ids=frozenset())
+        need(codec.canonical(expected)==codec.canonical(candidate),"RCV_CONTROLLER_CANDIDATE")
+        need(pairing.session_id==candidate["child"]["session_id"]
+            and pairing.pairing_id==candidate["child"]["pairing_id"],"RCV_CONTROLLER_BINDING")
+        self.binding=digest("RCV01-CONTROLLER-FIXTURE-V1",dict(
+            child=candidate["child"],parent_use_sha256=evidence["parent_use_sha256"],
+            candidate_sha256=digest("RCV01-CHILD-AUTHORIZATION-V2",candidate),
+            run_id=runtime.id))
+        def init(state):
+            run=state["runs"][runtime.id]
+            need("rcv_controller_fixture" not in run and not run.get("rcv_fixture_receipts")
+                and run["requests"]==0,"RCV_CONTROLLER_ALREADY_STARTED")
+            run["rcv_controller_fixture"]=dict(binding=self.binding,pending=None,state="ACTIVE")
+        self._current()
+        runtime.store.change(init)
+        runtime.data=runtime.store.read()["runs"][runtime.id]
+
+    def _current(self):
+        need(self.proof() is True and not self.rt.control.stop.is_set()
+            and self.candidate["issued"]<=self.now()<self.candidate["expires"],
+            "RCV_CONTROLLER_AUTHORITY")
+
+    def _row(self,run):
+        row=run.get("rcv_controller_fixture")
+        need(exact(row,("binding","pending","state")) and row["binding"]==self.binding
+            and row["state"]=="ACTIVE","RCV_CONTROLLER_HOLD")
+        return row
+
+    def tick(self,request):
+        from app import hlt_v2_client as client
+        import secrets
+        from copy import deepcopy
+        need(self.lock.acquire(blocking=False),"RCV_CONTROLLER_BUSY")
+        try:
+            self._current()
+            p=self.pairing;seq=request["seq"]
+            raw=codec.sign_request(request,p.key,pairing_id=p.pairing_id,
+                session_id=p.session_id,now=self.now())
+            need(request["op"]=="tick","RCV_CONTROLLER_OP")
+            def claim(state):
+                self._current()
+                run=state["runs"][self.rt.id];row=self._row(run)
+                need(row["pending"] is None and seq==len(run.get("rcv_fixture_receipts",[]))+1
+                    and seq<=self.candidate["allowances"]["mutations"],
+                    "RCV_CONTROLLER_PENDING_OR_LIMIT")
+                row["pending"]=dict(seq=seq,request_sha256=codec.request_digest(request),
+                    request=deepcopy(request))
+                run["phase"]="tool_in_flight"
+            self.rt.store.change(claim)
+            self._current()
+            response=self.transport(raw)
+            actual=client.validate_response(response,p.key,request)
+            rr=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
+                pairing_id=p.pairing_id,session_id=p.session_id,
+                request_id=secrets.token_hex(16),issued=self.now(),op="receipt",seq=None,
+                body=dict(seq=seq,request_sha256=codec.request_digest(request)))
+            self._current()
+            receipt_raw=self.transport(codec.sign_request(rr,p.key,
+                pairing_id=p.pairing_id,session_id=p.session_id,now=self.now()))
+            receipt=client.validate_response(receipt_raw,p.key,rr)
+            need(receipt["state"]=="FOUND" and receipt["result"]==actual,"RCV_CONTROLLER_RECEIPT")
+            def commit(state):
+                self._current()
+                run=state["runs"][self.rt.id];row=self._row(run)
+                need(row["pending"]==dict(seq=seq,request_sha256=codec.request_digest(request),
+                    request=request),"RCV_CONTROLLER_INTENT_CHANGED")
+                history=run.setdefault("rcv_fixture_receipts",[])
+                need(len(history)==seq-1,"RCV_CONTROLLER_HISTORY_CHANGED")
+                history.append(dict(request=deepcopy(request),response_hex=response.hex(),
+                    receipt_request=rr,receipt_hex=receipt_raw.hex()))
+                row["pending"]=None
+                run["phase"]="checkpoint"
+                run["turns"]=run["tools"]=seq
+            self.rt.store.change(commit)
+            self.rt.data=self.rt.store.read()["runs"][self.rt.id]
+            return actual
+        finally:self.lock.release()
+
+    def finish(self):
+        self._current()
+        with self.rt.store.lock:
+            state=self.rt.store.read();run=state["runs"][self.rt.id];row=self._row(run)
+            need(row["pending"] is None,"RCV_CONTROLLER_PENDING_OR_LIMIT")
+            summary=child_accounting_fixture(state,state["runs"][self.parent_run_id],run,
+                self.evidence,self.candidate,self.parent_ledger_rows,self.ledger._rows()[1],
+                self.pairing,now=self.now())
+            need(summary["pending_request"] is None and run.get("rcv_fixture_receipts"),
+                "RCV_CONTROLLER_UNRESOLVED")
+            def close(dst):
+                saved=dst["runs"][self.rt.id];record=self._row(saved)
+                need(saved==run,"RCV_CONTROLLER_HISTORY_CHANGED")
+                record["state"]="ACCOUNTING_CLOSED"
+                saved["state"]="stopped"
+            self.rt.store.change(close)
+            self.rt.data=self.rt.store.read()["runs"][self.rt.id]
+            return summary

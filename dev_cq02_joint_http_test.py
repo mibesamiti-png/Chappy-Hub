@@ -369,7 +369,10 @@ finally:
     def test_rcv01_protected_parent_full_fixture_completion(self):
         self._desktop_trial(True,full=True)
 
-    def _desktop_trial(self,preview,*,full=False):
+    def test_rcv01_install_attempt_failure_holds(self):
+        self._desktop_trial(True,fail_install=True)
+
+    def _desktop_trial(self,preview,*,full=False,fail_install=False):
         import socket
         from types import SimpleNamespace as NS
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
@@ -862,18 +865,56 @@ finally:
                     print("RCV01_ACTIVATION_STATUS_MATCH PASS actual peer key one-use local query expiry diagnostic no authority",flush=True)
 
                     print("RCV01_LAB_NONEMPTY_STAGE_MATCH PASS independent stage marker and actual fixed result bytes",flush=True)
-                    def write_once(path,raw):
-                        path.parent.mkdir(parents=True,exist_ok=True)
-                        with path.open("xb") as stream:
-                            stream.write(raw);stream.flush();os.fsync(stream.fileno())
-                    # Actual bounded child journal and kernel, isolated replay
-                    # root only. No execution authority or live provider.
-                    with tempfile.TemporaryDirectory(dir=base,prefix="rcv-resume-fixture-") as tmp_replay:
+                    # Lab-owned installation now targets the actual fresh
+                    # child root inside this disposable test, not an invented
+                    # parallel replay directory. READY remains nonauthorizing.
+                    install_args=dict(intent_args)
+                    if fail_install:
+                        # Inject failure after durable attempt, before first
+                        # file write. Never call a grant or retry the install.
+                        with patch.object(RecordIO,"once",side_effect=OSError("fixture interrupted install")):
+                            with self.assertRaisesRegex(OSError,"interrupted install"):
+                                recovery.install_ready_fixture(child_link,rt,**install_args)
+                        report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                        self.assertEqual(set(report["records"]),{"INSTALL_ATTEMPT"})
+                        self.assertEqual(manifest.compare_install_fixture(report,durable),
+                            dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                        self.assertEqual(snapshot(child_link.root),child_before)
+                        self.assertEqual(snapshot(fresh.root),closed_after)
+                        self.assertEqual(hs.read(),child_hub_state)
+                        with self.assertRaisesRegex(ValueError,"RCV_INSTALL_ALREADY_ATTEMPTED"):
+                            recovery.install_ready_fixture(child_link,rt,**install_args)
+                        self.assertEqual(recovery.read_install_fixture(base,e["parent_use_sha256"]),report)
+                        self.assertFalse(child_link.execution_allowed())
+                        self.assertEqual(f.computations,1)
+                        print("RCV01_INSTALL_INTERRUPTION_HOLD PASS permanent attempt before writes no retry",flush=True)
+                        return
+                    ready=recovery.install_ready_fixture(child_link,rt,**install_args)
+                    report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                    self.assertEqual(ready,report["records"]["READY"])
+                    self.assertEqual(manifest.compare_install_fixture(report,durable),
+                        dict(state="MATCH_READY_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                    for change in (dict(authority="GRANTED"),dict(automatic_retry=True),
+                        dict(records=dict(report["records"],READY=dict(ready,ceiling=40)))):
+                        with self.assertRaises(provider.BudgetError):
+                            manifest.compare_install_fixture(dict(report,**change),durable)
+                    with self.assertRaisesRegex(ValueError,"RCV_INSTALL_ALREADY_ATTEMPTED"):
+                        recovery.install_ready_fixture(child_link,rt,**install_args)
+                    self.assertFalse(child_link.execution_allowed())
+                    self.assertIsNone(child_link.host)
+                    self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
+                    self.assertFalse((child_link.root/desktop.EXECUTION_CLAIM).exists())
+                    self.assertEqual(recovery.read_activation_intent_fixture(base,e["parent_use_sha256"]),durable)
+                    self.assertEqual(snapshot(fresh.root),closed_after)
+                    print("RCV01_JOINT_READY_INSTALL PASS actual nonempty child exact ceiling independent READY readback no grant",flush=True)
+                    # Only this disposable fixture explicitly calls the kernel
+                    # directly; the real DesktopBinding stays unauthorized.
+                    from contextlib import nullcontext
+                    with nullcontext(str(child_link.root)) as tmp_replay:
                         replay=Path(tmp_replay).resolve()
-                        for n,raw in verified.items():write_once(replay/n,raw)
-                        write_once(replay/cycles.SESSION,codec.canonical(child_session))
                         replay_io=RecordIO(replay)
                         initial=replay_io.snapshot()
+                        self.assertEqual(initial,dict(verified,**{cycles.SESSION:codec.canonical(child_session)}))
                         self.assertEqual(planner.snapshot_digest(initial),actual_preview["preview"]["baseline_sha256"])
                         ceiling=auth["allowances"]["mutations"]
                         judgment_cap=auth["allowances"]["judgments"]
@@ -881,8 +922,10 @@ finally:
                         self.assertEqual(ceiling,9 if full else 2)
                         self.assertEqual(judgment_cap,4 if full else 1)
                         pair2,sid2,sha2=child["pairing_id"],child["session_id"],child["contract_sha256"]
-                        journal.provision(replay,pair2,sid2,auth["allowances"]["mutations"],
-                            profile=codec.PROFILE_SHA256,contract_sha256=sha2)
+                        with journal._connection(replay) as db:
+                            installed_limit,_,installed_rows=journal._inspect(db,pair2,sid2,codec.PROFILE_SHA256,sha2)
+                        self.assertEqual(installed_limit,ceiling)
+                        self.assertEqual(installed_rows,[])
                         def forbidden_compute():raise AssertionError("inherited compute repeated")
                         replay_rt=dict(rt,pilot_compare=forbidden_compute)
                         replay_lock=threading.Lock()
@@ -985,6 +1028,11 @@ finally:
                             print("RCV01_FULL_FIXTURE_CONTINUATION PASS two cycles 18 cumulative ticks 8 judgments no recompute",flush=True)
                         else:
                             print("RCV01_JOINT_CHILD_JOURNAL PASS two committed receipts exact cap duplicate and excess refused",flush=True)
+                    installed_after=snapshot(child_link.root)
+                    self.assertFalse(child_link.execution_allowed())
+                    self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
+                    self.assertFalse((child_link.root/desktop.EXECUTION_CLAIM).exists())
+                    self.assertEqual(recovery.read_install_fixture(base,e["parent_use_sha256"]),report)
                     self.assertEqual(inspect_stage(),inherited)
                     self.assertEqual(len(provider_calls),cp["saved_decisions"])
                     self.assertEqual(f.computations,1)
@@ -1004,7 +1052,7 @@ finally:
                     with self.assertRaisesRegex(ValueError,"RCV_STAGE_INCOMPLETE"):
                         inspect_stage()
                     self.assertEqual(snapshot(fresh.root),closed_after)
-                    self.assertEqual(snapshot(child_link.root),child_before)
+                    self.assertEqual(snapshot(child_link.root),installed_after)
                     self.assertEqual(hs.read(),child_hub_state)
                     self.assertEqual(claim_store.read(),persisted)
                     self.assertEqual(f.computations,1)

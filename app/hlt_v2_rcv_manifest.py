@@ -534,3 +534,31 @@ def reserve_first_child_fixture(store,evidence,candidate,*,parent_run_id,parent_
     return provider.ReportedReservations(CheckedStore(),approved_policy=provider.REPORTED_POLICY).reserve(
         run_id=child_run_id,provider=provider_name,model=model,decision_sha256=decision_sha256,
         request_body=request_body,day=day,authorized=lambda:fixture_approved is True)
+
+def compare_install_fixture(report,intent):
+    """Compare Lab's append-only attempt/READY records, not a grant."""
+    need(type(intent) is dict and intent.get("state")=="HOLD_REVIEW"
+         and intent.get("authority")=="NOT_ESTABLISHED"
+         and intent.get("record_sha256")==digest("RCV01-ACTIVATION-INTENT-FIXTURE-V1",
+             {k:v for k,v in intent.items() if k!="record_sha256"}),"RCV_INSTALL_INTENT")
+    need(exact(report,("state","authority","automatic_retry","records"))
+         and report["authority"]=="NOT_ESTABLISHED" and report["automatic_retry"] is False
+         and type(report["records"]) is dict,"RCV_INSTALL_REPORT")
+    def expected(phase,attempt=None):
+        row=dict(schema=1,purpose="RCV01_ACTIVATION_INSTALL_FIXTURE",
+            authority="NOT_ESTABLISHED",state=phase,parent_use_sha256=intent["parent_use_sha256"],
+            intent_sha256=intent["record_sha256"],child=identity(intent["child"]),
+            baseline_sha256=intent["baseline_sha256"],ceiling=intent["allowances"]["mutations"],
+            attempt_sha256=None if attempt is None else attempt["record_sha256"])
+        row["record_sha256"]=digest("RCV01-ACTIVATION-INSTALL-FIXTURE-V1",row)
+        return row
+    records=report["records"]
+    attempt=expected("INSTALL_ATTEMPT")
+    if report["state"]=="READY":
+        expected_rows={"INSTALL_ATTEMPT":attempt,"READY":expected("READY",attempt)}
+    else:
+        need(report["state"]=="HOLD_REVIEW","RCV_INSTALL_REPORT")
+        expected_rows={"INSTALL_ATTEMPT":attempt} if records else {}
+    need(codec.canonical(records)==codec.canonical(expected_rows),"RCV_INSTALL_RECORD_MISMATCH")
+    return dict(state="MATCH_READY_ONLY" if report["state"]=="READY" else "MATCH_HOLD_ONLY",
+        authority="NOT_ESTABLISHED",automatic_retry=False)

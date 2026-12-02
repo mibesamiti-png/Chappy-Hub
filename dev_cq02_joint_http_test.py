@@ -740,267 +740,308 @@ finally:
                         candidate_sha256=peer_hold["child_candidate_sha256"],
                         hold_sha256=peer_hold["record_sha256"],
                         records=allowed_hashes,baseline_sha256=actual_preview["preview"]["baseline_sha256"])
-                    # Use the independent Lab-owned stage implementation,
-                    # not a second Hub-local copy implementation.
-                    stage_args=dict(preview_args,challenge=peer_consumed,hold=peer_hold)
-                    with owner.runner_execution_lock:
-                        with self.assertRaisesRegex(ValueError,"RCV_CHILD_BUSY"):
-                            recovery.stage_child_fixture(child_link,rt,**stage_args)
-                    actual_header=recovery.stage_child_fixture(child_link,rt,**stage_args)
-                    self.assertEqual(codec.canonical(actual_header),codec.canonical(stage_header))
-                    stage=base/recovery.STAGE_FOLDER
-                    def inspect_stage():
-                        return recovery.inspect_stage_fixture(stage,stage_header,child_session)
-                    with self.assertRaisesRegex(ValueError,"RCV_STAGE_EXISTS"):
-                        recovery.stage_child_fixture(child_link,rt,**stage_args)
-                    verified=inspect_stage()
-                    self.assertEqual(verified,inherited)
-                    self.assertIn("synthetic_cycle_fixture.local.json",verified)
-                    # Lab is the authoritative writer; Hub compares the exact
-                    # durable row independently and never promotes HOLD to grant.
-                    recovery.provision_activation_registry_fixture(base,approved=True)
-                    intent_args=dict(stage_args,header=actual_header,approved=True)
-                    activation=recovery.reserve_activation_intent_fixture(child_link,rt,**intent_args)
-                    durable=recovery.read_activation_intent_fixture(base,e["parent_use_sha256"])
-                    self.assertEqual(activation,durable)
-                    anchor=base/recovery.ACTIVATION_ANCHOR_FIXTURE
-                    self.assertTrue(anchor.is_file())
-                    recovery._verify_activation_anchor(child_link,durable)
-                    with self.assertRaisesRegex(ValueError,"RCV_ORDINARY_PATH"):
-                        recovery.require_ordinary_path_fixture(base,child_link.root,child["session_id"],fresh=True)
-                    print("RCV01_JOINT_PROTECTED_INTENT PASS durable anchor ordinary grant excluded",flush=True)
-                    self.assertEqual(manifest.compare_activation_intent_fixture(
-                        durable,e,auth,stage_header,peer_hold,now=103),
-                        dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
-                    for change in (dict(state="READY"),dict(authority="GRANTED"),
-                                   dict(baseline_sha256="0"*64),dict(allowances=dict(auth["allowances"],mutations=40))):
-                        with self.assertRaises(provider.BudgetError):
-                            manifest.compare_activation_intent_fixture(dict(durable,**change),
-                                e,auth,stage_header,peer_hold,now=103)
-                    with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_ALREADY_RESERVED"):
-                        recovery.reserve_activation_intent_fixture(child_link,rt,**intent_args)
-                    self.assertEqual(recovery.read_activation_intent_fixture(base,e["parent_use_sha256"]),durable)
-                    # Candidate budget check against actual parent checkpoint and
-                    # actual child binding shape. Child run is a local dry-run
-                    # copy, not installed in the Hub's real fixture store.
-                    from copy import deepcopy
-                    budget_state=deepcopy(child_hub_state)
-                    child_run=dict(id="e"*32,project="fixture",conversation="hlt-v2:"+child["session_id"],
-                        hlt_v2_memory_binding=dict(journal=dict(child,project="fixture",
-                            app=child_pair.app,port=child_pair.port),
-                            pin_sha256="6"*64,project_root_sha256="7"*64),
-                        provider_budget_policy=budget["policy"],requests=0,
-                        input_tokens=0,output_tokens=0,usage_missing=0)
-                    budget_state.setdefault("runs",{})[child_run["id"]]=child_run
-                    gate=manifest.child_budget_gate(e,auth,parent_proof=quota,state=budget_state,
-                        run=child_run,committed_judgments=0,now=103)
-                    self.assertEqual(gate["cumulative_tokens"],budget["tokens_used"])
-                    self.assertEqual(gate["authority"],"NOT_ESTABLISHED")
-                    self.assertEqual(hs.read(),child_hub_state)
-                    print("RCV01_LAB_ACTIVATION_HOLD_MATCH PASS durable peer record parent budget no authority",flush=True)
-                    # Exercise the real reservation write transaction using
-                    # an isolated copy of the actual parent accounting state.
-                    from app import hlt_v2_contract as rc_contract
-                    pin=rc_contract.read_pin(hs,child_pair.key,"HUB",
-                        child_pair.pairing_id,child_pair.session_id)
-                    actual_binding=provider.ExecutionConsent._binding(budget_state,child_pair,"fixture")
-                    child_run["hlt_v2_memory_binding"]=dict(
-                        journal={k:actual_binding[k] for k in manifest.IDENTITY+("project","app","port")},
-                        pin_sha256=pin["sha256"],
-                        project_root_sha256=actual_binding["project_root_sha256"])
-                    aa=auth["allowances"]
-                    from app.foundation_runtime import Budget,Runtime
-                    from dataclasses import asdict
-                    child_budget=Budget(turns=aa["mutations"],tools=aa["mutations"],
-                        requests=aa["reservations"],tokens=aa["tokens"],
-                        seconds=auth["expires"]-auth["issued"])
-                    child_run.update(phase="checkpoint",state="running",budget=asdict(child_budget))
-                    reserve_store=Store(FileFixtureVault(base/"child-budget-fixture.json"))
-                    reserve_store.change(lambda dst:dst.update(deepcopy(budget_state)))
-                    reserve_args=dict(parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],
-                        child_run_id=child_run["id"],pairing=child_pair,project="fixture",
-                        now=103,provider_name="GPT",model="fixture-gpt",
-                        decision_sha256=actual_preview["preview"]["next_step"]["context_sha256"],
-                        request_body=b'{"fixture":"no network"}',day="2026-12-02",
-                        fixture_approved=True)
-                    reserved_before=reserve_store.read()
-                    for changes in (dict(fixture_approved=False),dict(pairing=p),dict(now=auth["expires"])):
-                        with self.assertRaises(provider.BudgetError):
-                            manifest.reserve_first_child_fixture(reserve_store,e,auth,
-                                **dict(reserve_args,**changes))
-                        self.assertEqual(reserve_store.read(),reserved_before)
-                    reservation=manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
-                    after_reserve=reserve_store.read()
-                    self.assertEqual(after_reserve[provider.ROOT][reservation]["state"],"PENDING")
-                    self.assertEqual(after_reserve["runs"][child_run["id"]]["requests"],1)
-                    self.assertEqual(after_reserve["runs"][rid],reserved_before["runs"][rid])
-                    self.assertEqual({k:after_reserve[provider.ROOT][k] for k in reserved_before[provider.ROOT]},
-                        reserved_before[provider.ROOT])
-                    with self.assertRaisesRegex(provider.BudgetError,"PRIOR_ATTEMPT_REVIEW"):
-                        manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
-                    self.assertEqual(reserve_store.read(),after_reserve)
-                    # No real dispatch. Unknown settlement remains HOLD.
-                    account=provider.ReportedReservations(reserve_store,approved_policy=provider.REPORTED_POLICY)
-                    self.assertEqual(account.settle(reservation,None),"UNKNOWN")
-                    unknown=reserve_store.read()
-                    self.assertEqual(unknown["runs"][child_run["id"]]["usage_missing"],1)
-                    with self.assertRaisesRegex(provider.BudgetError,"PRIOR_ATTEMPT_REVIEW"):
-                        manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
-                    self.assertEqual(reserve_store.read(),unknown)
-                    self.assertEqual(hs.read(),child_hub_state)
-                    print("RCV01_FIRST_CHILD_RESERVATION PASS actual parent lineage fresh pin atomic existing reservation no dispatch",flush=True)
-
-                    # The Lab signs an exact durable HOLD observation using
-                    # its new pairing key. Hub consumes its own outstanding
-                    # query in one local transaction; no live wire or grant.
-                    status_store=Store(FileFixtureVault(base/"status-query-fixture.json"))
-                    registry=base/recovery.ACTIVATION_REGISTRY_FIXTURE
-                    registry_before=registry.read_bytes()
-                    query=manifest.fixture_status_query(status_store,durable,now=103)
-                    response=recovery.activation_status_fixture(child_link,**query)
-                    status_before=status_store.read()
-                    verify_args=dict(key=child_pair.key,challenge=query["challenge"],now=103)
-                    for bad,changed in ((response,dict(key=p.key)),
-                        (dict(response,body=dict(response["body"],state="READY")),{}),
-                        (response,dict(now=164))):
-                        with self.assertRaises(provider.BudgetError):
-                            manifest.fixture_accept_status(status_store,bad,durable,
-                                **dict(verify_args,**changed))
-                        self.assertEqual(status_store.read(),status_before)
-                    accepted=manifest.fixture_accept_status(status_store,response,durable,**verify_args)
-                    self.assertEqual(accepted,dict(state="MATCH_HOLD_ONLY",
-                        authority="NOT_ESTABLISHED",automatic_retry=False))
-                    status_saved=status_store.read()
-                    with self.assertRaisesRegex(provider.BudgetError,"NOT_OUTSTANDING"):
-                        manifest.fixture_accept_status(status_store,response,durable,**verify_args)
-                    self.assertEqual(status_store.read(),status_saved)
-                    # A fresh diagnostic query after expiry must not renew it.
-                    before_clock=child_link.now
-                    late=auth["expires"]+1
-                    try:
-                        child_link.now=lambda:late
-                        late_query=manifest.fixture_status_query(status_store,durable,now=late)
-                        late_response=recovery.activation_status_fixture(child_link,**late_query)
-                        self.assertEqual(manifest.fixture_accept_status(status_store,late_response,durable,
-                            key=child_pair.key,challenge=late_query["challenge"],now=late),accepted)
-                    finally:
-                        child_link.now=before_clock
-                    self.assertEqual(registry.read_bytes(),registry_before)
-                    self.assertEqual(snapshot(child_link.root),child_before)
-                    self.assertEqual(hs.read(),child_hub_state)
-                    print("RCV01_ACTIVATION_STATUS_MATCH PASS actual peer key one-use local query expiry diagnostic no authority",flush=True)
-
-                    print("RCV01_LAB_NONEMPTY_STAGE_MATCH PASS independent stage marker and actual fixed result bytes",flush=True)
-                    # Lab-owned installation now targets the actual fresh
-                    # child root inside this disposable test, not an invented
-                    # parallel replay directory. READY remains nonauthorizing.
-                    install_args=dict(intent_args)
-                    if fail_install:
-                        # Inject failure after durable attempt, before first
-                        # file write. Never call a grant or retry the install.
-                        with patch.object(RecordIO,"once",side_effect=OSError("fixture interrupted install")):
-                            with self.assertRaisesRegex(OSError,"interrupted install"):
-                                recovery.install_ready_fixture(child_link,rt,**install_args)
-                        report=recovery.read_install_fixture(base,e["parent_use_sha256"])
-                        self.assertEqual(set(report["records"]),{"INSTALL_ATTEMPT"})
-                        self.assertEqual(manifest.compare_install_fixture(report,durable),
-                            dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
-                        self.assertEqual(snapshot(child_link.root),child_before)
-                        self.assertEqual(snapshot(fresh.root),closed_after)
-                        self.assertEqual(hs.read(),child_hub_state)
-                        with self.assertRaisesRegex(ValueError,"RCV_INSTALL_ALREADY_ATTEMPTED"):
-                            recovery.install_ready_fixture(child_link,rt,**install_args)
-                        self.assertEqual(recovery.read_install_fixture(base,e["parent_use_sha256"]),report)
-                        self.assertFalse(child_link.execution_allowed())
-                        self.assertEqual(f.computations,1)
-                        print("RCV01_INSTALL_INTERRUPTION_HOLD PASS permanent attempt before writes no retry",flush=True)
-                        return
-                    ready=recovery.install_ready_fixture(child_link,rt,**install_args)
-                    report=recovery.read_install_fixture(base,e["parent_use_sha256"])
-                    self.assertEqual(ready,report["records"]["READY"])
-                    self.assertEqual(manifest.compare_install_fixture(report,durable),
-                        dict(state="MATCH_READY_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
-                    for change in (dict(authority="GRANTED"),dict(automatic_retry=True),
-                        dict(records=dict(report["records"],READY=dict(ready,ceiling=40)))):
-                        with self.assertRaises(provider.BudgetError):
-                            manifest.compare_install_fixture(dict(report,**change),durable)
-                    with self.assertRaisesRegex(ValueError,"RCV_INSTALL_ALREADY_ATTEMPTED"):
-                        recovery.install_ready_fixture(child_link,rt,**install_args)
-                    self.assertFalse(child_link.execution_allowed())
-                    self.assertIsNone(child_link.host)
-                    self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
-                    self.assertFalse((child_link.root/desktop.EXECUTION_CLAIM).exists())
-                    self.assertEqual(recovery.read_activation_intent_fixture(base,e["parent_use_sha256"]),durable)
-                    self.assertEqual(snapshot(fresh.root),closed_after)
-                    print("RCV01_JOINT_READY_INSTALL PASS actual nonempty child exact ceiling independent READY readback no grant",flush=True)
-                    # Bind the installed baseline to explicit finite fixture
-                    # consent and independently verify the exact peer row.
-                    consent_args=dict(evidence=e,candidate=auth,child_session=child_session,
-                        challenge=peer_consumed,hold=peer_hold,header=actual_header)
-                    before_consent=snapshot(child_link.root)
-                    with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_APPROVAL"):
-                        recovery.bind_ready_consent_fixture(child_link,rt,**consent_args)
-                    old_clock=child_link.now
-                    try:
-                        child_link.now=lambda:auth["expires"]
-                        with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_EXPIRED"):
-                            recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
-                    finally:child_link.now=old_clock
-                    consent=recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
-                    report=recovery.read_install_fixture(base,e["parent_use_sha256"])
-                    self.assertEqual(report["records"]["READY_CONSENT"],consent)
-                    # Local setup records use the private-record JSON format,
-                    # not the canonical wire codec. Check the actual record
-                    # against the existing protected setup constructor.
-                    from runner_job_controller import _read
-                    setup=_read(child_link.root/desktop.SETUP_CONSENT)
-                    self.assertEqual(setup,desktop.setup_record(child_record,owner.saved_token))
-                    self.assertEqual(manifest.compare_ready_consent_fixture(report,durable,
-                        child_session=child_session,setup_consent=setup,now=103),
-                        dict(state="MATCH_READY_CONSENT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
-                    for changes in (dict(authority="GRANTED"),dict(session_sha256="0"*64),
-                        dict(setup_consent_sha256="0"*64),dict(expires=auth["expires"]+1),
-                        dict(allowances=dict(auth["allowances"],mutations=40))):
-                        bad=dict(report,records=dict(report["records"],READY_CONSENT=dict(consent,**changes)))
-                        with self.assertRaises(provider.BudgetError):
-                            manifest.compare_ready_consent_fixture(bad,durable,
-                                child_session=child_session,setup_consent=setup,now=103)
-                    with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_ALREADY_BOUND"):
-                        recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
-                    self.assertEqual(snapshot(child_link.root),before_consent)
-                    self.assertFalse(child_link.execution_allowed())
-                    self.assertIsNone(child_link.host)
-                    self.assertEqual(hs.read(),child_hub_state)
-                    print("RCV01_JOINT_READY_CONSENT PASS exact finite consent binding original budget no grant",flush=True)
-
-                    # Use the Lab-owned authenticated loopback Host for the
-                    # existing replay, not direct kernel/claim/receipt writes.
-                    # The desktop itself remains unauthorized.
+                    # Preserve the detailed stage/failure regression in
+                    # short trials. The full trial uses the single Lab command.
                     from contextlib import contextmanager
+                    from copy import deepcopy
                     import secrets
+                    from app.foundation_runtime import Budget,Runtime
+                    from app import hlt_v2_contract as rc_contract
+                    from runner_job_controller import _read
                     def forbidden_compute():raise AssertionError("inherited compute repeated")
                     replay_rt=dict(rt,pilot_compare=forbidden_compute)
-                    host=recovery.build_ready_host_fixture(child_link,replay_rt,
-                        approved=True,**consent_args)
-                    report=recovery.read_install_fixture(base,e["parent_use_sha256"])
-                    self.assertEqual(manifest.compare_ready_host_fixture(report,durable,
-                        child_session=child_session,setup_consent=setup,now=103),
-                        dict(state="MATCH_HOST_ATTEMPT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
-                    with self.assertRaisesRegex(ValueError,"RCV_HOST_ALREADY_ATTEMPTED"):
-                        recovery.build_ready_host_fixture(child_link,replay_rt,approved=True,**consent_args)
+                    command=None
+                    if not full:
+                        # Use the independent Lab-owned stage implementation,
+                        # not a second Hub-local copy implementation.
+                        stage_args=dict(preview_args,challenge=peer_consumed,hold=peer_hold)
+                        with owner.runner_execution_lock:
+                            with self.assertRaisesRegex(ValueError,"RCV_CHILD_BUSY"):
+                                recovery.stage_child_fixture(child_link,rt,**stage_args)
+                        actual_header=recovery.stage_child_fixture(child_link,rt,**stage_args)
+                        self.assertEqual(codec.canonical(actual_header),codec.canonical(stage_header))
+                        stage=base/recovery.STAGE_FOLDER
+                        def inspect_stage():
+                            return recovery.inspect_stage_fixture(stage,stage_header,child_session)
+                        with self.assertRaisesRegex(ValueError,"RCV_STAGE_EXISTS"):
+                            recovery.stage_child_fixture(child_link,rt,**stage_args)
+                        verified=inspect_stage()
+                        self.assertEqual(verified,inherited)
+                        self.assertIn("synthetic_cycle_fixture.local.json",verified)
+                        # Lab is the authoritative writer; Hub compares the exact
+                        # durable row independently and never promotes HOLD to grant.
+                        recovery.provision_activation_registry_fixture(base,approved=True)
+                        intent_args=dict(stage_args,header=actual_header,approved=True)
+                        activation=recovery.reserve_activation_intent_fixture(child_link,rt,**intent_args)
+                        durable=recovery.read_activation_intent_fixture(base,e["parent_use_sha256"])
+                        self.assertEqual(activation,durable)
+                        anchor=base/recovery.ACTIVATION_ANCHOR_FIXTURE
+                        self.assertTrue(anchor.is_file())
+                        recovery._verify_activation_anchor(child_link,durable)
+                        with self.assertRaisesRegex(ValueError,"RCV_ORDINARY_PATH"):
+                            recovery.require_ordinary_path_fixture(base,child_link.root,child["session_id"],fresh=True)
+                        print("RCV01_JOINT_PROTECTED_INTENT PASS durable anchor ordinary grant excluded",flush=True)
+                        self.assertEqual(manifest.compare_activation_intent_fixture(
+                            durable,e,auth,stage_header,peer_hold,now=103),
+                            dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                        for change in (dict(state="READY"),dict(authority="GRANTED"),
+                                       dict(baseline_sha256="0"*64),dict(allowances=dict(auth["allowances"],mutations=40))):
+                            with self.assertRaises(provider.BudgetError):
+                                manifest.compare_activation_intent_fixture(dict(durable,**change),
+                                    e,auth,stage_header,peer_hold,now=103)
+                        with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_ALREADY_RESERVED"):
+                            recovery.reserve_activation_intent_fixture(child_link,rt,**intent_args)
+                        self.assertEqual(recovery.read_activation_intent_fixture(base,e["parent_use_sha256"]),durable)
+                        # Candidate budget check against actual parent checkpoint and
+                        # actual child binding shape. Child run is a local dry-run
+                        # copy, not installed in the Hub's real fixture store.
+                        from copy import deepcopy
+                        budget_state=deepcopy(child_hub_state)
+                        child_run=dict(id="e"*32,project="fixture",conversation="hlt-v2:"+child["session_id"],
+                            hlt_v2_memory_binding=dict(journal=dict(child,project="fixture",
+                                app=child_pair.app,port=child_pair.port),
+                                pin_sha256="6"*64,project_root_sha256="7"*64),
+                            provider_budget_policy=budget["policy"],requests=0,
+                            input_tokens=0,output_tokens=0,usage_missing=0)
+                        budget_state.setdefault("runs",{})[child_run["id"]]=child_run
+                        gate=manifest.child_budget_gate(e,auth,parent_proof=quota,state=budget_state,
+                            run=child_run,committed_judgments=0,now=103)
+                        self.assertEqual(gate["cumulative_tokens"],budget["tokens_used"])
+                        self.assertEqual(gate["authority"],"NOT_ESTABLISHED")
+                        self.assertEqual(hs.read(),child_hub_state)
+                        print("RCV01_LAB_ACTIVATION_HOLD_MATCH PASS durable peer record parent budget no authority",flush=True)
+                        # Exercise the real reservation write transaction using
+                        # an isolated copy of the actual parent accounting state.
+                        from app import hlt_v2_contract as rc_contract
+                        pin=rc_contract.read_pin(hs,child_pair.key,"HUB",
+                            child_pair.pairing_id,child_pair.session_id)
+                        actual_binding=provider.ExecutionConsent._binding(budget_state,child_pair,"fixture")
+                        child_run["hlt_v2_memory_binding"]=dict(
+                            journal={k:actual_binding[k] for k in manifest.IDENTITY+("project","app","port")},
+                            pin_sha256=pin["sha256"],
+                            project_root_sha256=actual_binding["project_root_sha256"])
+                        aa=auth["allowances"]
+                        from app.foundation_runtime import Budget,Runtime
+                        from dataclasses import asdict
+                        child_budget=Budget(turns=aa["mutations"],tools=aa["mutations"],
+                            requests=aa["reservations"],tokens=aa["tokens"],
+                            seconds=auth["expires"]-auth["issued"])
+                        child_run.update(phase="checkpoint",state="running",budget=asdict(child_budget))
+                        reserve_store=Store(FileFixtureVault(base/"child-budget-fixture.json"))
+                        reserve_store.change(lambda dst:dst.update(deepcopy(budget_state)))
+                        reserve_args=dict(parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],
+                            child_run_id=child_run["id"],pairing=child_pair,project="fixture",
+                            now=103,provider_name="GPT",model="fixture-gpt",
+                            decision_sha256=actual_preview["preview"]["next_step"]["context_sha256"],
+                            request_body=b'{"fixture":"no network"}',day="2026-12-02",
+                            fixture_approved=True)
+                        reserved_before=reserve_store.read()
+                        for changes in (dict(fixture_approved=False),dict(pairing=p),dict(now=auth["expires"])):
+                            with self.assertRaises(provider.BudgetError):
+                                manifest.reserve_first_child_fixture(reserve_store,e,auth,
+                                    **dict(reserve_args,**changes))
+                            self.assertEqual(reserve_store.read(),reserved_before)
+                        reservation=manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
+                        after_reserve=reserve_store.read()
+                        self.assertEqual(after_reserve[provider.ROOT][reservation]["state"],"PENDING")
+                        self.assertEqual(after_reserve["runs"][child_run["id"]]["requests"],1)
+                        self.assertEqual(after_reserve["runs"][rid],reserved_before["runs"][rid])
+                        self.assertEqual({k:after_reserve[provider.ROOT][k] for k in reserved_before[provider.ROOT]},
+                            reserved_before[provider.ROOT])
+                        with self.assertRaisesRegex(provider.BudgetError,"PRIOR_ATTEMPT_REVIEW"):
+                            manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
+                        self.assertEqual(reserve_store.read(),after_reserve)
+                        # No real dispatch. Unknown settlement remains HOLD.
+                        account=provider.ReportedReservations(reserve_store,approved_policy=provider.REPORTED_POLICY)
+                        self.assertEqual(account.settle(reservation,None),"UNKNOWN")
+                        unknown=reserve_store.read()
+                        self.assertEqual(unknown["runs"][child_run["id"]]["usage_missing"],1)
+                        with self.assertRaisesRegex(provider.BudgetError,"PRIOR_ATTEMPT_REVIEW"):
+                            manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
+                        self.assertEqual(reserve_store.read(),unknown)
+                        self.assertEqual(hs.read(),child_hub_state)
+                        print("RCV01_FIRST_CHILD_RESERVATION PASS actual parent lineage fresh pin atomic existing reservation no dispatch",flush=True)
+    
+                        # The Lab signs an exact durable HOLD observation using
+                        # its new pairing key. Hub consumes its own outstanding
+                        # query in one local transaction; no live wire or grant.
+                        status_store=Store(FileFixtureVault(base/"status-query-fixture.json"))
+                        registry=base/recovery.ACTIVATION_REGISTRY_FIXTURE
+                        registry_before=registry.read_bytes()
+                        query=manifest.fixture_status_query(status_store,durable,now=103)
+                        response=recovery.activation_status_fixture(child_link,**query)
+                        status_before=status_store.read()
+                        verify_args=dict(key=child_pair.key,challenge=query["challenge"],now=103)
+                        for bad,changed in ((response,dict(key=p.key)),
+                            (dict(response,body=dict(response["body"],state="READY")),{}),
+                            (response,dict(now=164))):
+                            with self.assertRaises(provider.BudgetError):
+                                manifest.fixture_accept_status(status_store,bad,durable,
+                                    **dict(verify_args,**changed))
+                            self.assertEqual(status_store.read(),status_before)
+                        accepted=manifest.fixture_accept_status(status_store,response,durable,**verify_args)
+                        self.assertEqual(accepted,dict(state="MATCH_HOLD_ONLY",
+                            authority="NOT_ESTABLISHED",automatic_retry=False))
+                        status_saved=status_store.read()
+                        with self.assertRaisesRegex(provider.BudgetError,"NOT_OUTSTANDING"):
+                            manifest.fixture_accept_status(status_store,response,durable,**verify_args)
+                        self.assertEqual(status_store.read(),status_saved)
+                        # A fresh diagnostic query after expiry must not renew it.
+                        before_clock=child_link.now
+                        late=auth["expires"]+1
+                        try:
+                            child_link.now=lambda:late
+                            late_query=manifest.fixture_status_query(status_store,durable,now=late)
+                            late_response=recovery.activation_status_fixture(child_link,**late_query)
+                            self.assertEqual(manifest.fixture_accept_status(status_store,late_response,durable,
+                                key=child_pair.key,challenge=late_query["challenge"],now=late),accepted)
+                        finally:
+                            child_link.now=before_clock
+                        self.assertEqual(registry.read_bytes(),registry_before)
+                        self.assertEqual(snapshot(child_link.root),child_before)
+                        self.assertEqual(hs.read(),child_hub_state)
+                        print("RCV01_ACTIVATION_STATUS_MATCH PASS actual peer key one-use local query expiry diagnostic no authority",flush=True)
+    
+                        print("RCV01_LAB_NONEMPTY_STAGE_MATCH PASS independent stage marker and actual fixed result bytes",flush=True)
+                        # Lab-owned installation now targets the actual fresh
+                        # child root inside this disposable test, not an invented
+                        # parallel replay directory. READY remains nonauthorizing.
+                        install_args=dict(intent_args)
+                        if fail_install:
+                            # Inject failure after durable attempt, before first
+                            # file write. Never call a grant or retry the install.
+                            with patch.object(RecordIO,"once",side_effect=OSError("fixture interrupted install")):
+                                with self.assertRaisesRegex(OSError,"interrupted install"):
+                                    recovery.install_ready_fixture(child_link,rt,**install_args)
+                            report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                            self.assertEqual(set(report["records"]),{"INSTALL_ATTEMPT"})
+                            self.assertEqual(manifest.compare_install_fixture(report,durable),
+                                dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                            self.assertEqual(snapshot(child_link.root),child_before)
+                            self.assertEqual(snapshot(fresh.root),closed_after)
+                            self.assertEqual(hs.read(),child_hub_state)
+                            with self.assertRaisesRegex(ValueError,"RCV_INSTALL_ALREADY_ATTEMPTED"):
+                                recovery.install_ready_fixture(child_link,rt,**install_args)
+                            self.assertEqual(recovery.read_install_fixture(base,e["parent_use_sha256"]),report)
+                            self.assertFalse(child_link.execution_allowed())
+                            self.assertEqual(f.computations,1)
+                            print("RCV01_INSTALL_INTERRUPTION_HOLD PASS permanent attempt before writes no retry",flush=True)
+                            return
+                        ready=recovery.install_ready_fixture(child_link,rt,**install_args)
+                        report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                        self.assertEqual(ready,report["records"]["READY"])
+                        self.assertEqual(manifest.compare_install_fixture(report,durable),
+                            dict(state="MATCH_READY_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                        for change in (dict(authority="GRANTED"),dict(automatic_retry=True),
+                            dict(records=dict(report["records"],READY=dict(ready,ceiling=40)))):
+                            with self.assertRaises(provider.BudgetError):
+                                manifest.compare_install_fixture(dict(report,**change),durable)
+                        with self.assertRaisesRegex(ValueError,"RCV_INSTALL_ALREADY_ATTEMPTED"):
+                            recovery.install_ready_fixture(child_link,rt,**install_args)
+                        self.assertFalse(child_link.execution_allowed())
+                        self.assertIsNone(child_link.host)
+                        self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
+                        self.assertFalse((child_link.root/desktop.EXECUTION_CLAIM).exists())
+                        self.assertEqual(recovery.read_activation_intent_fixture(base,e["parent_use_sha256"]),durable)
+                        self.assertEqual(snapshot(fresh.root),closed_after)
+                        print("RCV01_JOINT_READY_INSTALL PASS actual nonempty child exact ceiling independent READY readback no grant",flush=True)
+                        # Bind the installed baseline to explicit finite fixture
+                        # consent and independently verify the exact peer row.
+                        consent_args=dict(evidence=e,candidate=auth,child_session=child_session,
+                            challenge=peer_consumed,hold=peer_hold,header=actual_header)
+                        before_consent=snapshot(child_link.root)
+                        with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_APPROVAL"):
+                            recovery.bind_ready_consent_fixture(child_link,rt,**consent_args)
+                        old_clock=child_link.now
+                        try:
+                            child_link.now=lambda:auth["expires"]
+                            with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_EXPIRED"):
+                                recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+                        finally:child_link.now=old_clock
+                        consent=recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+                        report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                        self.assertEqual(report["records"]["READY_CONSENT"],consent)
+                        # Local setup records use the private-record JSON format,
+                        # not the canonical wire codec. Check the actual record
+                        # against the existing protected setup constructor.
+                        from runner_job_controller import _read
+                        setup=_read(child_link.root/desktop.SETUP_CONSENT)
+                        self.assertEqual(setup,desktop.setup_record(child_record,owner.saved_token))
+                        self.assertEqual(manifest.compare_ready_consent_fixture(report,durable,
+                            child_session=child_session,setup_consent=setup,now=103),
+                            dict(state="MATCH_READY_CONSENT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                        for changes in (dict(authority="GRANTED"),dict(session_sha256="0"*64),
+                            dict(setup_consent_sha256="0"*64),dict(expires=auth["expires"]+1),
+                            dict(allowances=dict(auth["allowances"],mutations=40))):
+                            bad=dict(report,records=dict(report["records"],READY_CONSENT=dict(consent,**changes)))
+                            with self.assertRaises(provider.BudgetError):
+                                manifest.compare_ready_consent_fixture(bad,durable,
+                                    child_session=child_session,setup_consent=setup,now=103)
+                        with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_ALREADY_BOUND"):
+                            recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+                        self.assertEqual(snapshot(child_link.root),before_consent)
+                        self.assertFalse(child_link.execution_allowed())
+                        self.assertIsNone(child_link.host)
+                        self.assertEqual(hs.read(),child_hub_state)
+                        print("RCV01_JOINT_READY_CONSENT PASS exact finite consent binding original budget no grant",flush=True)
+    
+                        # Use the Lab-owned authenticated loopback Host for the
+                        # existing replay, not direct kernel/claim/receipt writes.
+                        # The desktop itself remains unauthorized.
+                        from contextlib import contextmanager
+                        import secrets
+                        def forbidden_compute():raise AssertionError("inherited compute repeated")
+                        replay_rt=dict(rt,pilot_compare=forbidden_compute)
+                        host=recovery.build_ready_host_fixture(child_link,replay_rt,
+                            approved=True,**consent_args)
+                        report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                        self.assertEqual(manifest.compare_ready_host_fixture(report,durable,
+                            child_session=child_session,setup_consent=setup,now=103),
+                            dict(state="MATCH_HOST_ATTEMPT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                        with self.assertRaisesRegex(ValueError,"RCV_HOST_ALREADY_ATTEMPTED"):
+                            recovery.build_ready_host_fixture(child_link,replay_rt,approved=True,**consent_args)
+                    else:
+                        command=recovery.RecoveryControllerFixture(child_link,replay_rt)
+                        command_args=dict(preview_args,challenge=expected_challenge,
+                            hub_proof=proofs[0][1],lab_proof=proofs[1][1])
+                        # These checks must precede the first durable stage.
+                        with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_APPROVAL"):
+                            command.start(**command_args)
+                        with self.assertRaises(ValueError):
+                            command.start(approved=True,**dict(command_args,
+                                hub_proof=dict(proofs[0][1],mac="0"*64)))
+                        self.assertFalse((base/recovery.STAGE_FOLDER).exists())
+                        self.assertFalse((base/recovery.ACTIVATION_REGISTRY_FIXTURE).exists())
+                        stage=base/recovery.STAGE_FOLDER
+                        def inspect_stage():
+                            return recovery.inspect_stage_fixture(stage,stage_header,child_session)
+                        binding=provider.ExecutionConsent._binding(child_hub_state,child_pair,"fixture")
+                        pin=rc_contract.read_pin(hs,child_pair.key,"HUB",
+                            child_pair.pairing_id,child_pair.session_id)
+                        child_run=dict(hlt_v2_memory_binding=dict(
+                            journal={k:binding[k] for k in manifest.IDENTITY+("project","app","port")},
+                            pin_sha256=pin["sha256"],project_root_sha256=binding["project_root_sha256"]))
+                        aa=auth["allowances"]
+                        child_budget=Budget(turns=aa["mutations"],tools=aa["mutations"],
+                            requests=aa["reservations"],tokens=aa["tokens"],
+                            seconds=auth["expires"]-auth["issued"])
                     @contextmanager
                     def listening():
-                        listener=recovery.ReadyListenerFixture(child_link,host)
+                        listener=None if full else recovery.ReadyListenerFixture(child_link,host)
                         owner_thread=threading.get_ident()
                         original_get=owner.token.get
                         def owner_only_get():
                             self.assertEqual(threading.get_ident(),owner_thread)
                             return original_get()
                         with patch.object(owner.token,"get",side_effect=owner_only_get):
-                            listener.start(approved=True,fresh_reconnect=True)
+                            if full:
+                                self.assertEqual(command.start(approved=True,**command_args),"WAITING_FRESH_PROOF")
+                                listener=command.listener
+                            else:
+                                listener.start(approved=True,fresh_reconnect=True)
                             self.assertTrue(child_link.blocks_update())
                             self.assertTrue(owner.busy and owner.parquet_busy)
-                            self.assertEqual(listener.poll(),"WAITING_FRESH_PROOF")
+                            self.assertEqual(command.poll() if full else listener.poll(),"WAITING_FRESH_PROOF")
                             from dataclasses import replace
                             fresh_peer=replace(child_pair,port=listener.lifecycle._server.server_port)
                             before_proof=journal.status(child_link.root,child["pairing_id"],child["session_id"],
@@ -1021,7 +1062,7 @@ finally:
                                     child["session_id"],codec.PROFILE_SHA256,
                                     contract_sha256=child["contract_sha256"]),before_proof)
                                 self.assertEqual(cc.reconnect(),child)
-                                self.assertEqual(listener.poll(),"ACTIVE")
+                                self.assertEqual(command.poll() if full else listener.poll(),"ACTIVE")
                                 self.assertTrue(listener.data_attached)
                                 def current_proof():
                                     try:
@@ -1032,14 +1073,36 @@ finally:
                                 yield fresh_peer.port,current_proof
                             finally:
                                 cc.connection.invalidate()
-                                listener.stop()
+                                if full:command.stop()
+                                else:listener.stop()
                                 self.assertTrue(child_link.blocks_update())
                                 listener.lifecycle._drain.join(timeout=15)
-                                self.assertEqual(listener.poll(),"DRAINED")
+                                self.assertEqual(command.poll() if full else listener.poll(),"DRAINED")
                         self.assertFalse(child_link.blocks_update())
                         self.assertFalse(owner.busy or owner.parquet_busy)
                         print("RCV01_JOINT_RESERVED_LISTENER PASS fresh mutual proof before data and accounting owner auth sampling exclusive drain",flush=True)
                     with listening() as (child_port,current_proof):
+                        if full:
+                            self.assertEqual(codec.canonical(command.header),codec.canonical(stage_header))
+                            verified=inspect_stage()
+                            self.assertEqual(verified,inherited)
+                            durable=recovery.read_activation_intent_fixture(base,e["parent_use_sha256"])
+                            self.assertEqual(durable,command.intent)
+                            recovery._verify_activation_anchor(child_link,durable)
+                            self.assertEqual(manifest.compare_activation_intent_fixture(
+                                durable,e,auth,stage_header,peer_hold,now=103)["state"],"MATCH_HOLD_ONLY")
+                            setup=_read(child_link.root/desktop.SETUP_CONSENT)
+                            self.assertEqual(setup,desktop.setup_record(child_record,owner.saved_token))
+                            report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                            self.assertEqual(report["records"]["READY"],command.ready)
+                            self.assertEqual(report["records"]["READY_CONSENT"],command.bound)
+                            self.assertEqual(manifest.compare_ready_host_fixture(report,durable,
+                                child_session=child_session,setup_consent=setup,now=103)["state"],
+                                "MATCH_HOST_ATTEMPT_ONLY")
+                            with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_ALREADY_ATTEMPTED"):
+                                command.start(approved=True,**command_args)
+                            self.assertEqual(snapshot(fresh.root),closed_after)
+                            print("RCV01_JOINT_SINGLE_LAB_CONTROLLER PASS single prepare activate command with peer proof and protected intent",flush=True)
                         replay=child_link.root.resolve()
                         def rpc(req,*,capture=False):
                             self.assertTrue(current_proof())

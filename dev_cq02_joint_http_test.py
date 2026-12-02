@@ -401,6 +401,26 @@ finally:
                 self.assertEqual(checkpoint["requests"],8)
                 self.assertEqual(checkpoint["input_tokens"]+checkpoint["output_tokens"],200)
                 self.assertEqual(checkpoint["authority"],"NOT_ESTABLISHED")
+                from app import hlt_v2_rcv_manifest as manifest
+                quota=manifest.local_budget_checkpoint(before_view,saved,rows)
+                self.assertEqual(quota["budget"]["mutations_used"],18)
+                self.assertEqual(quota["budget"]["judgments_used"],8)
+                self.assertEqual(quota["budget"]["tokens_used"],200)
+                self.assertEqual(quota["reservations_used"],8)
+                self.assertEqual(quota["reservations_limit"],saved["budget"]["requests"])
+                self.assertEqual(quota["reservations_remaining"],saved["budget"]["requests"]-8)
+                self.assertEqual(quota["provider_lineage_sha256"],checkpoint["evidence_sha256"])
+                self.assertEqual(quota["authority"],"NOT_ESTABLISHED")
+                changed=copy.deepcopy(before_view)
+                changed["runs"][rid]["budget"]["requests"]+=1
+                with self.assertRaisesRegex(provider.BudgetError,"RCV_LOCAL_ORIGINAL_LIMITS"):
+                    manifest.local_budget_checkpoint(changed,changed["runs"][rid],rows)
+                changed=copy.deepcopy(before_view)
+                changed["runs"][rid]["turns"]-=1
+                with self.assertRaisesRegex(provider.BudgetError,"RCV_LOCAL_CUMULATIVE_COUNTS"):
+                    manifest.local_budget_checkpoint(changed,changed["runs"][rid],rows)
+                print("RCV01_LOCAL_BUDGET PASS original consent cumulative limits separate reservations",flush=True)
+
                 self.assertEqual(provider.saved_provider_checkpoint(before_view,saved,rows),
                     checkpoint)
                 bad_rows=copy.deepcopy(rows)

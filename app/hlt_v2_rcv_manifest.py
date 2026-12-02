@@ -133,3 +133,51 @@ def fixture_claim(store,evidence,child,**kwargs):
         rows[key]=row
         return dict(row,authority="NOT_ESTABLISHED")
     return store.change(tx)
+
+def local_budget_checkpoint(state,run,ledger_rows):
+    """Project original finite limits and actual consumed resources.
+
+    Historical, committed-only, local evidence; terminal parents may be
+    audited but not resumed. No schema-v2 agreement, renewal, or grant.
+    """
+    from app import hlt_v2_provider as provider
+    proof=provider.saved_provider_checkpoint(state,run,ledger_rows)
+    jb=run["hlt_v2_memory_binding"]["journal"]
+    sid=jb["session_id"]
+    row=state.get(provider.EXECUTION_CONSENTS,{}).get(sid)
+    launch=state.get(provider.EXECUTION_LAUNCHES,{}).get(sid)
+    need(type(row) is dict and type(row.get("schema")) is int and row["schema"]==1
+         and row.get("policy")==provider.REPORTED_POLICY
+         and row.get("revoked") is True
+         and all(row.get(k)==jb[k] for k in IDENTITY)
+         and row.get("project")==run["project"]
+         and row.get("project_root_sha256")==run["hlt_v2_memory_binding"]["project_root_sha256"]
+         and launch==dict(state="BOUND",run_id=run["id"],
+                          consent_sha256=provider.ExecutionConsent._static(row)),
+         "RCV_LOCAL_CONSENT_LINEAGE")
+    budget=run.get("budget")
+    need(type(budget) is dict and number(row.get("max_ticks"),1,40)
+         and number(row.get("max_decisions"),1,10)
+         and number(row.get("tokens"),1,30000)
+         and number(row.get("issued"),1,2**63-1)
+         and number(row.get("deadline"),row["issued"]+1,min(row["issued"]+1800,2**63-1))
+         and all(type(budget.get(k)) is int and budget[k]==v for k,v in
+                 (("turns",row["max_ticks"]),("tools",row["max_ticks"]),
+                  ("requests",row["max_decisions"]+1),("tokens",row["tokens"]),
+                  ("seconds",row["deadline"]-row["issued"]))),
+         "RCV_LOCAL_ORIGINAL_LIMITS")
+    prefix=provider.saved_common_prefix(state,run)
+    count=prefix["committed"]
+    need(number(count,0,row["max_ticks"]) and all(type(run.get(k)) is int and
+         run[k]==count for k in ("turns","tools"))
+         and number(proof["requests"],0,row["max_decisions"]),
+         "RCV_LOCAL_CUMULATIVE_COUNTS")
+    b=dict(policy=row["policy"],issued=row["issued"],expires=row["deadline"],
+        mutations_limit=row["max_ticks"],judgments_limit=row["max_decisions"],
+        tokens_limit=row["tokens"],mutations_used=count,judgments_used=proof["requests"],
+        tokens_used=proof["input_tokens"]+proof["output_tokens"],unknown_liability=False)
+    rem=remaining(b)
+    return dict(classification="LOCAL_ONLY_BUDGET_CHECKPOINT",authority="NOT_ESTABLISHED",
+        provider_lineage_sha256=proof["evidence_sha256"],budget=b,remaining=rem,
+        reservations_limit=budget["requests"],reservations_used=proof["requests"],
+        reservations_remaining=budget["requests"]-proof["requests"])

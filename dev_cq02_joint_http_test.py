@@ -773,12 +773,17 @@ finally:
                                     break
                         self.assertEqual(judgments,judgment_cap)
                         if full:
-                            self.assertEqual(actual["state"],"COMPLETE")
+                            # Existing uninterrupted fixture intentionally ends
+                            # at its evaluator stop condition after two cycles.
+                            self.assertEqual((actual["state"],actual["reason"]),("STOPPED","EVALUATOR_STOP"))
                             self.assertEqual(actual["completed_cycles"],2)
                             self.assertEqual(actual["research_access"],"LOCKED")
                             self.assertEqual(actual["holdout"],"LOCKED")
                             self.assertEqual(budget["mutations_used"]+ceiling,18)
                             self.assertEqual(budget["judgments_used"]+judgments,8)
+                            self.assertEqual(actual["scientific_evaluation"],"NOT_PERFORMED")
+                            self.assertEqual(actual["independent_review"],"UNVERIFIED")
+                            self.assertEqual(recovery_wire.decode(projected["synthetic_cycle_terminal.local.json"]),actual)
                         else:
                             self.assertEqual(set(projected)-set(initial),{"synthetic_cycle_01/analysis.local.json"})
                         with journal._connection(replay) as db:

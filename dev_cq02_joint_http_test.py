@@ -610,6 +610,9 @@ finally:
                     # together, with finite random challenges, not fixed ones.
                     claim_store=Store(FileFixtureVault(base/"rcv-claim-fixture.json"))
                     issued=manifest.fixture_issue_challenges(claim_store,e,auth,now=103)
+                    expected_challenge=lab_manifest.fixture_challenge_record({}, {},e,peer_auth,
+                        hub_challenge=issued["hub_challenge"],lab_challenge=issued["lab_challenge"],now=103)
+                    self.assertEqual({k:v for k,v in issued.items() if k!="authority"},expected_challenge)
                     proofs=[]
                     for role,signer,verifier,challenge in (
                             ("HUB",manifest,lab_manifest,issued["hub_challenge"]),
@@ -630,6 +633,14 @@ finally:
                     self.assertEqual({k:v for k,v in hold.items() if k!="authority"},
                         lab_manifest.fixture_claim_record({},e,child,**claim_opts))
                     persisted=claim_store.read()
+                    peer_consumed,peer_hold=lab_manifest.fixture_verify_hold_records(
+                        {e["parent_use_sha256"]:expected_challenge},{},e,peer_auth,
+                        key=child_pair.key,hub_proof=proofs[0][1],lab_proof=proofs[1][1],now=103)
+                    self.assertEqual(codec.canonical(peer_consumed),
+                        codec.canonical(persisted[manifest.FIXTURE_CHALLENGES][e["parent_use_sha256"]]))
+                    self.assertEqual(codec.canonical(peer_hold),
+                        codec.canonical(persisted[manifest.FIXTURE_CLAIMS][e["parent_use_sha256"]]))
+                    print("RCV01_ATOMIC_RECORD_MATCH PASS independent challenge and HOLD bytes",flush=True)
                     consumed=frozenset(persisted[manifest.FIXTURE_CLAIMS])
                     for verifier,proof,proof_args in proofs:
                         with self.assertRaisesRegex(ValueError,"PARENT_CONSUMED"):
@@ -648,6 +659,64 @@ finally:
                     self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
                     self.assertFalse((child_link.root/cycles.SESSION).exists())
                     self.assertFalse((child_link.root/journal.NAME).exists())
+                    # Stage only the verified logical bytes in a disposable
+                    # directory outside both trial roots. This is not an import
+                    # protocol: no old credentials, journal, session or grant.
+                    import hashlib
+                    import runner_hlt_v2_plan as planner
+                    from runner_hlt_v2_records import RecordIO
+                    parent_records=RecordIO(fresh.root).snapshot()
+                    allowed_hashes=cp["inheritable_records"]
+                    inherited={name:parent_records[name] for name in allowed_hashes}
+                    self.assertEqual({n:hashlib.sha256(raw).hexdigest()
+                        for n,raw in inherited.items()},allowed_hashes)
+                    self.assertNotIn(cycles.SESSION,inherited)
+                    self.assertNotIn(cycles.REVOKED,inherited)
+                    self.assertNotIn("synthetic_cycle_terminal.local.json",inherited)
+                    self.assertEqual(planner.snapshot_digest(dict(inherited,**{
+                        cycles.SESSION:codec.canonical(child_session)})),
+                        actual_preview["preview"]["baseline_sha256"])
+                    stage_header=dict(schema=1,purpose="RCV01_DISPOSABLE_STAGE_FIXTURE",
+                        authority="NOT_ESTABLISHED",parent_use_sha256=e["parent_use_sha256"],
+                        candidate_sha256=peer_hold["child_candidate_sha256"],
+                        hold_sha256=peer_hold["record_sha256"],
+                        records=allowed_hashes,baseline_sha256=actual_preview["preview"]["baseline_sha256"])
+                    def inspect_stage(root):
+                        marker=root/"fixture-stage.json"
+                        if not marker.is_file():raise ValueError("RCV_STAGE_INCOMPLETE")
+                        if marker.read_bytes()!=codec.canonical(stage_header):
+                            raise ValueError("RCV_STAGE_HEADER")
+                        expected=set(allowed_hashes)|{"fixture-stage.json"}
+                        actual={x.relative_to(root).as_posix() for x in root.rglob("*") if x.is_file()}
+                        if actual!=expected:raise ValueError("RCV_STAGE_RECORD_SET")
+                        copied={name:(root/name).read_bytes() for name in allowed_hashes}
+                        if {n:hashlib.sha256(raw).hexdigest() for n,raw in copied.items()}!=allowed_hashes:
+                            raise ValueError("RCV_STAGE_RECORD_DIGEST")
+                        return copied
+                    def write_once(path,raw):
+                        path.parent.mkdir(parents=True,exist_ok=True)
+                        with path.open("xb") as stream:
+                            stream.write(raw);stream.flush();os.fsync(stream.fileno())
+                    with tempfile.TemporaryDirectory(dir=base,prefix="rcv-stage-fixture-") as temp_stage:
+                        stage=Path(temp_stage)
+                        # An interrupted partial stage has no completion marker.
+                        name=next(iter(inherited))
+                        write_once(stage/name,inherited[name])
+                        with self.assertRaisesRegex(ValueError,"RCV_STAGE_INCOMPLETE"):
+                            inspect_stage(stage)
+                        for n,raw in inherited.items():
+                            if n!=name:write_once(stage/n,raw)
+                        write_once(stage/"fixture-stage.json",codec.canonical(stage_header))
+                        self.assertEqual(inspect_stage(stage),inherited)
+                        (stage/name).write_bytes(b"corrupt fixture")
+                        with self.assertRaisesRegex(ValueError,"RCV_STAGE_RECORD_DIGEST"):
+                            inspect_stage(stage)
+                    self.assertEqual(snapshot(fresh.root),closed_after)
+                    self.assertEqual(snapshot(child_link.root),child_before)
+                    self.assertEqual(hs.read(),child_hub_state)
+                    self.assertEqual(claim_store.read(),persisted)
+                    self.assertEqual(f.computations,1)
+                    print("RCV01_ISOLATED_STAGE_FIXTURE PASS actual allowlisted bytes partial corruption refused no import",flush=True)
                     print("RCV01_FRESH_SETUP_CHILD_PROOF PASS fresh protected pairing and contract no execution consent",flush=True)
                     print("RCV01_PROTECTED_PARENT_MUTUAL_HOLD PASS actual parent candidate mutual proof consumed replay refused",flush=True)
                     print("RCV01_PROTECTED_PARENT_PREVIEW PASS closed desktop binding independent accounting fixed result preserved",flush=True)

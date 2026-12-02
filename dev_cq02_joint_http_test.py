@@ -1072,7 +1072,60 @@ finally:
                             return original_get()
                         with patch.object(owner.token,"get",side_effect=owner_only_get):
                             if full:
-                                self.assertEqual(child_link.start_recovery_review(port=0,**command_args),"WAITING_FRESH_PROOF")
+                                # The Lab endpoint is not implemented yet:
+                                # exercise the exact serialized ticket/ACK
+                                # boundary with a local simulated mailbox,
+                                # then consume it on the actual owner thread.
+                                import hmac
+                                dispatch_store=Store(FileFixtureVault(base/"activation-dispatch-review.json"))
+                                queued=[]
+                                def mailbox(raw):
+                                    incoming=codec.decode(raw,ceiling=8192)
+                                    body=incoming["body"]
+                                    self.assertEqual(set(body),{"schema","purpose","child","parent_use_sha256",
+                                        "candidate_sha256","consent_sha256","challenge_sha256","hub_proof",
+                                        "lab_proof","request_id","issued","expires"})
+                                    def sign(domain,value):
+                                        return hmac.new(child_pair.key,domain+b"\\x00"+codec.canonical(value),
+                                            hashlib.sha256).hexdigest()
+                                    self.assertEqual(incoming["mac"],sign(b"RCV01-ACTIVATION-START-REVIEW-V1",body))
+                                    self.assertEqual(body["child"],child)
+                                    self.assertEqual(body["consent_sha256"],owner_consent["sha256"])
+                                    self.assertEqual(body["challenge_sha256"],expected_challenge["record_sha256"])
+                                    self.assertEqual(body["hub_proof"],proofs[0][1])
+                                    self.assertEqual(body["lab_proof"],proofs[1][1])
+                                    self.assertEqual(dispatch_store.read()[manifest.ACTIVATION_DISPATCH_REVIEW][
+                                        e["parent_use_sha256"]]["state"],"ATTEMPTED_HOLD")
+                                    self.assertEqual(queued,[])
+                                    queued.append(body)
+                                    ack=dict(schema=1,purpose="RCV01_ACTIVATION_ACK_REVIEW",child=child,
+                                        parent_use_sha256=e["parent_use_sha256"],
+                                        request_sha256=hashlib.sha256(b"RCV01-ACTIVATION-START-REVIEW-V1\\x00"+
+                                            codec.canonical(body)).hexdigest(),state="QUEUED_REVIEW",
+                                        authority="NOT_ESTABLISHED",automatic_retry=False)
+                                    return codec.canonical(dict(body=ack,mac=sign(b"RCV01-ACTIVATION-ACK-REVIEW-V1",ack)))
+                                dispatch_args=dict(owner_consent=owner_consent,pairing=child_pair,
+                                    transport=mailbox,now=lambda:103,approved=True)
+                                dispatch=lambda store,**changes:manifest.dispatch_activation_review(store,e,auth,
+                                    expected_challenge,proofs[0][1],proofs[1][1],**dict(dispatch_args,**changes))
+                                lost=Store(FileFixtureVault(base/"activation-lost-review.json"))
+                                def no_ack(raw):raise OSError("fixture lost acknowledgement")
+                                with self.assertRaises(OSError):dispatch(lost,transport=no_ack)
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_ACTIVATION_ALREADY_ATTEMPTED"):
+                                    dispatch(lost)
+                                self.assertEqual(queued,[])
+                                reply=dispatch(dispatch_store)
+                                self.assertEqual(reply["state"],"QUEUED_REVIEW")
+                                self.assertEqual(reply["authority"],"NOT_ESTABLISHED")
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_ACTIVATION_ALREADY_ATTEMPTED"):
+                                    dispatch(dispatch_store)
+                                self.assertEqual(len(queued),1)
+                                self.assertFalse((base/recovery.STAGE_FOLDER).exists())
+                                ticket=queued.pop()
+                                self.assertEqual(threading.get_ident(),owner_thread)
+                                self.assertEqual(child_link.start_recovery_review(port=0,**dict(command_args,
+                                    hub_proof=ticket["hub_proof"],lab_proof=ticket["lab_proof"])),"WAITING_FRESH_PROOF")
+                                print("RCV01_ACTIVATION_HANDOFF_REVIEW PASS durable signed ticket queued ACK no resend local mailbox",flush=True)
                                 listener=child_link.recovery_review.listener
                             else:
                                 listener.start(approved=True,fresh_reconnect=True)

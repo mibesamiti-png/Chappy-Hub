@@ -1024,3 +1024,91 @@ class RecoveryControllerFixture:
             self.rt.store.change(close)
             self.rt.data=self.rt.store.read()["runs"][self.rt.id]
             return summary
+
+# Narrow activation handoff review contract. The Lab peer independently
+# verifies its locally protected approval/context before accepting the ticket.
+# No grant, arbitrary path, credentials, or authority to start a fresh trial.
+ACTIVATION_START_PATH="/hlt/v2/recovery"
+ACTIVATION_START_BYTES=8192
+ACTIVATION_DISPATCH_REVIEW="rcv01_activation_dispatch_review_v1"
+_START_DOMAIN=b"RCV01-ACTIVATION-START-REVIEW-V1"
+_ACK_DOMAIN=b"RCV01-ACTIVATION-ACK-REVIEW-V1"
+
+def activation_start_body(evidence,candidate,challenge,hub_proof,lab_proof,*,request_id,now,key):
+    need(_hex(request_id,32) and request_id!="0"*32,"RCV_ACTIVATION_REQUEST_ID")
+    parent=evidence["parent_use_sha256"]
+    ch=_challenge_rows({FIXTURE_CHALLENGES:{parent:challenge}})[parent]
+    sha=digest("RCV01-CHILD-AUTHORIZATION-V2",candidate)
+    need(ch["state"]=="ISSUED" and ch["candidate_sha256"]==sha
+        and number(now,ch["issued"],ch["expires"]-1)
+        and now<candidate["expires"],"RCV_ACTIVATION_CHALLENGE")
+    for role,proof in (("HUB",hub_proof),("LAB",lab_proof)):
+        verify_fixture_child_proof(proof,evidence,candidate,key=key,role=role,
+            challenge=ch[role.lower()+"_challenge"],now=now,consumed_parent_ids=frozenset())
+    return dict(schema=1,purpose="RCV01_ACTIVATION_START_REVIEW",
+        child=identity(candidate["child"]),parent_use_sha256=parent,
+        candidate_sha256=sha,consent_sha256=candidate["consent_sha256"],
+        challenge_sha256=ch["record_sha256"],hub_proof=hub_proof,lab_proof=lab_proof,
+        request_id=request_id,issued=now,expires=min(candidate["expires"],ch["expires"],now+60))
+
+def activation_start_frame(body,key):
+    raw=codec.canonical(dict(body=body,mac=codec._mac(_START_DOMAIN,key,body)))
+    need(len(raw)<=ACTIVATION_START_BYTES,"RCV_ACTIVATION_FRAME")
+    return raw
+
+def verify_activation_ack(raw,body,key):
+    import hmac
+    value=codec.decode(raw,ceiling=ACTIVATION_START_BYTES)
+    expected=dict(schema=1,purpose="RCV01_ACTIVATION_ACK_REVIEW",child=body["child"],
+        parent_use_sha256=body["parent_use_sha256"],
+        request_sha256=digest(_START_DOMAIN.decode("ascii"),body),
+        state="QUEUED_REVIEW",authority="NOT_ESTABLISHED",automatic_retry=False)
+    need(exact(value,("body","mac")) and _hex(value["mac"])
+        and codec.canonical(value["body"])==codec.canonical(expected)
+        and hmac.compare_digest(value["mac"],codec._mac(_ACK_DOMAIN,key,expected)),
+        "RCV_ACTIVATION_ACK")
+    return expected
+
+def dispatch_activation_review(store,evidence,candidate,challenge,hub_proof,lab_proof,*,
+        owner_consent,pairing,transport,now,approved=False):
+    """Persist one exact ticket before sending. ACK is only queued.
+    A lost or invalid response leaves a permanent attempted record.
+    Caller owns exclusive review orchestration; no automatic retry/grant.
+    The transport must be a single bounded exchange, not a retry adapter.
+    """
+    import secrets
+    need(approved is True and callable(transport),"RCV_ACTIVATION_APPROVAL")
+    need(exact(owner_consent,("body","sha256")) and
+        owner_consent["sha256"]==candidate["consent_sha256"]
+        and digest("RCV01-FINITE-OWNER-CONSENT-FIXTURE-V1",owner_consent["body"])==owner_consent["sha256"]
+        and owner_consent["body"]["child"]==candidate["child"]
+        and owner_consent["body"]["parent_use_sha256"]==evidence["parent_use_sha256"]
+        and owner_consent["body"]["issued"]==candidate["issued"]
+        and owner_consent["body"]["expires"]==candidate["expires"]
+        and owner_consent["body"]["allowances"]==candidate["allowances"],
+        "RCV_ACTIVATION_CONSENT")
+    need(pairing.pairing_id==candidate["child"]["pairing_id"]
+        and pairing.session_id==candidate["child"]["session_id"],"RCV_ACTIVATION_PAIRING")
+    body=activation_start_body(evidence,candidate,challenge,hub_proof,lab_proof,
+        request_id=secrets.token_hex(16),now=now(),key=pairing.key)
+    raw=activation_start_frame(body,pairing.key)
+    parent=body["parent_use_sha256"]
+    row=dict(schema=1,state="ATTEMPTED_HOLD",body=body,request_sha256=digest(
+        _START_DOMAIN.decode("ascii"),body),authority="NOT_ESTABLISHED",automatic_retry=False)
+    def claim(state):
+        rows=state.setdefault(ACTIVATION_DISPATCH_REVIEW,{})
+        need(type(rows) is dict and len(rows)<40 and parent not in rows
+            and all(type(r) is dict and type(r.get("body")) is dict
+                and r["body"].get("child",{}).get("session_id")!=pairing.session_id
+                for r in rows.values()),"RCV_ACTIVATION_ALREADY_ATTEMPTED")
+        rows[parent]=row
+    store.change(claim)
+    need(body["issued"]<=now()<body["expires"],"RCV_ACTIVATION_EXPIRED")
+    reply=verify_activation_ack(transport(raw),body,pairing.key)
+    need(body["issued"]<=now()<body["expires"],"RCV_ACTIVATION_EXPIRED")
+    def accepted(state):
+        rows=state[ACTIVATION_DISPATCH_REVIEW]
+        need(rows[parent]==row,"RCV_ACTIVATION_DISPATCH_CHANGED")
+        rows[parent]=dict(row,state="QUEUED_REVIEW",ack=reply)
+    store.change(accepted)
+    return reply

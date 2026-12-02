@@ -974,7 +974,8 @@ finally:
                     with listening() as child_port:
                         replay=child_link.root.resolve()
                         def rpc(req):
-                            raw=client.loopback_post(child_port,recovery_wire.sign(req,"request",key=child_pair.key))
+                            raw=client.loopback_post(child_port,codec.sign_request(req,child_pair.key,
+                                pairing_id=child["pairing_id"],session_id=child["session_id"],now=103))
                             return client.validate_response(raw,child_pair.key,req)
                         def read_receipt(seq,req):
                             return rpc(dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,

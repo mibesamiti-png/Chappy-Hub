@@ -578,10 +578,42 @@ finally:
                     auth=manifest.child_authorization(e,child,**opts)
                     peer_auth=lab_manifest.child_authorization(e,child,**opts)
                     self.assertEqual(codec.canonical(auth),codec.canonical(peer_auth))
+                    # Revalidate the original immediately preceding parent
+                    # under the common lock against the actual new identity.
+                    child_session=dict(fresh.session,session_id=child["session_id"],
+                        issued=opts["issued"],expires=opts["expires"])
+                    child_before=snapshot(child_link.root)
+                    preview_args=dict(prior_parent=local,evidence=e,candidate=auth,
+                        child_session=child_session)
+                    with owner.runner_execution_lock:
+                        with self.assertRaisesRegex(ValueError,"RCV_CHILD_BUSY"):
+                            recovery.preview_after_child_setup(child_link,rt,**preview_args)
+                    actual_preview=recovery.preview_after_child_setup(child_link,rt,**preview_args)
+                    self.assertEqual(actual_preview["state"],"SETUP_CHILD_PREVIEW_ONLY")
+                    self.assertEqual(actual_preview["child"],child)
+                    self.assertEqual(actual_preview["storage"],"NOT_BOUND")
+                    self.assertEqual(actual_preview["authority"],"NOT_ESTABLISHED")
+                    self.assertEqual(actual_preview["preview"]["next_step"],result["next_step"])
+                    self.assertTrue(actual_preview["preview"]["fixed_result_reused"])
+                    self.assertEqual(actual_preview["preview"]["minimum_next_mutations"],2)
+                    with self.assertRaisesRegex(ValueError,"RCV_CHILD_PARENT_CHANGED"):
+                        recovery.preview_after_child_setup(child_link,rt,
+                            **dict(preview_args,prior_parent=dict(local,lab_expires=0)))
+                    with self.assertRaisesRegex(ValueError,"RCV_CHILD_IDENTITY"):
+                        recovery.preview_after_child_setup(child_link,rt,
+                            **dict(preview_args,candidate=dict(auth,child=dict(child,session_id=p.session_id))))
+                    self.assertEqual(snapshot(fresh.root),closed_after)
+                    self.assertEqual(snapshot(child_link.root),child_before)
+                    self.assertEqual(hs.read(),child_hub_state)
+                    print("RCV01_ACTUAL_CHILD_REPREVIEW_JOINT PASS independent original quota actual child common lock old bytes unchanged",flush=True)
+                    # Use the verified new pairing and transaction fixture
+                    # together, with finite random challenges, not fixed ones.
+                    claim_store=Store(FileFixtureVault(base/"rcv-claim-fixture.json"))
+                    issued=manifest.fixture_issue_challenges(claim_store,e,auth,now=103)
                     proofs=[]
                     for role,signer,verifier,challenge in (
-                            ("HUB",manifest,lab_manifest,"a"*32),
-                            ("LAB",lab_manifest,manifest,"b"*32)):
+                            ("HUB",manifest,lab_manifest,issued["hub_challenge"]),
+                            ("LAB",lab_manifest,manifest,issued["lab_challenge"])):
                         proof_args=dict(key=child_pair.key,role=role,challenge=challenge,
                             now=103,consumed_parent_ids=frozenset())
                         proof=signer.fixture_child_proof(e,auth,**proof_args)
@@ -590,9 +622,9 @@ finally:
                         proofs.append((verifier,proof,proof_args))
                     # A separate disposable claim store, not either live
                     # parent's state. A successful proof does not grant work.
-                    claim_store=Store(FileFixtureVault(base/"rcv-claim-fixture.json"))
                     claim_opts={k:v for k,v in opts.items() if k!="consumed_parent_ids"}
-                    hold=manifest.fixture_claim(claim_store,e,child,**claim_opts)
+                    hold=manifest.fixture_verify_and_hold(claim_store,e,auth,key=child_pair.key,
+                        hub_proof=proofs[0][1],lab_proof=proofs[1][1],now=103)
                     self.assertEqual(hold["state"],"HOLD_REVIEW")
                     self.assertEqual(hold["authority"],"NOT_ESTABLISHED")
                     self.assertEqual({k:v for k,v in hold.items() if k!="authority"},
@@ -604,6 +636,12 @@ finally:
                             verifier.verify_fixture_child_proof(proof,e,auth,
                                 **dict(proof_args,consumed_parent_ids=consumed))
                     self.assertEqual(claim_store.read(),persisted)
+                    self.assertEqual(persisted[manifest.FIXTURE_CHALLENGES][e["parent_use_sha256"]]["state"],"CONSUMED")
+                    with self.assertRaisesRegex(provider.BudgetError,"CHALLENGE_UNAVAILABLE"):
+                        manifest.fixture_verify_and_hold(claim_store,e,auth,key=child_pair.key,
+                            hub_proof=proofs[0][1],lab_proof=proofs[1][1],now=103)
+                    self.assertEqual(claim_store.read(),persisted)
+                    self.assertEqual(snapshot(child_link.root),child_before)
                     self.assertEqual(snapshot(fresh.root),closed_after)
                     self.assertEqual(hs.read(),child_hub_state)
                     self.assertEqual(f.computations,1)

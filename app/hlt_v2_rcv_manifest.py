@@ -1029,9 +1029,11 @@ class RecoveryControllerFixture:
 # fixed immutable command only after its independent protected approval.
 # Not the normal data/control wire, and not a grant or acceptance receipt.
 ACTIVATION_COMMAND_REVIEW="rcv01-activation-command-review.json"
-ACTIVATION_COMMAND_BYTES=65536
+ACTIVATION_ACK_REVIEW="rcv01-activation-ack-review.json"
+ACTIVATION_COMMAND_BYTES=8192
 ACTIVATION_DISPATCH_REVIEW="rcv01_activation_dispatch_review_v1"
-_COMMAND_DOMAIN=b"RCV01-ACTIVATION-COMMAND-REVIEW-V1"
+_COMMAND_DOMAIN=b"RCV01-ACTIVATION-START-REVIEW-V1"
+_ACK_DOMAIN=b"RCV01-ACTIVATION-ACK-REVIEW-V1"
 
 def activation_command_frame(args,*,pairing,request_id,now):
     need(exact(args,("prior_parent","evidence","candidate","child_session","challenge",
@@ -1047,8 +1049,11 @@ def activation_command_frame(args,*,pairing,request_id,now):
     for role in ("HUB","LAB"):
         verify_fixture_child_proof(args[role.lower()+"_proof"],e,c,key=pairing.key,role=role,
             challenge=ch[role.lower()+"_challenge"],now=now,consumed_parent_ids=frozenset())
-    body=dict(schema=1,purpose="RCV01_ACTIVATION_COMMAND_REVIEW",child=child,
-        issued=now,request_id=request_id,args=args)
+    body=dict(schema=1,purpose="RCV01_ACTIVATION_START_REVIEW",child=child,
+        parent_use_sha256=parent,candidate_sha256=ch["candidate_sha256"],
+        consent_sha256=c["consent_sha256"],challenge_sha256=ch["record_sha256"],
+        hub_proof=args["hub_proof"],lab_proof=args["lab_proof"],request_id=request_id,
+        issued=now,expires=min(c["expires"],ch["expires"],now+60))
     raw=codec.canonical(dict(body=body,mac=codec._mac(_COMMAND_DOMAIN,pairing.key,body)))
     need(0<len(raw)<=ACTIVATION_COMMAND_BYTES,"RCV_ACTIVATION_FRAME")
     return raw
@@ -1102,7 +1107,9 @@ def dispatch_activation_review(store,base,args,*,owner_consent,pairing,now,appro
     moment=now()
     raw=activation_command_frame(args,pairing=pairing,request_id=secrets.token_hex(16),now=moment)
     sha=hashlib.sha256(raw).hexdigest();parent=e["parent_use_sha256"]
+    body=codec.decode(raw,ceiling=ACTIVATION_COMMAND_BYTES)["body"]
     row=dict(schema=1,state="ATTEMPTED_HOLD",child=c["child"],issued=moment,
+        expires=body["expires"],request_sha256=digest(_COMMAND_DOMAIN.decode("ascii"),body),
         command_sha256=sha,authority="NOT_ESTABLISHED",automatic_retry=False)
     def claim(state):
         rows=state.setdefault(ACTIVATION_DISPATCH_REVIEW,{})
@@ -1121,3 +1128,52 @@ def dispatch_activation_review(store,base,args,*,owner_consent,pairing,now,appro
         rows[parent]=dict(row,state="PUBLISHED_REVIEW")
         return rows[parent]
     return store.change(published)
+
+def read_activation_review_ack(store,base,parent,*,pairing,now):
+    """One bounded read-only peer observation; no polling loop or resend.
+    Missing file leaves PUBLISHED_REVIEW. Invalid/expired ACK fails closed.
+    Only an exact authenticated queued receipt advances the local record.
+    """
+    import os,stat,hmac
+    from pathlib import Path
+    state=store.read()
+    row=state.get(ACTIVATION_DISPATCH_REVIEW,{}).get(parent)
+    need(type(row) is dict and row.get("state")=="PUBLISHED_REVIEW"
+        and row.get("child",{}).get("pairing_id")==pairing.pairing_id
+        and row.get("child",{}).get("session_id")==pairing.session_id,
+        "RCV_ACTIVATION_ACK_NOT_OUTSTANDING")
+    need(number(now,row["issued"],row["expires"]-1),"RCV_ACTIVATION_EXPIRED")
+    base=Path(base)
+    need(base.is_absolute() and base.is_dir(),"RCV_ACTIVATION_BASE")
+    for p in (base,*base.parents):
+        info=p.lstat()
+        need(stat.S_ISDIR(info.st_mode) and not p.is_symlink()
+            and not getattr(info,"st_file_attributes",0)&0x400,"RCV_ACTIVATION_BASE")
+    def read_fixed(path):
+        info=path.lstat()
+        need(stat.S_ISREG(info.st_mode) and not path.is_symlink()
+            and not getattr(info,"st_file_attributes",0)&0x400
+            and 0<info.st_size<=ACTIVATION_COMMAND_BYTES,"RCV_ACTIVATION_ACK_FILE")
+        with path.open("rb") as stream:raw=stream.read(ACTIVATION_COMMAND_BYTES+1)
+        need(0<len(raw)<=ACTIVATION_COMMAND_BYTES,"RCV_ACTIVATION_FRAME")
+        return raw
+    command=read_fixed(base/ACTIVATION_COMMAND_REVIEW)
+    need(hashlib.sha256(command).hexdigest()==row["command_sha256"],"RCV_ACTIVATION_DISPATCH_CHANGED")
+    path=base/ACTIVATION_ACK_REVIEW
+    if not os.path.lexists(path):return None
+    raw=read_fixed(path)
+    value=codec.decode(raw,ceiling=ACTIVATION_COMMAND_BYTES)
+    expected=dict(schema=1,purpose="RCV01_ACTIVATION_ACK_REVIEW",child=row["child"],
+        parent_use_sha256=parent,request_sha256=row["request_sha256"],
+        state="QUEUED_REVIEW",authority="NOT_ESTABLISHED",automatic_retry=False)
+    need(exact(value,("body","mac")) and _hex(value["mac"])
+        and codec.canonical(value["body"])==codec.canonical(expected)
+        and hmac.compare_digest(value["mac"],codec._mac(_ACK_DOMAIN,pairing.key,expected)),
+        "RCV_ACTIVATION_ACK")
+    def accept(dst):
+        rows=dst[ACTIVATION_DISPATCH_REVIEW]
+        need(rows[parent]==row,"RCV_ACTIVATION_DISPATCH_CHANGED")
+        rows[parent]=dict(row,state="QUEUED_REVIEW",ack=expected,
+            ack_sha256=hashlib.sha256(raw).hexdigest())
+        return rows[parent]
+    return store.change(accept)

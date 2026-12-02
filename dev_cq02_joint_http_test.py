@@ -1035,14 +1035,14 @@ finally:
                             protected.start(approved=True,protected_approval=True,**command_args)
                         with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_REQUIRED"):
                             child_link.approve_recovery_review(**preview_args)
-                        local_approval=child_link.approve_recovery_review(approved=True,hub_consent=owner_consent,**preview_args)
+                        local_approval=child_link.approve_recovery_review(approved=True,hub_consent=owner_consent,challenge=expected_challenge,**preview_args)
                         self.assertEqual(local_approval["hub_consent"],owner_consent)
                         self.assertEqual(local_approval["hub_consent_sha256"],owner_consent["sha256"])
                         self.assertEqual(local_approval["original_budget"],budget)
                         self.assertEqual(local_approval["allowances"],auth["allowances"])
                         self.assertEqual(local_approval["authority"],"NOT_ESTABLISHED")
                         with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_ALREADY_BOUND"):
-                            child_link.approve_recovery_review(approved=True,hub_consent=owner_consent,**preview_args)
+                            child_link.approve_recovery_review(approved=True,hub_consent=owner_consent,challenge=expected_challenge,**preview_args)
                         with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_REQUIRED"):
                             protected.start(approved=True,**command_args)
                         with self.assertRaises(ValueError):
@@ -1114,13 +1114,38 @@ finally:
                                 with self.assertRaises(FileExistsError):
                                     manifest.publish_activation_command_file(base,command_bytes)
                                 self.assertEqual(published_path.read_bytes(),command_bytes)
+                                parent_use=e["parent_use_sha256"]
+                                self.assertIsNone(manifest.read_activation_review_ack(dispatch_store,base,parent_use,
+                                    pairing=child_pair,now=103))
                                 self.assertEqual(er.read_activation_command_review(child_link),command_args)
                                 self.assertFalse((base/recovery.STAGE_FOLDER).exists())
                                 self.assertEqual(threading.get_ident(),owner_thread)
                                 child_link.poll()
                                 self.assertIsNotNone(child_link.recovery_review)
                                 self.assertEqual(child_link.recovery_review.state,"WAITING_FRESH_PROOF")
-                                print("RCV01_ACTIVATION_HANDOFF_REVIEW PASS separate publisher process actual fixed IPC owner poll no overwrite",flush=True)
+                                ack_path=base/manifest.ACTIVATION_ACK_REVIEW
+                                ack_bytes=ack_path.read_bytes()
+                                self.assertEqual(dispatch_store.read()[manifest.ACTIVATION_DISPATCH_REVIEW][parent_use],published)
+                                # Wrong key and expired ticket cannot advance the durable record.
+                                from dataclasses import replace as replace_pair
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_ACTIVATION_ACK"):
+                                    manifest.read_activation_review_ack(dispatch_store,base,parent_use,
+                                        pairing=replace_pair(child_pair,key=p.key),now=103)
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_ACTIVATION_EXPIRED"):
+                                    manifest.read_activation_review_ack(dispatch_store,base,parent_use,
+                                        pairing=child_pair,now=published["expires"])
+                                self.assertEqual(dispatch_store.read()[manifest.ACTIVATION_DISPATCH_REVIEW][parent_use],published)
+                                accepted=manifest.read_activation_review_ack(dispatch_store,base,parent_use,
+                                    pairing=child_pair,now=103)
+                                self.assertEqual(accepted["state"],"QUEUED_REVIEW")
+                                self.assertEqual(accepted["authority"],"NOT_ESTABLISHED")
+                                self.assertEqual(accepted["ack_sha256"],hashlib.sha256(ack_bytes).hexdigest())
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_ACTIVATION_ACK_NOT_OUTSTANDING"):
+                                    manifest.read_activation_review_ack(dispatch_store,base,parent_use,
+                                        pairing=child_pair,now=103)
+                                self.assertEqual(ack_path.read_bytes(),ack_bytes)
+                                self.assertEqual(published_path.read_bytes(),command_bytes)
+                                print("RCV01_ACTIVATION_HANDOFF_REVIEW PASS separate publisher actual narrow START signed durable ACK no retry",flush=True)
                                 listener=child_link.recovery_review.listener
                             else:
                                 listener.start(approved=True,fresh_reconnect=True)

@@ -681,91 +681,118 @@ finally:
                         candidate_sha256=peer_hold["child_candidate_sha256"],
                         hold_sha256=peer_hold["record_sha256"],
                         records=allowed_hashes,baseline_sha256=actual_preview["preview"]["baseline_sha256"])
-                    def inspect_stage(root):
-                        marker=root/"fixture-stage.json"
-                        if not marker.is_file():raise ValueError("RCV_STAGE_INCOMPLETE")
-                        if marker.read_bytes()!=codec.canonical(stage_header):
-                            raise ValueError("RCV_STAGE_HEADER")
-                        expected=set(allowed_hashes)|{"fixture-stage.json"}
-                        actual={x.relative_to(root).as_posix() for x in root.rglob("*") if x.is_file()}
-                        if actual!=expected:raise ValueError("RCV_STAGE_RECORD_SET")
-                        copied={name:(root/name).read_bytes() for name in allowed_hashes}
-                        if {n:hashlib.sha256(raw).hexdigest() for n,raw in copied.items()}!=allowed_hashes:
-                            raise ValueError("RCV_STAGE_RECORD_DIGEST")
-                        return copied
+                    # Use the independent Lab-owned stage implementation,
+                    # not a second Hub-local copy implementation.
+                    stage_args=dict(preview_args,challenge=peer_consumed,hold=peer_hold)
+                    with owner.runner_execution_lock:
+                        with self.assertRaisesRegex(ValueError,"RCV_CHILD_BUSY"):
+                            recovery.stage_child_fixture(child_link,rt,**stage_args)
+                    actual_header=recovery.stage_child_fixture(child_link,rt,**stage_args)
+                    self.assertEqual(codec.canonical(actual_header),codec.canonical(stage_header))
+                    stage=base/recovery.STAGE_FOLDER
+                    def inspect_stage():
+                        return recovery.inspect_stage_fixture(stage,stage_header,child_session)
+                    with self.assertRaisesRegex(ValueError,"RCV_STAGE_EXISTS"):
+                        recovery.stage_child_fixture(child_link,rt,**stage_args)
+                    verified=inspect_stage()
+                    self.assertEqual(verified,inherited)
+                    self.assertIn("synthetic_cycle_fixture.local.json",verified)
+                    print("RCV01_LAB_NONEMPTY_STAGE_MATCH PASS independent stage marker and actual fixed result bytes",flush=True)
                     def write_once(path,raw):
                         path.parent.mkdir(parents=True,exist_ok=True)
                         with path.open("xb") as stream:
                             stream.write(raw);stream.flush();os.fsync(stream.fileno())
-                    with tempfile.TemporaryDirectory(dir=base,prefix="rcv-stage-fixture-") as temp_stage:
-                        stage=Path(temp_stage)
-                        # An interrupted partial stage has no completion marker.
-                        name=next(iter(inherited))
-                        write_once(stage/name,inherited[name])
-                        with self.assertRaisesRegex(ValueError,"RCV_STAGE_INCOMPLETE"):
-                            inspect_stage(stage)
-                        for n,raw in inherited.items():
-                            if n!=name:write_once(stage/n,raw)
-                        write_once(stage/"fixture-stage.json",codec.canonical(stage_header))
-                        verified=inspect_stage(stage)
-                        self.assertEqual(verified,inherited)
-                        # Run exactly the next two allowed transitions against
-                        # a separate disposable root, with synthetic answer and
-                        # fixture-only local approval. No live child activation,
-                        # provider dispatch, real journal or authority transfer.
-                        with tempfile.TemporaryDirectory(dir=base,prefix="rcv-resume-fixture-") as tmp_replay:
-                            replay=Path(tmp_replay).resolve()
-                            for n,raw in verified.items():write_once(replay/n,raw)
-                            write_once(replay/cycles.SESSION,codec.canonical(child_session))
-                            replay_io=RecordIO(replay)
-                            initial=replay_io.snapshot()
-                            self.assertEqual(planner.snapshot_digest(initial),
-                                actual_preview["preview"]["baseline_sha256"])
-                            self.assertEqual(auth["allowances"]["mutations"],2)
-                            self.assertEqual(auth["allowances"]["judgments"],1)
-                            self.assertEqual(auth["allowances"]["reservations"],1)
-                            # A real call to the fixed compute function must
-                            # fail the test rather than accidentally repeat it.
-                            def forbidden_compute():raise AssertionError("inherited compute repeated")
-                            replay_rt=dict(rt,pilot_compare=forbidden_compute)
-                            replay_lock=threading.Lock()
-                            answer=None;projected=initial
-                            for seq in (1,2):
-                                request=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
-                                    pairing_id=child["pairing_id"],session_id=child["session_id"],
-                                    request_id="%032x"%seq,issued=103,op="tick",seq=seq,
-                                    body={"response":answer})
-                                step=planner.project(projected,child_session,replay_rt,request,
-                                    now=103,authorized=True,key=child_pair.key,
-                                    fixed_result_bound=replay_rt["pilot_expected"]())
-                                actual=cycles.tick(replay,child_session,replay_rt,now=lambda:103,
-                                    authorized=lambda _:True,execution_lock=replay_lock,
-                                    response=answer,record_io=replay_io)
-                                self.assertEqual(actual,step["result"])
-                                self.assertEqual(step["compute_intents"],())
-                                projected=dict(projected,**dict(step["writes"]))
-                                self.assertEqual(replay_io.snapshot(),projected)
-                                self.assertEqual({n:projected[n] for n in verified},verified)
-                                if seq==1:
-                                    self.assertEqual(actual["state"],"NEED_DECISION")
-                                    self.assertEqual(actual["request"]["stage"],"ANALYSIS")
-                                    self.assertEqual(actual["request"]["request_sha256"],
-                                        actual_preview["preview"]["next_step"]["context_sha256"])
-                                    self.assertEqual(step["writes"],())
-                                    answer=f.answer(actual)
-                                else:
-                                    self.assertEqual((actual["state"],actual["stage"]),("SAVED","ANALYSIS"))
-                                    self.assertEqual(len(step["writes"]),1)
-                            self.assertEqual(set(projected)-set(initial),{"synthetic_cycle_01/analysis.local.json"})
-                            self.assertEqual(planner.snapshot_digest(replay_io.snapshot()),
-                                planner.snapshot_digest(projected))
-                        self.assertEqual(inspect_stage(stage),inherited)
-                        self.assertEqual(len(provider_calls),cp["saved_decisions"])
-                        self.assertEqual(f.computations,1)
-                        print("RCV01_ISOLATED_RESUME_STEP PASS copied bytes real kernel next analysis saved two ticks no compute or provider",flush=True)
-                        (stage/name).write_bytes(b"corrupt fixture")
-                        with self.assertRaisesRegex(ValueError,"RCV_STAGE_RECORD_DIGEST"):
-                            inspect_stage(stage)
+                    # Actual bounded child journal and kernel, isolated replay
+                    # root only. No execution authority or live provider.
+                    with tempfile.TemporaryDirectory(dir=base,prefix="rcv-resume-fixture-") as tmp_replay:
+                        replay=Path(tmp_replay).resolve()
+                        for n,raw in verified.items():write_once(replay/n,raw)
+                        write_once(replay/cycles.SESSION,codec.canonical(child_session))
+                        replay_io=RecordIO(replay)
+                        initial=replay_io.snapshot()
+                        self.assertEqual(planner.snapshot_digest(initial),actual_preview["preview"]["baseline_sha256"])
+                        self.assertEqual(auth["allowances"]["mutations"],2)
+                        self.assertEqual(auth["allowances"]["judgments"],1)
+                        self.assertEqual(auth["allowances"]["reservations"],1)
+                        pair2,sid2,sha2=child["pairing_id"],child["session_id"],child["contract_sha256"]
+                        journal.provision(replay,pair2,sid2,auth["allowances"]["mutations"],
+                            profile=codec.PROFILE_SHA256,contract_sha256=sha2)
+                        def forbidden_compute():raise AssertionError("inherited compute repeated")
+                        replay_rt=dict(rt,pilot_compare=forbidden_compute)
+                        replay_lock=threading.Lock()
+                        answer=None;projected=initial
+                        for seq in (1,2):
+                            request=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
+                                pairing_id=pair2,session_id=sid2,request_id="%032x"%seq,
+                                issued=103,op="tick",seq=seq,body={"response":answer})
+                            step=planner.project(projected,child_session,replay_rt,request,
+                                now=103,authorized=True,key=child_pair.key,
+                                fixed_result_bound=replay_rt["pilot_expected"]())
+                            self.assertEqual(step["compute_intents"],())
+                            journal.claim(replay,request,step,snapshot=replay_io.snapshot,
+                                now=103,authorized=lambda:True,contract_sha256=sha2)
+                            actual=cycles.tick(replay,child_session,replay_rt,now=lambda:103,
+                                authorized=lambda _:True,execution_lock=replay_lock,
+                                response=answer,record_io=replay_io)
+                            self.assertEqual(actual,step["result"])
+                            journal.save_receipt(replay,request,actual,contract_sha256=sha2)
+                            projected=dict(projected,**dict(step["writes"]))
+                            self.assertEqual(replay_io.snapshot(),projected)
+                            self.assertEqual({n:projected[n] for n in verified},verified)
+                            if seq==1:
+                                self.assertEqual(actual["state"],"NEED_DECISION")
+                                self.assertEqual(actual["request"]["stage"],"ANALYSIS")
+                                self.assertEqual(actual["request"]["request_sha256"],
+                                    actual_preview["preview"]["next_step"]["context_sha256"])
+                                self.assertEqual(step["writes"],())
+                                answer=f.answer(actual)
+                            else:
+                                self.assertEqual((actual["state"],actual["stage"]),("SAVED","ANALYSIS"))
+                                self.assertEqual(len(step["writes"]),1)
+                        self.assertEqual(set(projected)-set(initial),{"synthetic_cycle_01/analysis.local.json"})
+                        with journal._connection(replay) as db:
+                            limit,_,rows=journal._inspect(db,pair2,sid2,codec.PROFILE_SHA256,sha2)
+                        self.assertEqual(limit,2)
+                        self.assertEqual(len(rows),2)
+                        self.assertTrue(all(row[5] is not None for row in rows))
+                        self.assertLessEqual(budget["mutations_used"]+len(rows),budget["mutations_limit"])
+                        self.assertLessEqual(budget["judgments_used"]+1,budget["judgments_limit"])
+                        self.assertLessEqual(budget["reservations_used"]+1,budget["reservations_limit"])
+                        receipt=journal.receipt(replay,pair2,sid2,codec.PROFILE_SHA256,2,
+                            recovery_wire.request_digest(request),can_read=lambda:True,contract_sha256=sha2)
+                        self.assertEqual(receipt["result"],actual)
+                        db_before=(replay/journal.NAME).read_bytes()
+                        with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
+                            journal.claim(replay,request,step,snapshot=replay_io.snapshot,
+                                now=103,authorized=lambda:True,contract_sha256=sha2)
+                        next_request=dict(request,seq=3,request_id="%032x"%3,body={"response":None})
+                        next_step=planner.project(projected,child_session,replay_rt,next_request,
+                            now=103,authorized=True,key=child_pair.key,
+                            fixed_result_bound=replay_rt["pilot_expected"]())
+                        with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
+                            journal.claim(replay,next_request,next_step,snapshot=replay_io.snapshot,
+                                now=103,authorized=lambda:True,contract_sha256=sha2)
+                        self.assertEqual((replay/journal.NAME).read_bytes(),db_before)
+                        self.assertEqual(replay_io.snapshot(),projected)
+                        print("RCV01_JOINT_CHILD_JOURNAL PASS two committed receipts exact cap duplicate and excess refused",flush=True)
+                    self.assertEqual(inspect_stage(),inherited)
+                    self.assertEqual(len(provider_calls),cp["saved_decisions"])
+                    self.assertEqual(f.computations,1)
+                    print("RCV01_ISOLATED_RESUME_STEP PASS copied bytes real kernel next analysis saved two ticks no compute or provider",flush=True)
+                    # Corruption injections confined to disposable stage.
+                    name=next(iter(inherited))
+                    (stage/name).write_bytes(b"corrupt fixture")
+                    with self.assertRaisesRegex(ValueError,"RCV_STAGE_RECORD_DIGEST"):
+                        inspect_stage()
+                    (stage/name).write_bytes(inherited[name])
+                    extra=stage/"unexpected.local.json";extra.write_bytes(b"{}")
+                    with self.assertRaisesRegex(ValueError,"RCV_STAGE_RECORD_SET"):
+                        inspect_stage()
+                    extra.unlink()
+                    self.assertEqual(inspect_stage(),inherited)
+                    (stage/recovery.STAGE_MARKER).unlink()
+                    with self.assertRaisesRegex(ValueError,"RCV_STAGE_INCOMPLETE"):
+                        inspect_stage()
                     self.assertEqual(snapshot(fresh.root),closed_after)
                     self.assertEqual(snapshot(child_link.root),child_before)
                     self.assertEqual(hs.read(),child_hub_state)

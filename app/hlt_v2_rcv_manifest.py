@@ -809,6 +809,29 @@ def child_accounting_fixture(state,parent,run,evidence,candidate,parent_ledger_r
     return dict(committed_judgments=len(answers),pending_request=pending,
         cumulative_tokens=b["tokens_used"]+total_i+total_o,authority="NOT_ESTABLISHED")
 
+def recovery_consent_fixture(state,parent,evidence,child,*,issued,expires,allowances,approved=False):
+    """Exact finite consent proposal bound to the original provider identity.
+    Stored in the existing local Store by the controller. Test approval is
+    not a real owner authorization or an installed protected vault proof.
+    """
+    from app import hlt_v2_provider as provider
+    need(approved is True,"RCV_OWNER_CONSENT_APPROVAL")
+    sid=parent["hlt_v2_memory_binding"]["journal"]["session_id"]
+    original=state[provider.EXECUTION_CONSENTS][sid]
+    need(original["revoked"] is True and original["policy"]==evidence["budget"]["policy"]
+        and original["deadline"]==evidence["budget"]["expires"],"RCV_OWNER_CONSENT_PARENT")
+    body=dict(schema=1,purpose="RCV01_FINITE_OWNER_CONSENT_FIXTURE",
+        authority="NOT_ESTABLISHED",parent_use_sha256=evidence["parent_use_sha256"],
+        checkpoint_evidence_sha256=digest("RCV01-CHECKPOINT-EVIDENCE-V2",evidence),
+        child=identity(child),parent_consent_sha256=provider.ExecutionConsent._static(original),
+        roles=original["roles"],provider_identity=original["provider_identity"],
+        policy=original["policy"],issued=issued,expires=expires,allowances=allowances)
+    sha=digest("RCV01-FINITE-OWNER-CONSENT-FIXTURE-V1",body)
+    # The same existing finite authorization validator checks all ceilings.
+    child_authorization(evidence,child,consent_sha256=sha,issued=issued,expires=expires,
+        allowances=allowances,now=issued,consumed_parent_ids=frozenset())
+    return dict(body=body,sha256=sha)
+
 CONTROLLER_CLAIMS_FIXTURE="rcv01_controller_claims_fixture_v1"
 
 class RecoveryControllerFixture:
@@ -818,7 +841,7 @@ class RecoveryControllerFixture:
     """
     def __init__(self,runtime,pairing,evidence,candidate,*,parent_run_id,
                  parent_ledger_rows,ledger,transport,current_proof,now,
-                 fixture_approved=False):
+                 fixture_approved=False,owner_consent=None,current_identity=None):
         from threading import Lock
         need(fixture_approved is True and callable(current_proof)
             and callable(transport),"RCV_CONTROLLER_APPROVAL")
@@ -826,6 +849,8 @@ class RecoveryControllerFixture:
         self.parent_run_id=parent_run_id;self.parent_ledger_rows=parent_ledger_rows
         self.ledger=ledger;self.transport=transport;self.proof=current_proof
         self.now=now;self.lock=Lock();self.parent_use=evidence["parent_use_sha256"]
+        from copy import deepcopy
+        self.owner_consent=deepcopy(owner_consent);self.current_identity=current_identity
         expected=child_authorization(evidence,candidate["child"],
             consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
             expires=candidate["expires"],allowances=candidate["allowances"],now=now(),
@@ -841,18 +866,27 @@ class RecoveryControllerFixture:
             run=state["runs"][runtime.id]
             need("rcv_controller_fixture" not in run and not run.get("rcv_fixture_receipts")
                 and run["requests"]==0,"RCV_CONTROLLER_ALREADY_STARTED")
+            expected_consent=recovery_consent_fixture(state,state["runs"][parent_run_id],evidence,
+                candidate["child"],issued=candidate["issued"],expires=candidate["expires"],
+                allowances=candidate["allowances"],approved=True)
+            need(self.owner_consent==expected_consent and expected_consent["sha256"]==candidate["consent_sha256"],
+                "RCV_OWNER_CONSENT_BINDING")
             claims=state.setdefault(CONTROLLER_CLAIMS_FIXTURE,{})
             need(type(claims) is dict and self.parent_use not in claims and len(claims)<40
                 and all(type(v) is dict and v.get("child_session_id")!=pairing.session_id
                     for v in claims.values()),"RCV_CONTROLLER_PARENT_ALREADY_CLAIMED")
             claims[self.parent_use]=dict(binding=self.binding,run_id=runtime.id,
                 child_session_id=pairing.session_id)
-            run["rcv_controller_fixture"]=dict(binding=self.binding,pending=None,state="ACTIVE")
+            run["rcv_controller_fixture"]=dict(binding=self.binding,pending=None,answer=None,
+                consent=self.owner_consent,state="ACTIVE")
         self._current()
         runtime.store.change(init)
         runtime.data=runtime.store.read()["runs"][runtime.id]
 
     def _current(self):
+        need(type(self.owner_consent) is dict and callable(self.current_identity)
+            and self.current_identity()==self.owner_consent.get("body",{}).get("provider_identity"),
+            "RCV_OWNER_CONSENT_IDENTITY")
         need(self.proof() is True and not self.rt.control.stop.is_set()
             and self.candidate["issued"]<=self.now()<self.candidate["expires"],
             "RCV_CONTROLLER_AUTHORITY")
@@ -863,7 +897,8 @@ class RecoveryControllerFixture:
                 binding=self.binding,run_id=self.rt.id,child_session_id=self.pairing.session_id),
                 "RCV_CONTROLLER_CLAIM_CHANGED")
         row=run.get("rcv_controller_fixture")
-        need(exact(row,("binding","pending","state")) and row["binding"]==self.binding
+        need(exact(row,("binding","pending","answer","consent","state")) and row["binding"]==self.binding
+            and row["consent"]==self.owner_consent
             and row["state"]=="ACTIVE","RCV_CONTROLLER_HOLD")
         return row
 
@@ -884,6 +919,14 @@ class RecoveryControllerFixture:
                 need(row["pending"] is None and seq==len(run.get("rcv_fixture_receipts",[]))+1
                     and seq<=self.candidate["allowances"]["mutations"],
                     "RCV_CONTROLLER_PENDING_OR_LIMIT")
+                need(request["body"]["response"]==row["answer"],"RCV_CONTROLLER_ANSWER_BINDING")
+                # A pending AI question must have a validated, accounted answer.
+                history=run.get("rcv_fixture_receipts",[])
+                if history:
+                    last=history[-1]
+                    prior=client.validate_response(bytes.fromhex(last["response_hex"]),p.key,last["request"])
+                    need((prior["state"]=="NEED_DECISION")== (row["answer"] is not None),
+                        "RCV_CONTROLLER_ANSWER_REQUIRED")
                 row["pending"]=dict(seq=seq,request_sha256=codec.request_digest(request),
                     request=deepcopy(request))
                 run["phase"]="tool_in_flight"
@@ -910,6 +953,7 @@ class RecoveryControllerFixture:
                 history.append(dict(request=deepcopy(request),response_hex=response.hex(),
                     receipt_request=rr,receipt_hex=receipt_raw.hex()))
                 row["pending"]=None
+                row["answer"]=None
                 run["phase"]="checkpoint"
                 run["turns"]=run["tools"]=seq
             self.rt.store.change(commit)
@@ -950,14 +994,23 @@ class RecoveryControllerFixture:
             payload=provider.assemble_payload(parsed,old.trading_lab_template(q),q,
                 typed_analysis=q["stage"]=="ANALYSIS",
                 receipt_verifier=lambda qr,cs:old.compare_hlt_analysis_claims(parent,qr,cs,view))
-            return dict(cycle=q["cycle"],stage=q["stage"],request_sha256=q["request_sha256"],payload=payload)
+            answer=dict(cycle=q["cycle"],stage=q["stage"],request_sha256=q["request_sha256"],payload=payload)
+            def retain(dst):
+                self._current()
+                saved=dst["runs"][self.rt.id];record=self._row(saved,dst)
+                need(record["pending"] is None and record["answer"] is None
+                    and saved["requests"]==run["requests"]+1,"RCV_CONTROLLER_ANSWER_STATE")
+                record["answer"]=answer
+            self.rt.store.change(retain)
+            self.rt.data=self.rt.store.read()["runs"][self.rt.id]
+            return answer
         finally:self.lock.release()
 
     def finish(self):
         self._current()
         with self.rt.store.lock:
             state=self.rt.store.read();run=state["runs"][self.rt.id];row=self._row(run,state)
-            need(row["pending"] is None,"RCV_CONTROLLER_PENDING_OR_LIMIT")
+            need(row["pending"] is None and row["answer"] is None,"RCV_CONTROLLER_PENDING_OR_LIMIT")
             summary=child_accounting_fixture(state,state["runs"][self.parent_run_id],run,
                 self.evidence,self.candidate,self.parent_ledger_rows,self.ledger._rows()[1],
                 self.pairing,now=self.now())

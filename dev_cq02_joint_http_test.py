@@ -634,6 +634,12 @@ finally:
                     child_hub_state=hs.read()
                     self.assertNotIn(child_pair.session_id,child_hub_state.get(provider.EXECUTION_CONSENTS,{}))
                     self.assertNotIn(child_pair.session_id,child_hub_state.get(client.NAMESPACE,{}))
+                    with self.assertRaisesRegex(provider.BudgetError,"RCV_OWNER_CONSENT_APPROVAL"):
+                        manifest.recovery_consent_fixture(child_hub_state,saved,e,child,
+                            issued=opts["issued"],expires=opts["expires"],allowances=opts["allowances"])
+                    owner_consent=manifest.recovery_consent_fixture(child_hub_state,saved,e,child,
+                        issued=opts["issued"],expires=opts["expires"],allowances=opts["allowances"],approved=True)
+                    opts=dict(opts,consent_sha256=owner_consent["sha256"])
                     auth=manifest.child_authorization(e,child,**opts)
                     peer_auth=lab_manifest.child_authorization(e,child,**opts)
                     self.assertEqual(codec.canonical(auth),codec.canonical(peer_auth))
@@ -1141,7 +1147,8 @@ finally:
                         child_ledger_lock=threading.RLock()
                         controller_args=dict(parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],
                             ledger=child_ledger,transport=lambda raw:client.loopback_post(child_port,raw),
-                            current_proof=current_proof,now=lambda:103,fixture_approved=True)
+                            current_proof=current_proof,now=lambda:103,fixture_approved=True,
+                            owner_consent=owner_consent,current_identity=lambda:identity)
                         runner=manifest.RecoveryControllerFixture(child_runtime,child_pair,e,auth,**controller_args)
                         with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_ALREADY_STARTED"):
                             manifest.RecoveryControllerFixture(child_runtime,child_pair,e,auth,**controller_args)
@@ -1158,6 +1165,16 @@ finally:
                                 now=103,authorized=True,key=child_pair.key,
                                 fixed_result_bound=replay_rt["pilot_expected"]())
                             self.assertEqual(step["compute_intents"],())
+                            if seq==2:
+                                unchanged=account_store.read()
+                                bad=deepcopy(request);bad["body"]["response"]=None
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_ANSWER_BINDING"):
+                                    runner.tick(bad)
+                                self.assertEqual(account_store.read(),unchanged)
+                                bad=deepcopy(request);bad["body"]["response"]["payload"]["analysis"]="changed"
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_ANSWER_BINDING"):
+                                    runner.tick(bad)
+                                self.assertEqual(account_store.read(),unchanged)
                             actual=runner.tick(request)
                             self.assertEqual(actual,step["result"])
                             self.assertIsNone(child_runtime.data["rcv_controller_fixture"]["pending"])

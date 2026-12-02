@@ -947,11 +947,40 @@ finally:
                     self.assertEqual(hs.read(),child_hub_state)
                     print("RCV01_JOINT_READY_CONSENT PASS exact finite consent binding original budget no grant",flush=True)
 
-                    # Only this disposable fixture explicitly calls the kernel
-                    # directly; the real DesktopBinding stays unauthorized.
-                    from contextlib import nullcontext
-                    with nullcontext(str(child_link.root)) as tmp_replay:
-                        replay=Path(tmp_replay).resolve()
+                    # Use the Lab-owned authenticated loopback Host for the
+                    # existing replay, not direct kernel/claim/receipt writes.
+                    # The desktop itself remains unauthorized.
+                    from contextlib import contextmanager
+                    import secrets
+                    def forbidden_compute():raise AssertionError("inherited compute repeated")
+                    replay_rt=dict(rt,pilot_compare=forbidden_compute)
+                    host=recovery.build_ready_host_fixture(child_link,replay_rt,
+                        approved=True,**consent_args)
+                    report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                    self.assertEqual(manifest.compare_ready_host_fixture(report,durable,
+                        child_session=child_session,setup_consent=setup,now=103),
+                        dict(state="MATCH_HOST_ATTEMPT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                    with self.assertRaisesRegex(ValueError,"RCV_HOST_ALREADY_ATTEMPTED"):
+                        recovery.build_ready_host_fixture(child_link,replay_rt,approved=True,**consent_args)
+                    @contextmanager
+                    def listening():
+                        server=host.listener(0)
+                        worker=threading.Thread(target=server.serve_forever,daemon=True)
+                        worker.start()
+                        try:
+                            yield server.server_port
+                        finally:
+                            server.shutdown();server.server_close();worker.join(timeout=10)
+                    with listening() as child_port:
+                        replay=child_link.root.resolve()
+                        def rpc(req):
+                            raw=client.loopback_post(child_port,recovery_wire.sign(req,"request",key=child_pair.key))
+                            return client.validate_response(raw,child_pair.key,req)
+                        def read_receipt(seq,req):
+                            return rpc(dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
+                                pairing_id=child["pairing_id"],session_id=child["session_id"],
+                                request_id=secrets.token_hex(16),issued=103,op="receipt",seq=None,
+                                body={"seq":seq,"request_sha256":recovery_wire.request_digest(req)}))
                         replay_io=RecordIO(replay)
                         initial=replay_io.snapshot()
                         self.assertEqual(initial,dict(verified,**{cycles.SESSION:codec.canonical(child_session)}))
@@ -966,9 +995,6 @@ finally:
                             installed_limit,_,installed_rows=journal._inspect(db,pair2,sid2,codec.PROFILE_SHA256,sha2)
                         self.assertEqual(installed_limit,ceiling)
                         self.assertEqual(installed_rows,[])
-                        def forbidden_compute():raise AssertionError("inherited compute repeated")
-                        replay_rt=dict(rt,pilot_compare=forbidden_compute)
-                        replay_lock=threading.Lock()
                         answer=None;projected=initial;judgments=0
                         for seq in range(1,ceiling+1):
                             request=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
@@ -978,13 +1004,9 @@ finally:
                                 now=103,authorized=True,key=child_pair.key,
                                 fixed_result_bound=replay_rt["pilot_expected"]())
                             self.assertEqual(step["compute_intents"],())
-                            journal.claim(replay,request,step,snapshot=replay_io.snapshot,
-                                now=103,authorized=lambda:True,contract_sha256=sha2)
-                            actual=cycles.tick(replay,child_session,replay_rt,now=lambda:103,
-                                authorized=lambda _:True,execution_lock=replay_lock,
-                                response=answer,record_io=replay_io)
+                            actual=rpc(request)
                             self.assertEqual(actual,step["result"])
-                            journal.save_receipt(replay,request,actual,contract_sha256=sha2)
+                            self.assertEqual(read_receipt(seq,request)["result"],actual)
                             projected=dict(projected,**dict(step["writes"]))
                             self.assertEqual(replay_io.snapshot(),projected)
                             self.assertEqual({n:projected[n] for n in verified},verified)
@@ -995,8 +1017,7 @@ finally:
                                     actual_preview["preview"]["next_step"]["context_sha256"])
                                 # Use the actual committed child receipt, not
                                 # the new request alone, for inherited evidence.
-                                first_receipt=journal.receipt(replay,pair2,sid2,codec.PROFILE_SHA256,1,
-                                    recovery_wire.request_digest(request),can_read=lambda:True,contract_sha256=sha2)
+                                first_receipt=read_receipt(1,request)
                                 self.assertEqual(first_receipt["result"],actual)
                                 template=legacy.trading_lab_template(actual["request"])
                                 claims=[dict(field=k,value=v,unit=legacy.HLT_MEASUREMENT_UNITS[k])
@@ -1052,8 +1073,7 @@ finally:
                         self.assertLessEqual(budget["mutations_used"]+len(rows),budget["mutations_limit"])
                         self.assertLessEqual(budget["judgments_used"]+judgments,budget["judgments_limit"])
                         self.assertLessEqual(budget["reservations_used"]+judgments,budget["reservations_limit"])
-                        receipt=journal.receipt(replay,pair2,sid2,codec.PROFILE_SHA256,ceiling,
-                            recovery_wire.request_digest(request),can_read=lambda:True,contract_sha256=sha2)
+                        receipt=read_receipt(ceiling,request)
                         self.assertEqual(receipt["result"],actual)
                         db_before=(replay/journal.NAME).read_bytes()
                         with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
@@ -1086,6 +1106,15 @@ finally:
                             print("RCV01_FULL_FIXTURE_CONTINUATION PASS two cycles 18 cumulative ticks 8 judgments no recompute",flush=True)
                         else:
                             print("RCV01_JOINT_CHILD_JOURNAL PASS two committed receipts exact cap duplicate and excess refused",flush=True)
+                        # Stop through the signed wire after auditing the exact
+                        # committed prefix. No later mutation or host reattach.
+                        stopped=rpc(dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
+                            pairing_id=pair2,session_id=sid2,request_id=secrets.token_hex(16),
+                            issued=103,op="stop",seq=None,body={}))
+                        self.assertEqual(stopped["state"],"STOPPED")
+                        self.assertTrue(journal.stopped(replay,pair2,sid2,codec.PROFILE_SHA256,contract_sha256=sha2))
+                        self.assertTrue((replay/cycles.REVOKED).exists())
+                        print("RCV01_JOINT_AUTHENTICATED_RESUME PASS signed loopback actual installed child receipts and stop",flush=True)
                     installed_after=snapshot(child_link.root)
                     self.assertFalse(child_link.execution_allowed())
                     self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())

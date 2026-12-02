@@ -645,3 +645,24 @@ def inherited_first_analysis_fixture(state,parent_run,ledger_rows,evidence,candi
     return dict(classification="INHERITED_FIRST_ANALYSIS_FIXTURE",
         authority="NOT_ESTABLISHED",review=review,
         parent_common_prefix_sha256=evidence["common"]["common_prefix_sha256"])
+
+def compare_ready_host_fixture(report,intent,*,child_session,setup_consent,now):
+    """Verify permanent finite host attempt, never infer product authority."""
+    need(type(report) is dict and type(report.get("records")) is dict,"RCV_HOST_REPORT")
+    rows=report["records"]
+    base=compare_ready_consent_fixture(dict(report,records={k:v for k,v in rows.items()
+        if k!="READY_HOST_ATTEMPT"}),intent,child_session=child_session,
+        setup_consent=setup_consent,now=now)
+    need(base["state"]=="MATCH_READY_CONSENT_ONLY","RCV_HOST_CONSENT")
+    bound=rows["READY_CONSENT"];actual=rows.get("READY_HOST_ATTEMPT")
+    need(type(actual) is dict and number(actual.get("issued"),bound["issued"],now)
+        and now<bound["expires"],"RCV_HOST_TIME")
+    expected=dict(schema=1,purpose="RCV01_READY_HOST_ATTEMPT_FIXTURE",
+        state="READY_HOST_ATTEMPT",authority="NOT_ESTABLISHED",
+        parent_use_sha256=intent["parent_use_sha256"],child=identity(intent["child"]),
+        intent_sha256=intent["record_sha256"],ready_consent_sha256=bound["record_sha256"],
+        baseline_sha256=intent["baseline_sha256"],issued=actual["issued"],
+        expires=intent["expires"],allowances=dict(intent["allowances"]))
+    expected["record_sha256"]=digest("RCV01-READY-HOST-ATTEMPT-FIXTURE-V1",expected)
+    need(codec.canonical(actual)==codec.canonical(expected),"RCV_HOST_RECORD_MISMATCH")
+    return dict(state="MATCH_HOST_ATTEMPT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False)

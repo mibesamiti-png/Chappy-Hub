@@ -763,6 +763,12 @@ finally:
                     activation=recovery.reserve_activation_intent_fixture(child_link,rt,**intent_args)
                     durable=recovery.read_activation_intent_fixture(base,e["parent_use_sha256"])
                     self.assertEqual(activation,durable)
+                    anchor=base/recovery.ACTIVATION_ANCHOR_FIXTURE
+                    self.assertTrue(anchor.is_file())
+                    recovery._verify_activation_anchor(child_link,durable)
+                    with self.assertRaisesRegex(ValueError,"RCV_ORDINARY_PATH"):
+                        recovery.require_ordinary_path_fixture(base,child_link.root,child["session_id"],fresh=True)
+                    print("RCV01_JOINT_PROTECTED_INTENT PASS durable anchor ordinary grant excluded",flush=True)
                     self.assertEqual(manifest.compare_activation_intent_fixture(
                         durable,e,auth,stage_header,peer_hold,now=103),
                         dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
@@ -1076,6 +1082,9 @@ finally:
                         runner=manifest.RecoveryControllerFixture(child_runtime,child_pair,e,auth,**controller_args)
                         with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_ALREADY_STARTED"):
                             manifest.RecoveryControllerFixture(child_runtime,child_pair,e,auth,**controller_args)
+                        duplicate_runtime=Runtime(account_store,"hlt-v2:"+sid2,"fixture",child_budget,Control())
+                        with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_PARENT_ALREADY_CLAIMED"):
+                            manifest.RecoveryControllerFixture(duplicate_runtime,child_pair,e,auth,**controller_args)
                         accounted_calls=[];first_accounted_answer=None
                         answer=None;projected=initial;judgments=0
                         for seq in range(1,ceiling+1):
@@ -1150,22 +1159,8 @@ finally:
                                             fixture_approved=True,verify_history=True,current_proof=lambda:False)
                                     self.assertEqual(account_store.read(),before_refusal)
                                     self.assertEqual(accounted_calls,[])
-                                response=manifest.execute_first_child_fixture(child_runtime,child_ledger,child_ledger_lock,
-                                    e,auth,parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],pairing=child_pair,
-                                    now=lambda:103,provider_name=name,model=model_name,decision_sha256=q["request_sha256"],
-                                    request_body=body_bytes,fixture_send=fixture_send,day="2026-12-02",
-                                    fixture_approved=True,verify_history=True,current_proof=current_proof)
-                                parsed=provider.parse_model_output((gpt_text if name=="GPT" else ds_text)(response))
-                                # Reuse parent evidence and all authenticated
-                                # child question contexts for typed comparison.
-                                pt,pd=provider._saved_journals(state,saved)
-                                child_contexts=[dict(seq=len(pt)+i,result=client.validate_response(
-                                    bytes.fromhex(x["response_hex"]),child_pair.key,x["request"]))
-                                    for i,x in enumerate(child_runtime.data["rcv_fixture_receipts"],1)]
-                                view=legacy.project_saved_hlt(pt+child_contexts,pd,
-                                    communication_profile=codec.PROFILE_SHA256)
-                                answer["payload"]=provider.assemble_payload(parsed,template,q,typed_analysis=typed,
-                                    receipt_verifier=lambda qr,cs:legacy.compare_hlt_analysis_claims(saved,qr,cs,view))
+                                answer=runner.decide(q,fixture_send=fixture_send,
+                                    ledger_lock=child_ledger_lock,day="2026-12-02")
                                 if seq==1:first_accounted_answer=deepcopy(answer)
                                 accounted=account_store.read()
                                 ar=accounted["runs"][child_runtime.id]

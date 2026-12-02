@@ -1007,14 +1007,45 @@ finally:
                         with self.assertRaisesRegex(ValueError,"RCV_HOST_ALREADY_ATTEMPTED"):
                             recovery.build_ready_host_fixture(child_link,replay_rt,approved=True,**consent_args)
                     else:
-                        command=recovery.RecoveryControllerFixture(child_link,replay_rt)
+                        # Exercise actual unsigned embedded desktop code, not
+                        # a second direct orchestration path. Preserve the
+                        # released source and use the same drained pairing.
+                        import ast,importlib.util
+                        spec=importlib.util.spec_from_file_location("lab_rcv_review",
+                            Path(LAB)/"scripts/bundle_runner_continuation.py")
+                        bundler=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundler)
+                        tree=ast.parse(bundler.unsigned_rcv01_review_source())
+                        nodes=[n for n in tree.body if
+                            (isinstance(n,ast.FunctionDef) and n.name=="continuation_modules")
+                            or (isinstance(n,ast.Assign) and any(isinstance(x,ast.Name)
+                                and x.id=="CONTINUATION_SOURCES" for x in n.targets))]
+                        ns={};exec(compile(ast.Module(body=nodes,type_ignores=[]),"<unsigned-review>","exec"),ns)
+                        embedded=ns["continuation_modules"](include_v2=True)
+                        er=embedded["runner_rcv01_checkpoint_audit"]
+                        ed=embedded["runner_hlt_v2_desktop"]
+                        old_link=child_link
+                        child_link=ed.DesktopBinding(owner,runtime,now=lambda:103,crypto=crypto,auto_restore=True)
+                        child_link.runtime=dict(child_link.runtime,pilot_compare=forbidden_compute)
+                        child_link.lifecycle=old_link.lifecycle
+                        owner.hlt_link=child_link
                         command_args=dict(preview_args,challenge=expected_challenge,
                             hub_proof=proofs[0][1],lab_proof=proofs[1][1])
-                        # These checks must precede the first durable stage.
-                        with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_APPROVAL"):
-                            command.start(**command_args)
+                        protected=er.RecoveryControllerFixture(child_link,child_link.runtime)
+                        with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_MISSING"):
+                            protected.start(approved=True,protected_approval=True,**command_args)
+                        with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_REQUIRED"):
+                            child_link.approve_recovery_review(**preview_args)
+                        local_approval=child_link.approve_recovery_review(approved=True,**preview_args)
+                        self.assertEqual(local_approval["hub_consent_sha256"],owner_consent["sha256"])
+                        self.assertEqual(local_approval["original_budget"],budget)
+                        self.assertEqual(local_approval["allowances"],auth["allowances"])
+                        self.assertEqual(local_approval["authority"],"NOT_ESTABLISHED")
+                        with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_ALREADY_BOUND"):
+                            child_link.approve_recovery_review(approved=True,**preview_args)
+                        with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_REQUIRED"):
+                            protected.start(approved=True,**command_args)
                         with self.assertRaises(ValueError):
-                            command.start(approved=True,**dict(command_args,
+                            protected.start(approved=True,protected_approval=True,**dict(command_args,
                                 hub_proof=dict(proofs[0][1],mac="0"*64)))
                         self.assertFalse((base/recovery.STAGE_FOLDER).exists())
                         self.assertFalse((base/recovery.ACTIVATION_REGISTRY_FIXTURE).exists())
@@ -1041,13 +1072,14 @@ finally:
                             return original_get()
                         with patch.object(owner.token,"get",side_effect=owner_only_get):
                             if full:
-                                self.assertEqual(command.start(approved=True,**command_args),"WAITING_FRESH_PROOF")
-                                listener=command.listener
+                                self.assertEqual(child_link.start_recovery_review(port=0,**command_args),"WAITING_FRESH_PROOF")
+                                listener=child_link.recovery_review.listener
                             else:
                                 listener.start(approved=True,fresh_reconnect=True)
                             self.assertTrue(child_link.blocks_update())
                             self.assertTrue(owner.busy and owner.parquet_busy)
-                            self.assertEqual(command.poll() if full else listener.poll(),"WAITING_FRESH_PROOF")
+                            if full:child_link.poll()
+                            self.assertEqual(child_link.recovery_review.state if full else listener.poll(),"WAITING_FRESH_PROOF")
                             from dataclasses import replace
                             fresh_peer=replace(child_pair,port=listener.lifecycle._server.server_port)
                             before_proof=journal.status(child_link.root,child["pairing_id"],child["session_id"],
@@ -1068,7 +1100,8 @@ finally:
                                     child["session_id"],codec.PROFILE_SHA256,
                                     contract_sha256=child["contract_sha256"]),before_proof)
                                 self.assertEqual(cc.reconnect(),child)
-                                self.assertEqual(command.poll() if full else listener.poll(),"ACTIVE")
+                                if full:child_link.poll()
+                                self.assertEqual(child_link.recovery_review.state if full else listener.poll(),"ACTIVE")
                                 self.assertTrue(listener.data_attached)
                                 def current_proof():
                                     try:
@@ -1079,16 +1112,18 @@ finally:
                                 yield fresh_peer.port,current_proof
                             finally:
                                 cc.connection.invalidate()
-                                if full:command.stop()
+                                if full:child_link.stop(approved=True)
                                 else:listener.stop()
                                 self.assertTrue(child_link.blocks_update())
                                 listener.lifecycle._drain.join(timeout=15)
-                                self.assertEqual(command.poll() if full else listener.poll(),"DRAINED")
+                                if full:child_link.poll()
+                                self.assertEqual(child_link.recovery_review.state if full else listener.poll(),"DRAINED")
                         self.assertFalse(child_link.blocks_update())
                         self.assertFalse(owner.busy or owner.parquet_busy)
                         print("RCV01_JOINT_RESERVED_LISTENER PASS fresh mutual proof before data and accounting owner auth sampling exclusive drain",flush=True)
                     with listening() as (child_port,current_proof):
                         if full:
+                            command=child_link.recovery_review
                             self.assertEqual(codec.canonical(command.header),codec.canonical(stage_header))
                             verified=inspect_stage()
                             self.assertEqual(verified,inherited)
@@ -1106,9 +1141,10 @@ finally:
                                 child_session=child_session,setup_consent=setup,now=103)["state"],
                                 "MATCH_HOST_ATTEMPT_ONLY")
                             with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_ALREADY_ATTEMPTED"):
-                                command.start(approved=True,**command_args)
+                                child_link.start_recovery_review(port=0,**command_args)
+                            self.assertEqual(er._read_local_approval(child_link,e,auth,child_session),local_approval)
                             self.assertEqual(snapshot(fresh.root),closed_after)
-                            print("RCV01_JOINT_SINGLE_LAB_CONTROLLER PASS single prepare activate command with peer proof and protected intent",flush=True)
+                            print("RCV01_JOINT_SINGLE_LAB_CONTROLLER PASS embedded desktop protected approval and fresh proof bound to Hub consent",flush=True)
                         replay=child_link.root.resolve()
                         def rpc(req,*,capture=False):
                             self.assertTrue(current_proof())

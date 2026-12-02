@@ -989,10 +989,11 @@ finally:
                         print("RCV01_JOINT_RESERVED_LISTENER PASS owner auth sampling and exclusive drain",flush=True)
                     with listening() as child_port:
                         replay=child_link.root.resolve()
-                        def rpc(req):
+                        def rpc(req,*,capture=False):
                             raw=client.loopback_post(child_port,codec.sign_request(req,child_pair.key,
                                 pairing_id=child["pairing_id"],session_id=child["session_id"],now=103))
-                            return client.validate_response(raw,child_pair.key,req)
+                            body=client.validate_response(raw,child_pair.key,req)
+                            return (body,raw.hex()) if capture else body
                         def read_receipt(seq,req):
                             return rpc(dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
                                 pairing_id=child["pairing_id"],session_id=child["session_id"],
@@ -1032,9 +1033,23 @@ finally:
                                 now=103,authorized=True,key=child_pair.key,
                                 fixed_result_bound=replay_rt["pilot_expected"]())
                             self.assertEqual(step["compute_intents"],())
-                            actual=rpc(request)
+                            actual,raw=rpc(request,capture=True)
                             self.assertEqual(actual,step["result"])
-                            self.assertEqual(read_receipt(seq,request)["result"],actual)
+                            receipt_req=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
+                                pairing_id=pair2,session_id=sid2,request_id=secrets.token_hex(16),
+                                issued=103,op="receipt",seq=None,body=dict(seq=seq,
+                                    request_sha256=codec.request_digest(request)))
+                            readback,receipt_raw=rpc(receipt_req,capture=True)
+                            self.assertEqual(readback["result"],actual)
+                            entry=dict(request=request,response_hex=raw,receipt_request=receipt_req,receipt_hex=receipt_raw)
+                            def save_child_receipt(dst):
+                                run=dst["runs"][child_runtime.id]
+                                history=run.setdefault("rcv_fixture_receipts",[])
+                                self.assertEqual(len(history),seq-1)
+                                history.append(deepcopy(entry))
+                                run["phase"]="checkpoint"
+                            account_store.change(save_child_receipt)
+                            child_runtime.data=account_store.read()["runs"][child_runtime.id]
                             projected=dict(projected,**dict(step["writes"]))
                             self.assertEqual(replay_io.snapshot(),projected)
                             self.assertEqual({n:projected[n] for n in verified},verified)
@@ -1065,43 +1080,53 @@ finally:
                                 self.assertLess(judgments,judgment_cap)
                                 answer=f.answer(actual);judgments+=1
                                 q=actual["request"]
-                                if seq==1:
-                                    from app.siwc_protocol import text_request
-                                    from app.siwc_transport import answer_text
-                                    template=legacy.trading_lab_template(q)
-                                    prompt=provider.prepare_prompt(q,template,typed_analysis=True)
-                                    body=text_request("fixture-gpt",[dict(role="user",content=prompt)],[dict(slug="fixture-gpt")])
-                                    body_bytes=json.dumps(body,ensure_ascii=False).encode("utf-8")
-                                    model=dict(answer["payload"],numeric_claims=claims)
-                                    artificial=dict(status="completed",output=[dict(type="message",role="assistant",
-                                        content=[dict(type="output_text",text=json.dumps(model,ensure_ascii=False))])],
-                                        usage=dict(input_tokens=10,output_tokens=15))
-                                    def fixture_send(raw):
-                                        self.assertEqual(raw,body_bytes)
-                                        accounted_calls.append(raw)
-                                        return artificial
-                                    response=manifest.execute_first_child_fixture(child_runtime,child_ledger,child_ledger_lock,
-                                        e,auth,parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],pairing=child_pair,
-                                        now=lambda:103,provider_name="GPT",model="fixture-gpt",decision_sha256=q["request_sha256"],
-                                        request_body=body_bytes,fixture_send=fixture_send,day="2026-12-02",fixture_approved=True)
-                                    parsed=provider.parse_model_output(answer_text(response))
-                                    answer["payload"]=provider.assemble_payload(parsed,template,q,typed_analysis=True,
-                                        receipt_verifier=lambda _q,cs:manifest.inherited_first_analysis_fixture(
-                                            claims=cs,**analysis_args)["review"])
-                                    first_accounted_answer=deepcopy(answer)
-                                    accounted=account_store.read()
-                                    ar=accounted["runs"][child_runtime.id]
-                                    self.assertEqual((ar["requests"],ar["input_tokens"],ar["output_tokens"],ar["usage_missing"]),(1,10,15,0))
-                                    rr=accounted[provider.ROOT][ar["strict_reservation_id"]]
-                                    self.assertEqual((rr["state"],rr["recovery"]["phase"]),("SETTLED","LEDGER_RECORDED"))
-                                    self.assertEqual(child_ledger._rows()[1][rr["ledger_id"]]["state"],"reported")
-                                    self.assertEqual(accounted["runs"][rid],child_hub_state["runs"][rid])
-                                    self.assertEqual(len(accounted_calls),1)
                                 if q["cycle"]==2 and q["stage"]=="PLAN":
                                     prior=q["context"]["previous"]["response"]
                                     for dest,src in (("question","next_question"),("method","next_method"),
                                             ("expected_evidence","next_expected_evidence"),("stop_condition","next_stop_condition")):
                                         answer["payload"][dest]=prior[src]
+                                from app.siwc_transport import answer_text as gpt_text
+                                from app.deepseek_provider import answer_text as ds_text
+                                template=legacy.trading_lab_template(q)
+                                name,model_name,body_bytes=manifest.fixture_provider_body(state,saved,q)
+                                model=dict(answer["payload"])
+                                typed=q["stage"]=="ANALYSIS"
+                                if typed:
+                                    model["numeric_claims"]=[dict(field=k,value=v,unit=legacy.HLT_MEASUREMENT_UNITS[k])
+                                        for k,v in template["observed"].items()]
+                                artificial=dict(status="completed",output=[dict(type="message",role="assistant",
+                                    content=[dict(type="output_text",text=json.dumps(model,ensure_ascii=False))])],
+                                    usage=dict(input_tokens=10,output_tokens=15))
+                                def fixture_send(raw):
+                                    self.assertEqual(raw,body_bytes)
+                                    accounted_calls.append(raw)
+                                    return artificial
+                                response=manifest.execute_first_child_fixture(child_runtime,child_ledger,child_ledger_lock,
+                                    e,auth,parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],pairing=child_pair,
+                                    now=lambda:103,provider_name=name,model=model_name,decision_sha256=q["request_sha256"],
+                                    request_body=body_bytes,fixture_send=fixture_send,day="2026-12-02",
+                                    fixture_approved=True,verify_history=True)
+                                parsed=provider.parse_model_output((gpt_text if name=="GPT" else ds_text)(response))
+                                # Reuse parent evidence and all authenticated
+                                # child question contexts for typed comparison.
+                                pt,pd=provider._saved_journals(state,saved)
+                                child_contexts=[dict(seq=len(pt)+i,result=client.validate_response(
+                                    bytes.fromhex(x["response_hex"]),child_pair.key,x["request"]))
+                                    for i,x in enumerate(child_runtime.data["rcv_fixture_receipts"],1)]
+                                view=legacy.project_saved_hlt(pt+child_contexts,pd,
+                                    communication_profile=codec.PROFILE_SHA256)
+                                answer["payload"]=provider.assemble_payload(parsed,template,q,typed_analysis=typed,
+                                    receipt_verifier=lambda qr,cs:legacy.compare_hlt_analysis_claims(saved,qr,cs,view))
+                                if seq==1:first_accounted_answer=deepcopy(answer)
+                                accounted=account_store.read()
+                                ar=accounted["runs"][child_runtime.id]
+                                self.assertEqual((ar["requests"],ar["input_tokens"],ar["output_tokens"],ar["usage_missing"]),
+                                    (judgments,10*judgments,15*judgments,0))
+                                rr=accounted[provider.ROOT][ar["strict_reservation_id"]]
+                                self.assertEqual((rr["state"],rr["recovery"]["phase"]),("SETTLED","LEDGER_RECORDED"))
+                                self.assertEqual(child_ledger._rows()[1][rr["ledger_id"]]["state"],"reported")
+                                self.assertEqual(accounted["runs"][rid],child_hub_state["runs"][rid])
+                                self.assertEqual(len(accounted_calls),judgments)
                             else:
                                 answer=None
                                 if seq==2:
@@ -1114,6 +1139,15 @@ finally:
                                     self.assertEqual(seq,ceiling)
                                     break
                         self.assertEqual(judgments,judgment_cap)
+                        accounting=account_store.read()
+                        ar=accounting["runs"][child_runtime.id]
+                        final_lineage=manifest.child_accounting_fixture(accounting,accounting["runs"][rid],ar,e,auth,
+                            ledger._rows()[1],child_ledger._rows()[1],child_pair,now=103)
+                        self.assertIsNone(final_lineage["pending_request"])
+                        self.assertEqual(final_lineage["committed_judgments"],judgments)
+                        self.assertEqual(final_lineage["cumulative_tokens"],budget["tokens_used"]+25*judgments)
+                        self.assertEqual(len(accounted_calls),judgments)
+                        print("RCV01_ALL_CHILD_ACCOUNTED PASS all authenticated decisions and retained provider ledger cumulative usage",flush=True)
                         if full:
                             # Existing uninterrupted fixture intentionally ends
                             # at its evaluator stop condition after two cycles.

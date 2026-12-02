@@ -484,7 +484,7 @@ def fixture_accept_status(store,response,record,*,key,challenge,now):
 
 def reserve_first_child_fixture(store,evidence,candidate,*,parent_run_id,parent_ledger_rows,
         child_run_id,pairing,project,now,provider_name,model,decision_sha256,request_body,day,
-        fixture_approved=False,authorized=lambda:True):
+        fixture_approved=False,authorized=lambda:True,child_ledger_rows=None):
     """Reuse existing reservation transaction with a verified cumulative gate.
 
     Disposable first-reservation candidate only. Does not dispatch or grant;
@@ -521,16 +521,28 @@ def reserve_first_child_fixture(store,evidence,candidate,*,parent_run_id,parent_
                 expected=dict(journal={k:binding[k] for k in IDENTITY+("project","app","port")},
                     pin_sha256=pin["sha256"],project_root_sha256=binding["project_root_sha256"])
                 need(run.get("hlt_v2_memory_binding")==expected,"RCV_CHILD_RUN_BINDING")
-                need(run.get("requests")==0 and not any(
-                    r.get("run_id")==child_run_id for r in state.get(provider.ROOT,{}).values()),
-                    "RCV_CHILD_PRIOR_ATTEMPT_REVIEW")
+                if child_ledger_rows is None:
+                    need(run.get("requests")==0 and not any(
+                        r.get("run_id")==child_run_id for r in state.get(provider.ROOT,{}).values()),
+                        "RCV_CHILD_PRIOR_ATTEMPT_REVIEW")
+                    committed=0
+                else:
+                    lineage=child_accounting_fixture(state,parent,run,evidence,candidate,
+                        parent_ledger_rows,child_ledger_rows,pairing,now=now)
+                    need(lineage["pending_request"] is not None
+                        and lineage["pending_request"]["request_sha256"]==decision_sha256,
+                        "RCV_CHILD_PENDING_CONTEXT")
+                    name,expected_model,body=fixture_provider_body(state,parent,lineage["pending_request"])
+                    need((provider_name,model,request_body)==(name,expected_model,body),
+                        "RCV_CHILD_PROVIDER_REQUEST")
+                    committed=lineage["committed_judgments"]
                 a=candidate["allowances"]
                 need(run.get("budget")==asdict(Budget(turns=a["mutations"],tools=a["mutations"],
                     requests=a["reservations"],tokens=a["tokens"],
                     seconds=candidate["expires"]-candidate["issued"])),
                     "RCV_CHILD_RUNTIME_CAP")
                 child_budget_gate(evidence,candidate,parent_proof=proof,state=state,
-                    run=run,committed_judgments=0,now=now)
+                    run=run,committed_judgments=committed,now=now)
                 return action(state)
             return store.change(checked)
     return provider.ReportedReservations(CheckedStore(),approved_policy=provider.REPORTED_POLICY).reserve(
@@ -671,7 +683,7 @@ def compare_ready_host_fixture(report,intent,*,child_session,setup_consent,now):
 
 def execute_first_child_fixture(runtime,ledger,ledger_lock,evidence,candidate,*,
         parent_run_id,parent_ledger_rows,pairing,now,provider_name,model,
-        decision_sha256,request_body,fixture_send,day,fixture_approved=False):
+        decision_sha256,request_body,fixture_send,day,fixture_approved=False,verify_history=False):
     """First accounted request using the existing durable lifecycle.
 
     Disposable caller-owned fixture only; fixture_send is an artificial
@@ -687,7 +699,8 @@ def execute_first_child_fixture(runtime,ledger,ledger_lock,evidence,candidate,*,
                 parent_run_id=parent_run_id,parent_ledger_rows=parent_ledger_rows,
                 child_run_id=run_id,pairing=pairing,project=runtime.project,now=now(),
                 provider_name=provider,model=model,decision_sha256=decision_sha256,
-                request_body=request_body,day=day,fixture_approved=True,authorized=authorized)
+                request_body=request_body,day=day,fixture_approved=True,authorized=authorized,
+                child_ledger_rows=ledger._rows()[1] if verify_history else None)
         def settle(self,rid,usage):
             return provider.ReportedReservations(runtime.store,
                 approved_policy=provider.REPORTED_POLICY).settle(rid,usage)
@@ -696,3 +709,99 @@ def execute_first_child_fixture(runtime,ledger,ledger_lock,evidence,candidate,*,
         request_body=request_body,authorized=lambda:fixture_approved is True
             and candidate["issued"]<=now()<candidate["expires"],
         send=fixture_send,reservations=CheckedReservations(),day=day)
+
+def fixture_provider_body(state,parent,q):
+    """Reuse the exact ordinary request builders and original role assignment."""
+    import json
+    from app import hlt_v2_provider as provider,hlt_local as old
+    from app.siwc_protocol import text_request
+    from app.deepseek_provider import request_body
+    sid=parent["hlt_v2_memory_binding"]["journal"]["session_id"]
+    role=state[provider.EXECUTION_CONSENTS][sid]["roles"][q["stage"]]
+    name,model=role["provider"],role["model"]
+    prompt=provider.prepare_prompt(q,old.trading_lab_template(q),typed_analysis=q["stage"]=="ANALYSIS")
+    if name=="GPT":
+        body=text_request(model,[dict(role="user",content=prompt)],[dict(slug=model)])
+    else:
+        need(name=="DeepSeek","RCV_CHILD_PROVIDER_ROLE")
+        body=request_body([],prompt,model,effort="none",max_output=4096,stream=True)
+    return name,model,json.dumps(body,ensure_ascii=False).encode("utf-8")
+
+def child_accounting_fixture(state,parent,run,evidence,candidate,parent_ledger_rows,
+                             child_ledger_rows,pairing,*,now):
+    """Read-only reconciliation of authenticated child receipts and retained
+    provider responses. Only the fixed-result first-generation fixture.
+    A caller must separately establish a live grant in any future product.
+    """
+    from app import hlt_v2_provider as provider,hlt_v2_client as client,hlt_local as old
+    from app.siwc_transport import answer_text as gpt_text
+    from app.deepseek_provider import answer_text as ds_text,usage_summary
+    proof=local_budget_checkpoint(state,parent,parent_ledger_rows)
+    b=evidence["budget"];a=candidate["allowances"]
+    need(proof["provider_lineage_sha256"]==evidence["provider_lineage_sha256"]
+        and codec.canonical(dict(proof["budget"],reservations_limit=proof["reservations_limit"],
+            reservations_used=proof["reservations_used"]))==codec.canonical(b),
+        "RCV_CHILD_PARENT_ACCOUNTING")
+    need(state["runs"].get(run["id"])==run and pairing.session_id==candidate["child"]["session_id"]
+        and pairing.pairing_id==candidate["child"]["pairing_id"],"RCV_CHILD_RUN_BINDING")
+    history=run.get("rcv_fixture_receipts",[])
+    need(type(history) is list and len(history)<=a["mutations"],"RCV_CHILD_HISTORY")
+    ticks,decisions=provider._saved_journals(state,parent)
+    projected=list(ticks);questions={};answers={};pending=None
+    for seq,item in enumerate(history,1):
+        need(exact(item,("request","response_hex","receipt_request","receipt_hex")),"RCV_CHILD_HISTORY")
+        req=item["request"];rr=item["receipt_request"]
+        for x in (req,rr):
+            need(x["pairing_id"]==pairing.pairing_id and x["session_id"]==pairing.session_id,
+                "RCV_CHILD_HISTORY_BINDING")
+        need(req["op"]=="tick" and req["seq"]==seq and rr["op"]=="receipt"
+            and rr["body"]==dict(seq=seq,request_sha256=codec.request_digest(req)),
+            "RCV_CHILD_HISTORY_BINDING")
+        result=client.validate_response(bytes.fromhex(item["response_hex"]),pairing.key,req)
+        receipt=client.validate_response(bytes.fromhex(item["receipt_hex"]),pairing.key,rr)
+        need(receipt["state"]=="FOUND" and receipt["result"]==result,"RCV_CHILD_RECEIPT")
+        answer=req["body"]["response"]
+        if answer is not None:
+            need(pending is not None and all(answer[k]==pending[k] for k in
+                ("cycle","stage","request_sha256")) and result["state"]=="SAVED"
+                and result["stage"]==pending["stage"],"RCV_CHILD_DECISION_RECEIPT")
+            old.decision(answer)
+            answers[pending["request_sha256"]]=answer
+            pending=None
+        else:need(pending is None,"RCV_CHILD_UNRESOLVED_QUESTION")
+        if result["state"]=="NEED_DECISION":
+            q=result["request"];key=q["request_sha256"]
+            need(pending is None and key not in questions,"RCV_CHILD_QUESTION")
+            questions[key]=q;pending=q
+        projected.append(dict(seq=len(projected)+1,result=result))
+    view=old.project_saved_hlt(projected,decisions,communication_profile=codec.PROFILE_SHA256)
+    assessment=provider.recovery_assessment(state,run,child_ledger_rows)
+    rows=assessment["reservations"]
+    need(assessment["attempt_count_matches"] and len(rows)==len(answers)
+        and {x["decision_sha256"] for x in rows}==set(answers),"RCV_CHILD_UNCOMMITTED_ACCOUNTING")
+    total_i=total_o=0
+    for item in rows:
+        need(item["phase"]=="LEDGER_RECORDED" and item["capture"]=="RETAINED"
+            and item["usage_reconciled"],"RCV_CHILD_UNCOMMITTED_ACCOUNTING")
+        row=state[provider.ROOT][item["reservation_id"]]
+        q=questions[item["decision_sha256"]]
+        name,model,body=fixture_provider_body(state,parent,q)
+        need((row["provider"],row["model"],row["request_sha256"])==
+            (name,model,hashlib.sha256(body).hexdigest()),"RCV_CHILD_PROVIDER_REQUEST")
+        response=row["recovery"]["response"]
+        need(usage_summary(response)==child_ledger_rows[row["ledger_id"]]["usage"]
+            and response.get("status")=="completed","RCV_CHILD_USAGE")
+        parsed=provider.parse_model_output((gpt_text if name=="GPT" else ds_text)(response))
+        template=old.trading_lab_template(q)
+        payload=provider.assemble_payload(parsed,template,q,typed_analysis=q["stage"]=="ANALYSIS",
+            receipt_verifier=lambda qr,claims:old.compare_hlt_analysis_claims(parent,qr,claims,view))
+        need(codec.canonical(payload)==codec.canonical(answers[item["decision_sha256"]]["payload"]),
+            "RCV_CHILD_ANSWER_CHANGED")
+        total_i+=row["actual_input"];total_o+=row["actual_output"]
+    need((run["requests"],run["input_tokens"],run["output_tokens"],run["usage_missing"])==
+        (len(answers),total_i,total_o,0),"RCV_CHILD_TOTALS")
+    need(len(answers)<=min(a["judgments"],a["reservations"])
+        and b["judgments_used"]+len(answers)<=b["judgments_limit"]
+        and b["reservations_used"]+len(answers)<=b["reservations_limit"],"RCV_CHILD_REQUEST_CAP")
+    return dict(committed_judgments=len(answers),pending_request=pending,
+        cumulative_tokens=b["tokens_used"]+total_i+total_o,authority="NOT_ESTABLISHED")

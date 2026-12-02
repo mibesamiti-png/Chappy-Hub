@@ -335,7 +335,10 @@ finally:
     def test_rcv01_protected_closed_parent_preview(self):
         self._desktop_trial(True)
 
-    def _desktop_trial(self,preview):
+    def test_rcv01_protected_parent_full_fixture_completion(self):
+        self._desktop_trial(True,full=True)
+
+    def _desktop_trial(self,preview,*,full=False):
         import socket
         from types import SimpleNamespace as NS
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
@@ -520,8 +523,12 @@ finally:
                     # A synthetic child identity is used for this first preview.
                     child=dict(profile_sha256=codec.PROFILE_SHA256,pairing_id="c"*32,
                         session_id="d"*32,contract_sha256="f"*64)
+                    # Separate fresh experiment, never expand an issued candidate.
+                    # The fixed synthetic reference needs 18 ticks and 8 decisions.
+                    allowance=dict(mutations=18-cp["committed"],judgments=8-cp["saved_decisions"],
+                        tokens=100,reservations=8-cp["saved_decisions"]) if full else dict(mutations=2,judgments=1,tokens=100,reservations=1)
                     opts=dict(consent_sha256="5"*64,issued=102,expires=699,now=103,
-                        allowances=dict(mutations=2,judgments=1,tokens=100,reservations=1),
+                        allowances=allowance,
                         consumed_parent_ids=frozenset())
                     auth=manifest.child_authorization(e,child,**opts)
                     child_session=dict(fresh.session,session_id=child["session_id"],issued=102,expires=699)
@@ -711,17 +718,19 @@ finally:
                         replay_io=RecordIO(replay)
                         initial=replay_io.snapshot()
                         self.assertEqual(planner.snapshot_digest(initial),actual_preview["preview"]["baseline_sha256"])
-                        self.assertEqual(auth["allowances"]["mutations"],2)
-                        self.assertEqual(auth["allowances"]["judgments"],1)
-                        self.assertEqual(auth["allowances"]["reservations"],1)
+                        ceiling=auth["allowances"]["mutations"]
+                        judgment_cap=auth["allowances"]["judgments"]
+                        self.assertEqual(judgment_cap,auth["allowances"]["reservations"])
+                        self.assertEqual(ceiling,9 if full else 2)
+                        self.assertEqual(judgment_cap,4 if full else 1)
                         pair2,sid2,sha2=child["pairing_id"],child["session_id"],child["contract_sha256"]
                         journal.provision(replay,pair2,sid2,auth["allowances"]["mutations"],
                             profile=codec.PROFILE_SHA256,contract_sha256=sha2)
                         def forbidden_compute():raise AssertionError("inherited compute repeated")
                         replay_rt=dict(rt,pilot_compare=forbidden_compute)
                         replay_lock=threading.Lock()
-                        answer=None;projected=initial
-                        for seq in (1,2):
+                        answer=None;projected=initial;judgments=0
+                        for seq in range(1,ceiling+1):
                             request=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
                                 pairing_id=pair2,session_id=sid2,request_id="%032x"%seq,
                                 issued=103,op="tick",seq=seq,body={"response":answer})
@@ -744,37 +753,76 @@ finally:
                                 self.assertEqual(actual["request"]["stage"],"ANALYSIS")
                                 self.assertEqual(actual["request"]["request_sha256"],
                                     actual_preview["preview"]["next_step"]["context_sha256"])
+                            if actual["state"]=="NEED_DECISION":
                                 self.assertEqual(step["writes"],())
-                                answer=f.answer(actual)
+                                self.assertLess(judgments,judgment_cap)
+                                answer=f.answer(actual);judgments+=1
+                                q=actual["request"]
+                                if q["cycle"]==2 and q["stage"]=="PLAN":
+                                    prior=q["context"]["previous"]["response"]
+                                    for dest,src in (("question","next_question"),("method","next_method"),
+                                            ("expected_evidence","next_expected_evidence"),("stop_condition","next_stop_condition")):
+                                        answer["payload"][dest]=prior[src]
                             else:
-                                self.assertEqual((actual["state"],actual["stage"]),("SAVED","ANALYSIS"))
-                                self.assertEqual(len(step["writes"]),1)
-                        self.assertEqual(set(projected)-set(initial),{"synthetic_cycle_01/analysis.local.json"})
+                                answer=None
+                                if seq==2:
+                                    self.assertEqual((actual["state"],actual["stage"]),("SAVED","ANALYSIS"))
+                                if actual["state"] in ("COMPLETE","STOPPED"):
+                                    self.assertTrue(full)
+                                    self.assertEqual(seq,ceiling)
+                                    break
+                        self.assertEqual(judgments,judgment_cap)
+                        if full:
+                            self.assertEqual(actual["state"],"COMPLETE")
+                            self.assertEqual(actual["completed_cycles"],2)
+                            self.assertEqual(actual["research_access"],"LOCKED")
+                            self.assertEqual(actual["holdout"],"LOCKED")
+                            self.assertEqual(budget["mutations_used"]+ceiling,18)
+                            self.assertEqual(budget["judgments_used"]+judgments,8)
+                        else:
+                            self.assertEqual(set(projected)-set(initial),{"synthetic_cycle_01/analysis.local.json"})
                         with journal._connection(replay) as db:
                             limit,_,rows=journal._inspect(db,pair2,sid2,codec.PROFILE_SHA256,sha2)
-                        self.assertEqual(limit,2)
-                        self.assertEqual(len(rows),2)
+                        self.assertEqual(limit,ceiling)
+                        self.assertEqual(len(rows),ceiling)
                         self.assertTrue(all(row[5] is not None for row in rows))
                         self.assertLessEqual(budget["mutations_used"]+len(rows),budget["mutations_limit"])
-                        self.assertLessEqual(budget["judgments_used"]+1,budget["judgments_limit"])
-                        self.assertLessEqual(budget["reservations_used"]+1,budget["reservations_limit"])
-                        receipt=journal.receipt(replay,pair2,sid2,codec.PROFILE_SHA256,2,
+                        self.assertLessEqual(budget["judgments_used"]+judgments,budget["judgments_limit"])
+                        self.assertLessEqual(budget["reservations_used"]+judgments,budget["reservations_limit"])
+                        receipt=journal.receipt(replay,pair2,sid2,codec.PROFILE_SHA256,ceiling,
                             recovery_wire.request_digest(request),can_read=lambda:True,contract_sha256=sha2)
                         self.assertEqual(receipt["result"],actual)
                         db_before=(replay/journal.NAME).read_bytes()
                         with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
                             journal.claim(replay,request,step,snapshot=replay_io.snapshot,
                                 now=103,authorized=lambda:True,contract_sha256=sha2)
-                        next_request=dict(request,seq=3,request_id="%032x"%3,body={"response":None})
-                        next_step=planner.project(projected,child_session,replay_rt,next_request,
-                            now=103,authorized=True,key=child_pair.key,
-                            fixed_result_bound=replay_rt["pilot_expected"]())
-                        with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
-                            journal.claim(replay,next_request,next_step,snapshot=replay_io.snapshot,
-                                now=103,authorized=lambda:True,contract_sha256=sha2)
+                        if not full:
+                            next_request=dict(request,seq=3,request_id="%032x"%3,body={"response":None})
+                            next_step=planner.project(projected,child_session,replay_rt,next_request,
+                                now=103,authorized=True,key=child_pair.key,
+                                fixed_result_bound=replay_rt["pilot_expected"]())
+                            with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
+                                journal.claim(replay,next_request,next_step,snapshot=replay_io.snapshot,
+                                    now=103,authorized=lambda:True,contract_sha256=sha2)
+                        with self.assertRaisesRegex(ValueError,"RCV_SNAPSHOT_PREFIX"):
+                            recovery.audit_prefix(replay,replay_rt,pairing_id=pair2,session_id=sid2,contract_sha256=sha2)
+                        child_audit=recovery.audit_staged_child_fixture(fresh.root,stage,replay,replay_rt,
+                            evidence=e,candidate=auth,child_session=child_session,challenge=peer_consumed,
+                            hold=peer_hold,header=stage_header)
+                        self.assertEqual(child_audit["state"],"INHERITED_PREFIX_VERIFIED_LOCAL_ONLY")
+                        self.assertEqual(child_audit["child_prefix"]["committed"],ceiling)
+                        self.assertEqual(child_audit["child_prefix"]["terminal"],full)
+                        self.assertEqual(child_audit["cumulative_mutations"],budget["mutations_used"]+ceiling)
+                        self.assertEqual(child_audit["cumulative_saved_decisions"],budget["judgments_used"]+judgments)
+                        self.assertEqual(child_audit["provider_accounting"],"REQUIRED")
+                        self.assertEqual(child_audit["further_continuation"],"NOT_AUTHORIZED")
                         self.assertEqual((replay/journal.NAME).read_bytes(),db_before)
                         self.assertEqual(replay_io.snapshot(),projected)
-                        print("RCV01_JOINT_CHILD_JOURNAL PASS two committed receipts exact cap duplicate and excess refused",flush=True)
+                        print("RCV01_JOINT_INHERITED_AUDIT PASS persisted receipts cumulative limits no authority",flush=True)
+                        if full:
+                            print("RCV01_FULL_FIXTURE_CONTINUATION PASS two cycles 18 cumulative ticks 8 judgments no recompute",flush=True)
+                        else:
+                            print("RCV01_JOINT_CHILD_JOURNAL PASS two committed receipts exact cap duplicate and excess refused",flush=True)
                     self.assertEqual(inspect_stage(),inherited)
                     self.assertEqual(len(provider_calls),cp["saved_decisions"])
                     self.assertEqual(f.computations,1)

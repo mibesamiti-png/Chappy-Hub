@@ -345,7 +345,8 @@ def child_budget_gate(evidence,candidate,*,parent_proof,state,run,committed_judg
     need(type(run) is dict and _hex(run.get("id"),32)
          and state.get("runs",{}).get(run["id"])==run
          and type(run.get("hlt_v2_memory_binding")) is dict
-         and run["hlt_v2_memory_binding"].get("journal")==candidate["child"]
+         and type(run["hlt_v2_memory_binding"].get("journal")) is dict
+         and all(run["hlt_v2_memory_binding"]["journal"].get(k)==candidate["child"][k] for k in IDENTITY)
          and run.get("provider_budget_policy",b["policy"])==b["policy"],
          "RCV_CHILD_RUN_BINDING")
     rows=state.get(provider.ROOT,{})
@@ -384,3 +385,44 @@ def child_budget_gate(evidence,candidate,*,parent_proof,state,run,committed_judg
         remaining_reservations=min(a["reservations"]-n,b["reservations_limit"]-b["reservations_used"]-n),
         remaining_judgments=min(a["judgments"]-n,b["judgments_limit"]-b["judgments_used"]-n),
         remaining_tokens=min(a["tokens"]-used,b["tokens_limit"]-b["tokens_used"]-used))
+
+def compare_activation_intent_fixture(record,evidence,candidate,stage,hold,*,now):
+    """Independent comparison of the Lab's durable HOLD record.
+
+    Historical fixture evidence only. Does not establish owner consent,
+    protected registry provenance, remote authentication or permission.
+    """
+    expected=child_authorization(evidence,candidate["child"],
+        consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+        expires=candidate["expires"],allowances=candidate["allowances"],now=now,
+        consumed_parent_ids=frozenset())
+    need(evidence["schema"]==2 and evidence["storage_binding_sha256"] is None
+         and codec.canonical(expected)==codec.canonical(candidate),"RCV_ACTIVATION_CANDIDATE")
+    cid=digest("RCV01-CHILD-AUTHORIZATION-V2",candidate)
+    parent=evidence["parent_use_sha256"]
+    need(exact(hold,("schema","state","parent_use_sha256","child_candidate_sha256","record_sha256"))
+         and type(hold["schema"]) is int and hold["schema"]==1
+         and hold["state"]=="HOLD_REVIEW" and hold["parent_use_sha256"]==parent
+         and hold["child_candidate_sha256"]==cid
+         and hold["record_sha256"]==digest("RCV01-FIXTURE-CLAIM-V1",
+             {k:v for k,v in hold.items() if k!="record_sha256"}),"RCV_ACTIVATION_HOLD")
+    need(exact(stage,("schema","purpose","authority","parent_use_sha256","candidate_sha256",
+                     "hold_sha256","records","baseline_sha256"))
+         and type(stage["schema"]) is int and stage["schema"]==1
+         and stage["purpose"]=="RCV01_DISPOSABLE_STAGE_FIXTURE"
+         and stage["authority"]=="NOT_ESTABLISHED"
+         and stage["parent_use_sha256"]==parent and stage["candidate_sha256"]==cid
+         and stage["hold_sha256"]==hold["record_sha256"] and _hex(stage["baseline_sha256"])
+         and type(stage["records"]) is dict and all(_hex(v) for v in stage["records"].values()),
+         "RCV_ACTIVATION_STAGE")
+    need(type(record) is dict and number(record.get("issued"),candidate["issued"],now),
+         "RCV_ACTIVATION_TIME")
+    row=dict(schema=1,purpose="RCV01_ACTIVATION_INTENT_FIXTURE",state="HOLD_REVIEW",
+        authority="NOT_ESTABLISHED",parent_use_sha256=parent,child=dict(candidate["child"]),
+        candidate_sha256=cid,hold_sha256=hold["record_sha256"],
+        stage_sha256=digest("RCV01-ACTIVATION-STAGE-FIXTURE-V1",stage),
+        consent_sha256=candidate["consent_sha256"],baseline_sha256=stage["baseline_sha256"],
+        issued=record["issued"],expires=candidate["expires"],allowances=dict(candidate["allowances"]))
+    row["record_sha256"]=digest("RCV01-ACTIVATION-INTENT-FIXTURE-V1",row)
+    need(codec.canonical(record)==codec.canonical(row),"RCV_ACTIVATION_RECORD_MISMATCH")
+    return dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False)

@@ -735,6 +735,42 @@ finally:
                     verified=inspect_stage()
                     self.assertEqual(verified,inherited)
                     self.assertIn("synthetic_cycle_fixture.local.json",verified)
+                    # Lab is the authoritative writer; Hub compares the exact
+                    # durable row independently and never promotes HOLD to grant.
+                    recovery.provision_activation_registry_fixture(base,approved=True)
+                    intent_args=dict(stage_args,header=actual_header,approved=True)
+                    activation=recovery.reserve_activation_intent_fixture(child_link,rt,**intent_args)
+                    durable=recovery.read_activation_intent_fixture(base,e["parent_use_sha256"])
+                    self.assertEqual(activation,durable)
+                    self.assertEqual(manifest.compare_activation_intent_fixture(
+                        durable,e,auth,stage_header,peer_hold,now=103),
+                        dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                    for change in (dict(state="READY"),dict(authority="GRANTED"),
+                                   dict(baseline_sha256="0"*64),dict(allowances=dict(auth["allowances"],mutations=40))):
+                        with self.assertRaises(provider.BudgetError):
+                            manifest.compare_activation_intent_fixture(dict(durable,**change),
+                                e,auth,stage_header,peer_hold,now=103)
+                    with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_ALREADY_RESERVED"):
+                        recovery.reserve_activation_intent_fixture(child_link,rt,**intent_args)
+                    self.assertEqual(recovery.read_activation_intent_fixture(base,e["parent_use_sha256"]),durable)
+                    # Candidate budget check against actual parent checkpoint and
+                    # actual child binding shape. Child run is a local dry-run
+                    # copy, not installed in the Hub's real fixture store.
+                    from copy import deepcopy
+                    budget_state=deepcopy(child_hub_state)
+                    child_run=dict(id="e"*32,project="fixture",conversation="hlt-v2:"+child["session_id"],
+                        hlt_v2_memory_binding=dict(journal=dict(child,project="fixture",
+                            app=child_pair.app,port=child_pair.port),
+                            pin_sha256="6"*64,project_root_sha256="7"*64),
+                        provider_budget_policy=budget["policy"],requests=0,
+                        input_tokens=0,output_tokens=0,usage_missing=0)
+                    budget_state.setdefault("runs",{})[child_run["id"]]=child_run
+                    gate=manifest.child_budget_gate(e,auth,parent_proof=quota,state=budget_state,
+                        run=child_run,committed_judgments=0,now=103)
+                    self.assertEqual(gate["cumulative_tokens"],budget["tokens_used"])
+                    self.assertEqual(gate["authority"],"NOT_ESTABLISHED")
+                    self.assertEqual(hs.read(),child_hub_state)
+                    print("RCV01_LAB_ACTIVATION_HOLD_MATCH PASS durable peer record parent budget no authority",flush=True)
                     print("RCV01_LAB_NONEMPTY_STAGE_MATCH PASS independent stage marker and actual fixed result bytes",flush=True)
                     def write_once(path,raw):
                         path.parent.mkdir(parents=True,exist_ok=True)

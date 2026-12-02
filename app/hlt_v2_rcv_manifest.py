@@ -1058,7 +1058,7 @@ def activation_command_frame(args,*,pairing,request_id,now):
     need(0<len(raw)<=ACTIVATION_COMMAND_BYTES,"RCV_ACTIVATION_FRAME")
     return raw
 
-def publish_activation_command_file(base,raw):
+def _publish_review_file(base,raw,*,name,ceiling):
     """One immutable local publication; no overwrite, no fallback.
     Base is a trusted caller-selected local directory, never a wire path.
     A failed/ambiguous publish is not repaired automatically.
@@ -1071,8 +1071,8 @@ def publish_activation_command_file(base,raw):
         info=path.lstat()
         need(stat.S_ISDIR(info.st_mode) and not path.is_symlink()
             and not getattr(info,"st_file_attributes",0)&0x400,"RCV_ACTIVATION_BASE")
-    need(type(raw) is bytes and 0<len(raw)<=ACTIVATION_COMMAND_BYTES,"RCV_ACTIVATION_FRAME")
-    final=base/ACTIVATION_COMMAND_REVIEW
+    need(type(raw) is bytes and 0<len(raw)<=ceiling,"RCV_ACTIVATION_FRAME")
+    final=base/name
     tmp=base/(".rcv01-command-"+secrets.token_hex(16)+".tmp")
     # Exclusive file creation followed by fsync and no-replace atomic link.
     # Remove only the temporary publication name, never the final command.
@@ -1085,6 +1085,96 @@ def publish_activation_command_file(base,raw):
         tmp.unlink()
     need(final.read_bytes()==raw,"RCV_ACTIVATION_READBACK")
     return hashlib.sha256(raw).hexdigest()
+
+def publish_activation_command_file(base,raw):
+    return _publish_review_file(base,raw,name=ACTIVATION_COMMAND_REVIEW,ceiling=ACTIVATION_COMMAND_BYTES)
+
+ACTIVATION_PROPOSAL_REVIEW="rcv01-activation-proposal-review.json"
+ACTIVATION_PROPOSAL_BYTES=16384
+PROPOSAL_DISPATCH_REVIEW="rcv01_proposal_dispatch_review_v1"
+_LOCAL_APPROVAL_REVIEW="rcv01-local-owner-approval-review.dpapi"
+_PROPOSAL_DOMAIN=b"RCV01-ACTIVATION-PROPOSAL-REVIEW-V1"
+
+def publish_activation_proposal_file(base,raw):
+    return _publish_review_file(base,raw,name=ACTIVATION_PROPOSAL_REVIEW,ceiling=ACTIVATION_PROPOSAL_BYTES)
+
+def dispatch_proposal_review(store,base,args,*,owner_consent,pairing,now,approved=False,
+                             publish=publish_activation_proposal_file):
+    """Publish only a non-authorizing proposal. Never a remote owner event.
+    Reuse the existing one-shot durable publication and frozen START/ACK.
+    """
+    from copy import deepcopy
+    import secrets
+    need(approved is True and callable(publish),"RCV_PROPOSAL_APPROVAL")
+    args=deepcopy(args);e=args["evidence"];c=args["candidate"];ch=args["challenge"]
+    moment=now()
+    # Reuse exact candidate/challenge/proof validation without sending START.
+    activation_command_frame(args,pairing=pairing,request_id=secrets.token_hex(16),now=moment)
+    need(e["storage_binding_sha256"] is None and exact(owner_consent,("body","sha256"))
+        and owner_consent["sha256"]==c["consent_sha256"]
+        and digest("RCV01-FINITE-OWNER-CONSENT-FIXTURE-V1",owner_consent["body"])==owner_consent["sha256"]
+        and owner_consent["body"]["child"]==c["child"]
+        and owner_consent["body"]["parent_use_sha256"]==e["parent_use_sha256"]
+        and owner_consent["body"]["checkpoint_evidence_sha256"]==c["checkpoint_evidence_sha256"]
+        and owner_consent["body"]["issued"]==c["issued"] and owner_consent["body"]["expires"]==c["expires"]
+        and owner_consent["body"]["allowances"]==c["allowances"],"RCV_PROPOSAL_CONSENT")
+    body=dict(schema=1,purpose="RCV01_ACTIVATION_PROPOSAL_REVIEW",child=c["child"],
+        issued=moment,expires=min(c["expires"],ch["expires"],moment+60),request_id=secrets.token_hex(16),
+        evidence=e,candidate=c,child_session=args["child_session"],challenge=ch,hub_consent=owner_consent)
+    raw=codec.canonical(dict(body=body,mac=codec._mac(_PROPOSAL_DOMAIN,pairing.key,body)))
+    need(len(raw)<=ACTIVATION_PROPOSAL_BYTES,"RCV_PROPOSAL_FRAME")
+    parent=e["parent_use_sha256"];sha=hashlib.sha256(raw).hexdigest()
+    row=dict(schema=1,state="ATTEMPTED_HOLD",child=c["child"],issued=moment,
+        expires=body["expires"],proposal_sha256=sha,candidate_sha256=ch["candidate_sha256"],
+        consent_sha256=c["consent_sha256"],authority="NOT_ESTABLISHED",automatic_retry=False)
+    def claim(state):
+        rows=state.setdefault(PROPOSAL_DISPATCH_REVIEW,{})
+        need(type(rows) is dict and len(rows)<40 and parent not in rows
+            and all(type(r) is dict and r.get("child",{}).get("session_id")!=pairing.session_id
+                for r in rows.values()),"RCV_PROPOSAL_ALREADY_ATTEMPTED")
+        rows[parent]=row
+    store.change(claim)
+    need(moment<=now()<body["expires"],"RCV_PROPOSAL_EXPIRED")
+    need(publish(base,raw)==sha,"RCV_PROPOSAL_READBACK")
+    def published(state):
+        rows=state[PROPOSAL_DISPATCH_REVIEW]
+        need(rows[parent]==row,"RCV_PROPOSAL_CHANGED")
+        rows[parent]=dict(row,state="PUBLISHED_REVIEW")
+        return rows[parent]
+    return store.change(published)
+
+def proposal_approval_hint(store,base,args,*,now):
+    """Existence only, not consent validation; Lab alone decrypts its record.
+    START still needs independently verified ACK and fresh mutual proof.
+    """
+    import os,stat
+    from pathlib import Path
+    e=args["evidence"];c=args["candidate"]
+    row=store.read().get(PROPOSAL_DISPATCH_REVIEW,{}).get(e["parent_use_sha256"])
+    need(type(row) is dict and row.get("state")=="PUBLISHED_REVIEW"
+        and row["child"]==c["child"] and row["candidate_sha256"]==digest("RCV01-CHILD-AUTHORIZATION-V2",c)
+        and row["consent_sha256"]==c["consent_sha256"],"RCV_PROPOSAL_NOT_OUTSTANDING")
+    need(number(now,row["issued"],row["expires"]-1),"RCV_PROPOSAL_EXPIRED")
+    base=Path(base)
+    need(base.is_absolute() and base.is_dir(),"RCV_ACTIVATION_BASE")
+    for p in (base,*base.parents):
+        info=p.lstat()
+        need(stat.S_ISDIR(info.st_mode) and not p.is_symlink()
+            and not getattr(info,"st_file_attributes",0)&0x400,"RCV_ACTIVATION_BASE")
+    proposal=base/ACTIVATION_PROPOSAL_REVIEW
+    info=proposal.lstat()
+    need(stat.S_ISREG(info.st_mode) and not proposal.is_symlink()
+        and not getattr(info,"st_file_attributes",0)&0x400
+        and 0<info.st_size<=ACTIVATION_PROPOSAL_BYTES,"RCV_PROPOSAL_FILE")
+    with proposal.open("rb") as stream:raw=stream.read(ACTIVATION_PROPOSAL_BYTES+1)
+    need(hashlib.sha256(raw).hexdigest()==row["proposal_sha256"],"RCV_PROPOSAL_CHANGED")
+    approval=base/_LOCAL_APPROVAL_REVIEW
+    if not os.path.lexists(approval):return False
+    info=approval.lstat()
+    need(stat.S_ISREG(info.st_mode) and not approval.is_symlink()
+        and not getattr(info,"st_file_attributes",0)&0x400 and 0<info.st_size<=16384,
+        "RCV_PROPOSAL_APPROVAL_FILE")
+    return True
 
 def dispatch_activation_review(store,base,args,*,owner_consent,pairing,now,approved=False,
                                publish=publish_activation_command_file):
@@ -1105,6 +1195,7 @@ def dispatch_activation_review(store,base,args,*,owner_consent,pairing,now,appro
         and owner_consent["body"]["expires"]==c["expires"]
         and owner_consent["body"]["allowances"]==c["allowances"],"RCV_ACTIVATION_CONSENT")
     moment=now()
+    need(proposal_approval_hint(store,base,args,now=moment),"RCV_PROPOSAL_APPROVAL_PENDING")
     raw=activation_command_frame(args,pairing=pairing,request_id=secrets.token_hex(16),now=moment)
     sha=hashlib.sha256(raw).hexdigest();parent=e["parent_use_sha256"]
     body=codec.decode(raw,ceiling=ACTIVATION_COMMAND_BYTES)["body"]

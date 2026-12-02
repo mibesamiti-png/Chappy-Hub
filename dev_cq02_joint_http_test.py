@@ -1035,19 +1035,9 @@ finally:
                             protected.start(approved=True,protected_approval=True,**command_args)
                         with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_REQUIRED"):
                             child_link.approve_recovery_review(**preview_args)
-                        local_approval=child_link.approve_recovery_review(approved=True,hub_consent=owner_consent,challenge=expected_challenge,**preview_args)
-                        self.assertEqual(local_approval["hub_consent"],owner_consent)
-                        self.assertEqual(local_approval["hub_consent_sha256"],owner_consent["sha256"])
-                        self.assertEqual(local_approval["original_budget"],budget)
-                        self.assertEqual(local_approval["allowances"],auth["allowances"])
-                        self.assertEqual(local_approval["authority"],"NOT_ESTABLISHED")
-                        with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_ALREADY_BOUND"):
-                            child_link.approve_recovery_review(approved=True,hub_consent=owner_consent,challenge=expected_challenge,**preview_args)
-                        with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_REQUIRED"):
-                            protected.start(approved=True,**command_args)
-                        with self.assertRaises(ValueError):
-                            protected.start(approved=True,protected_approval=True,**dict(command_args,
-                                hub_proof=dict(proofs[0][1],mac="0"*64)))
+                        # Approval must come from the embedded owner poll,
+                        # not direct invocation with remote-supplied context.
+                        self.assertFalse(er._local_approval_path(base).exists())
                         self.assertFalse((base/recovery.STAGE_FOLDER).exists())
                         self.assertFalse((base/recovery.ACTIVATION_REGISTRY_FIXTURE).exists())
                         stage=base/recovery.STAGE_FOLDER
@@ -1078,30 +1068,66 @@ finally:
                                 import subprocess
                                 dispatch_store=Store(FileFixtureVault(base/"activation-dispatch-review.json"))
                                 published_path=base/manifest.ACTIVATION_COMMAND_REVIEW
-                                def subprocess_publish(directory,raw):
-                                    self.assertEqual(dispatch_store.read()[manifest.ACTIVATION_DISPATCH_REVIEW][
-                                        e["parent_use_sha256"]]["state"],"ATTEMPTED_HOLD")
-                                    script=("import sys; from app.hlt_v2_rcv_manifest import publish_activation_command_file; "
-                                        "print(publish_activation_command_file(sys.argv[1],sys.stdin.buffer.read()))")
+                                def publish_process(directory,raw,function):
+                                    script=("import sys; from app.hlt_v2_rcv_manifest import "+function+"; "
+                                        "print("+function+"(sys.argv[1],sys.stdin.buffer.read()))")
                                     out=subprocess.run([sys.executable,"-c",script,str(directory)],
                                         input=raw,capture_output=True,check=True,timeout=15,
                                         cwd=str(Path(__file__).resolve().parent))
                                     return out.stdout.decode("ascii").strip()
+                                def subprocess_publish(directory,raw):
+                                    self.assertEqual(dispatch_store.read()[manifest.ACTIVATION_DISPATCH_REVIEW][
+                                        e["parent_use_sha256"]]["state"],"ATTEMPTED_HOLD")
+                                    return publish_process(directory,raw,"publish_activation_command_file")
+                                def subprocess_propose(directory,raw):
+                                    self.assertEqual(dispatch_store.read()[manifest.PROPOSAL_DISPATCH_REVIEW][
+                                        e["parent_use_sha256"]]["state"],"ATTEMPTED_HOLD")
+                                    return publish_process(directory,raw,"publish_activation_proposal_file")
                                 dispatch_args=dict(owner_consent=owner_consent,pairing=child_pair,
                                     now=lambda:103,approved=True)
+                                proposal=manifest.dispatch_proposal_review(dispatch_store,base,command_args,
+                                    publish=subprocess_propose,**dispatch_args)
+                                self.assertEqual(proposal["state"],"PUBLISHED_REVIEW")
+                                self.assertFalse(manifest.proposal_approval_hint(dispatch_store,base,command_args,now=103))
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_PROPOSAL_APPROVAL_PENDING"):
+                                    manifest.dispatch_activation_review(dispatch_store,base,command_args,**dispatch_args)
+                                self.assertFalse(published_path.exists())
+                                proposal_path=base/manifest.ACTIVATION_PROPOSAL_REVIEW
+                                proposal_bytes=proposal_path.read_bytes()
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_PROPOSAL_ALREADY_ATTEMPTED"):
+                                    manifest.dispatch_proposal_review(dispatch_store,base,command_args,**dispatch_args)
+                                self.assertEqual(proposal_path.read_bytes(),proposal_bytes)
+                                confirmations=[]
+                                def confirm(summary):
+                                    self.assertEqual(threading.get_ident(),owner_thread)
+                                    confirmations.append(summary)
+                                    self.assertEqual(summary["allowances"],auth["allowances"])
+                                    self.assertEqual(summary["original_budget"],budget)
+                                    child_link.poll()
+                                    return True
+                                owner.hlt_recovery_review_confirm=confirm
+                                child_link.poll();child_link.poll()
+                                self.assertEqual(len(confirmations),1)
+                                local_approval=er._read_local_approval(child_link,e,auth,child_session)
+                                self.assertEqual(local_approval["context"]["prior_parent"],local)
+                                self.assertEqual(local_approval["hub_consent"],owner_consent)
+                                self.assertEqual(local_approval["allowances"],auth["allowances"])
+                                self.assertEqual(local_approval["authority"],"NOT_ESTABLISHED")
+                                self.assertTrue(manifest.proposal_approval_hint(dispatch_store,base,command_args,now=103))
+                                with self.assertRaisesRegex(provider.BudgetError,"RCV_PROPOSAL_EXPIRED"):
+                                    manifest.proposal_approval_hint(dispatch_store,base,command_args,now=proposal["expires"])
+                                # A separate disposable Hub state simulates a lost
+                                # publication ACK. Do not write another real command.
                                 lost=Store(FileFixtureVault(base/"activation-lost-review.json"))
-                                lost_dir=base/"lost-publication";lost_dir.mkdir()
+                                lost.change(lambda dst:dst.update(deepcopy(dispatch_store.read())))
                                 def lost_ack(directory,raw):
-                                    manifest.publish_activation_command_file(directory,raw)
                                     raise OSError("fixture lost publication acknowledgement")
                                 with self.assertRaises(OSError):
-                                    manifest.dispatch_activation_review(lost,lost_dir,command_args,
+                                    manifest.dispatch_activation_review(lost,base,command_args,
                                         publish=lost_ack,**dispatch_args)
-                                lost_path=lost_dir/manifest.ACTIVATION_COMMAND_REVIEW
-                                preserved=lost_path.read_bytes()
                                 with self.assertRaisesRegex(provider.BudgetError,"RCV_ACTIVATION_ALREADY_ATTEMPTED"):
-                                    manifest.dispatch_activation_review(lost,lost_dir,command_args,**dispatch_args)
-                                self.assertEqual(lost_path.read_bytes(),preserved)
+                                    manifest.dispatch_activation_review(lost,base,command_args,**dispatch_args)
+                                print("RCV01_PROPOSAL_HANDOFF_REVIEW PASS independent publisher locally derived parent one owner confirmation",flush=True)
                                 self.assertFalse(published_path.exists())
                                 published=manifest.dispatch_activation_review(dispatch_store,base,command_args,
                                     publish=subprocess_publish,**dispatch_args)
@@ -1215,7 +1241,7 @@ finally:
                                 "MATCH_HOST_ATTEMPT_ONLY")
                             with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_ALREADY_ATTEMPTED"):
                                 child_link.start_recovery_review()
-                            self.assertEqual(er._read_local_approval(child_link,e,auth,child_session),local_approval)
+                            self.assertEqual(er._read_local_approval(child_link,e,auth,child_session)["hub_consent"],owner_consent)
                             self.assertEqual(snapshot(fresh.root),closed_after)
                             print("RCV01_JOINT_SINGLE_LAB_CONTROLLER PASS embedded desktop protected approval and fresh proof bound to Hub consent",flush=True)
                         replay=child_link.root.resolve()

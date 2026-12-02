@@ -1025,90 +1025,99 @@ class RecoveryControllerFixture:
             self.rt.data=self.rt.store.read()["runs"][self.rt.id]
             return summary
 
-# Narrow activation handoff review contract. The Lab peer independently
-# verifies its locally protected approval/context before accepting the ticket.
-# No grant, arbitrary path, credentials, or authority to start a fresh trial.
-ACTIVATION_START_PATH="/hlt/v2/recovery"
-ACTIVATION_START_BYTES=8192
+# Same-PC authenticated local activation review. The peer consumes a
+# fixed immutable command only after its independent protected approval.
+# Not the normal data/control wire, and not a grant or acceptance receipt.
+ACTIVATION_COMMAND_REVIEW="rcv01-activation-command-review.json"
+ACTIVATION_COMMAND_BYTES=65536
 ACTIVATION_DISPATCH_REVIEW="rcv01_activation_dispatch_review_v1"
-_START_DOMAIN=b"RCV01-ACTIVATION-START-REVIEW-V1"
-_ACK_DOMAIN=b"RCV01-ACTIVATION-ACK-REVIEW-V1"
+_COMMAND_DOMAIN=b"RCV01-ACTIVATION-COMMAND-REVIEW-V1"
 
-def activation_start_body(evidence,candidate,challenge,hub_proof,lab_proof,*,request_id,now,key):
+def activation_command_frame(args,*,pairing,request_id,now):
+    need(exact(args,("prior_parent","evidence","candidate","child_session","challenge",
+        "hub_proof","lab_proof")),"RCV_ACTIVATION_ARGS")
+    e=args["evidence"];c=args["candidate"];parent=e["parent_use_sha256"]
     need(_hex(request_id,32) and request_id!="0"*32,"RCV_ACTIVATION_REQUEST_ID")
-    parent=evidence["parent_use_sha256"]
-    ch=_challenge_rows({FIXTURE_CHALLENGES:{parent:challenge}})[parent]
-    sha=digest("RCV01-CHILD-AUTHORIZATION-V2",candidate)
-    need(ch["state"]=="ISSUED" and ch["candidate_sha256"]==sha
-        and number(now,ch["issued"],ch["expires"]-1)
-        and now<candidate["expires"],"RCV_ACTIVATION_CHALLENGE")
-    for role,proof in (("HUB",hub_proof),("LAB",lab_proof)):
-        verify_fixture_child_proof(proof,evidence,candidate,key=key,role=role,
+    ch=_challenge_rows({FIXTURE_CHALLENGES:{parent:args["challenge"]}})[parent]
+    need(ch["state"]=="ISSUED" and ch["candidate_sha256"]==digest("RCV01-CHILD-AUTHORIZATION-V2",c)
+        and number(now,ch["issued"],ch["expires"]-1) and now<c["expires"],"RCV_ACTIVATION_CHALLENGE")
+    child=identity(c["child"])
+    need(pairing.pairing_id==child["pairing_id"] and pairing.session_id==child["session_id"],
+        "RCV_ACTIVATION_PAIRING")
+    for role in ("HUB","LAB"):
+        verify_fixture_child_proof(args[role.lower()+"_proof"],e,c,key=pairing.key,role=role,
             challenge=ch[role.lower()+"_challenge"],now=now,consumed_parent_ids=frozenset())
-    return dict(schema=1,purpose="RCV01_ACTIVATION_START_REVIEW",
-        child=identity(candidate["child"]),parent_use_sha256=parent,
-        candidate_sha256=sha,consent_sha256=candidate["consent_sha256"],
-        challenge_sha256=ch["record_sha256"],hub_proof=hub_proof,lab_proof=lab_proof,
-        request_id=request_id,issued=now,expires=min(candidate["expires"],ch["expires"],now+60))
-
-def activation_start_frame(body,key):
-    raw=codec.canonical(dict(body=body,mac=codec._mac(_START_DOMAIN,key,body)))
-    need(len(raw)<=ACTIVATION_START_BYTES,"RCV_ACTIVATION_FRAME")
+    body=dict(schema=1,purpose="RCV01_ACTIVATION_COMMAND_REVIEW",child=child,
+        issued=now,request_id=request_id,args=args)
+    raw=codec.canonical(dict(body=body,mac=codec._mac(_COMMAND_DOMAIN,pairing.key,body)))
+    need(0<len(raw)<=ACTIVATION_COMMAND_BYTES,"RCV_ACTIVATION_FRAME")
     return raw
 
-def verify_activation_ack(raw,body,key):
-    import hmac
-    value=codec.decode(raw,ceiling=ACTIVATION_START_BYTES)
-    expected=dict(schema=1,purpose="RCV01_ACTIVATION_ACK_REVIEW",child=body["child"],
-        parent_use_sha256=body["parent_use_sha256"],
-        request_sha256=digest(_START_DOMAIN.decode("ascii"),body),
-        state="QUEUED_REVIEW",authority="NOT_ESTABLISHED",automatic_retry=False)
-    need(exact(value,("body","mac")) and _hex(value["mac"])
-        and codec.canonical(value["body"])==codec.canonical(expected)
-        and hmac.compare_digest(value["mac"],codec._mac(_ACK_DOMAIN,key,expected)),
-        "RCV_ACTIVATION_ACK")
-    return expected
+def publish_activation_command_file(base,raw):
+    """One immutable local publication; no overwrite, no fallback.
+    Base is a trusted caller-selected local directory, never a wire path.
+    A failed/ambiguous publish is not repaired automatically.
+    """
+    import os,stat,secrets
+    from pathlib import Path
+    base=Path(base)
+    need(base.is_absolute() and base.is_dir(),"RCV_ACTIVATION_BASE")
+    for path in (base,*base.parents):
+        info=path.lstat()
+        need(stat.S_ISDIR(info.st_mode) and not path.is_symlink()
+            and not getattr(info,"st_file_attributes",0)&0x400,"RCV_ACTIVATION_BASE")
+    need(type(raw) is bytes and 0<len(raw)<=ACTIVATION_COMMAND_BYTES,"RCV_ACTIVATION_FRAME")
+    final=base/ACTIVATION_COMMAND_REVIEW
+    tmp=base/(".rcv01-command-"+secrets.token_hex(16)+".tmp")
+    # Exclusive file creation followed by fsync and no-replace atomic link.
+    # Remove only the temporary publication name, never the final command.
+    fd=os.open(tmp,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            stream.write(raw);stream.flush();os.fsync(stream.fileno())
+        os.link(tmp,final)
+    finally:
+        tmp.unlink()
+    need(final.read_bytes()==raw,"RCV_ACTIVATION_READBACK")
+    return hashlib.sha256(raw).hexdigest()
 
-def dispatch_activation_review(store,evidence,candidate,challenge,hub_proof,lab_proof,*,
-        owner_consent,pairing,transport,now,approved=False):
-    """Persist one exact ticket before sending. ACK is only queued.
-    A lost or invalid response leaves a permanent attempted record.
-    Caller owns exclusive review orchestration; no automatic retry/grant.
-    The transport must be a single bounded exchange, not a retry adapter.
+def dispatch_activation_review(store,base,args,*,owner_consent,pairing,now,approved=False,
+                               publish=publish_activation_command_file):
+    """Durable single-use attempt before local IPC publication.
+    PUBLISHED_REVIEW means bytes observed, not peer acceptance or authority.
+    No retry, including lost publication acknowledgement.
     """
     import secrets
-    need(approved is True and callable(transport),"RCV_ACTIVATION_APPROVAL")
+    from copy import deepcopy
+    need(approved is True and callable(publish),"RCV_ACTIVATION_APPROVAL")
+    args=deepcopy(args);e=args["evidence"];c=args["candidate"]
     need(exact(owner_consent,("body","sha256")) and
-        owner_consent["sha256"]==candidate["consent_sha256"]
+        owner_consent["sha256"]==c["consent_sha256"]
         and digest("RCV01-FINITE-OWNER-CONSENT-FIXTURE-V1",owner_consent["body"])==owner_consent["sha256"]
-        and owner_consent["body"]["child"]==candidate["child"]
-        and owner_consent["body"]["parent_use_sha256"]==evidence["parent_use_sha256"]
-        and owner_consent["body"]["issued"]==candidate["issued"]
-        and owner_consent["body"]["expires"]==candidate["expires"]
-        and owner_consent["body"]["allowances"]==candidate["allowances"],
-        "RCV_ACTIVATION_CONSENT")
-    need(pairing.pairing_id==candidate["child"]["pairing_id"]
-        and pairing.session_id==candidate["child"]["session_id"],"RCV_ACTIVATION_PAIRING")
-    body=activation_start_body(evidence,candidate,challenge,hub_proof,lab_proof,
-        request_id=secrets.token_hex(16),now=now(),key=pairing.key)
-    raw=activation_start_frame(body,pairing.key)
-    parent=body["parent_use_sha256"]
-    row=dict(schema=1,state="ATTEMPTED_HOLD",body=body,request_sha256=digest(
-        _START_DOMAIN.decode("ascii"),body),authority="NOT_ESTABLISHED",automatic_retry=False)
+        and owner_consent["body"]["child"]==c["child"]
+        and owner_consent["body"]["parent_use_sha256"]==e["parent_use_sha256"]
+        and owner_consent["body"]["issued"]==c["issued"]
+        and owner_consent["body"]["expires"]==c["expires"]
+        and owner_consent["body"]["allowances"]==c["allowances"],"RCV_ACTIVATION_CONSENT")
+    moment=now()
+    raw=activation_command_frame(args,pairing=pairing,request_id=secrets.token_hex(16),now=moment)
+    sha=hashlib.sha256(raw).hexdigest();parent=e["parent_use_sha256"]
+    row=dict(schema=1,state="ATTEMPTED_HOLD",child=c["child"],issued=moment,
+        command_sha256=sha,authority="NOT_ESTABLISHED",automatic_retry=False)
     def claim(state):
         rows=state.setdefault(ACTIVATION_DISPATCH_REVIEW,{})
         need(type(rows) is dict and len(rows)<40 and parent not in rows
-            and all(type(r) is dict and type(r.get("body")) is dict
-                and r["body"].get("child",{}).get("session_id")!=pairing.session_id
-                for r in rows.values()),"RCV_ACTIVATION_ALREADY_ATTEMPTED")
+            and all(type(r) is dict and type(r.get("child")) is dict
+                and r["child"].get("session_id")!=pairing.session_id for r in rows.values()),
+            "RCV_ACTIVATION_ALREADY_ATTEMPTED")
         rows[parent]=row
     store.change(claim)
-    need(body["issued"]<=now()<body["expires"],"RCV_ACTIVATION_EXPIRED")
-    reply=verify_activation_ack(transport(raw),body,pairing.key)
-    need(body["issued"]<=now()<body["expires"],"RCV_ACTIVATION_EXPIRED")
-    def accepted(state):
+    need(moment<=now()<min(c["expires"],args["challenge"]["expires"],moment+60),
+        "RCV_ACTIVATION_EXPIRED")
+    need(publish(base,raw)==sha,"RCV_ACTIVATION_READBACK")
+    def published(state):
         rows=state[ACTIVATION_DISPATCH_REVIEW]
         need(rows[parent]==row,"RCV_ACTIVATION_DISPATCH_CHANGED")
-        rows[parent]=dict(row,state="QUEUED_REVIEW",ack=reply)
-    store.change(accepted)
-    return reply
+        rows[parent]=dict(row,state="PUBLISHED_REVIEW")
+        return rows[parent]
+    return store.change(published)

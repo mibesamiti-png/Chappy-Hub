@@ -562,3 +562,36 @@ def compare_install_fixture(report,intent):
     need(codec.canonical(records)==codec.canonical(expected_rows),"RCV_INSTALL_RECORD_MISMATCH")
     return dict(state="MATCH_READY_ONLY" if report["state"]=="READY" else "MATCH_HOLD_ONLY",
         authority="NOT_ESTABLISHED",automatic_retry=False)
+
+def compare_ready_consent_fixture(report,intent,*,child_session,setup_consent,now):
+    """Independently bind the exact READY-consent record, never grant work."""
+    import json
+    base=compare_install_fixture(dict(report,records={k:v for k,v in report["records"].items()
+        if k!="READY_CONSENT"}),intent)
+    need(base["state"]=="MATCH_READY_ONLY","RCV_READY_CONSENT_READY")
+    records=report["records"]
+    saved=records.get("READY_CONSENT")
+    need(type(saved) is dict and number(now,intent["issued"],intent["expires"]-1)
+         and number(saved.get("issued"),intent["issued"],now),
+         "RCV_READY_CONSENT_TIME")
+    # Existing Lab private-record digest uses ASCII-escaped canonical JSON,
+    # not the shared manifest's domain-separated UTF-8 digest.
+    def private_digest(value):
+        return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=True,
+            allow_nan=False,separators=(",",":")).encode()).hexdigest()
+    need(type(child_session) is dict and child_session.get("session_id")==intent["child"]["session_id"]
+         and child_session.get("expires")==intent["expires"]
+         and type(setup_consent) is dict
+         and all(setup_consent.get(k)==intent["child"][k] for k in
+                 ("profile_sha256","pairing_id","session_id")),
+         "RCV_READY_CONSENT_BINDING")
+    expected=dict(schema=1,purpose="RCV01_READY_CONSENT_FIXTURE",state="READY_CONSENT",
+        authority="NOT_ESTABLISHED",parent_use_sha256=intent["parent_use_sha256"],
+        intent_sha256=intent["record_sha256"],ready_sha256=records["READY"]["record_sha256"],
+        candidate_sha256=intent["candidate_sha256"],consent_sha256=intent["consent_sha256"],
+        child=identity(intent["child"]),baseline_sha256=intent["baseline_sha256"],
+        session_sha256=private_digest(child_session),setup_consent_sha256=private_digest(setup_consent),
+        issued=saved["issued"],expires=intent["expires"],allowances=dict(intent["allowances"]))
+    expected["record_sha256"]=digest("RCV01-READY-CONSENT-FIXTURE-V1",expected)
+    need(codec.canonical(saved)==codec.canonical(expected),"RCV_READY_CONSENT_MISMATCH")
+    return dict(state="MATCH_READY_CONSENT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False)

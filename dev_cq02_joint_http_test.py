@@ -907,6 +907,41 @@ finally:
                     self.assertEqual(recovery.read_activation_intent_fixture(base,e["parent_use_sha256"]),durable)
                     self.assertEqual(snapshot(fresh.root),closed_after)
                     print("RCV01_JOINT_READY_INSTALL PASS actual nonempty child exact ceiling independent READY readback no grant",flush=True)
+                    # Bind the installed baseline to explicit finite fixture
+                    # consent and independently verify the exact peer row.
+                    consent_args=dict(evidence=e,candidate=auth,child_session=child_session,
+                        challenge=peer_consumed,hold=peer_hold,header=actual_header)
+                    before_consent=snapshot(child_link.root)
+                    with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_APPROVAL"):
+                        recovery.bind_ready_consent_fixture(child_link,rt,**consent_args)
+                    old_clock=child_link.now
+                    try:
+                        child_link.now=lambda:auth["expires"]
+                        with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_EXPIRED"):
+                            recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+                    finally:child_link.now=old_clock
+                    consent=recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+                    report=recovery.read_install_fixture(base,e["parent_use_sha256"])
+                    self.assertEqual(report["records"]["READY_CONSENT"],consent)
+                    setup=codec.decode((child_link.root/desktop.SETUP_CONSENT).read_bytes())
+                    self.assertEqual(manifest.compare_ready_consent_fixture(report,durable,
+                        child_session=child_session,setup_consent=setup,now=103),
+                        dict(state="MATCH_READY_CONSENT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                    for changes in (dict(authority="GRANTED"),dict(session_sha256="0"*64),
+                        dict(setup_consent_sha256="0"*64),dict(expires=auth["expires"]+1),
+                        dict(allowances=dict(auth["allowances"],mutations=40))):
+                        bad=dict(report,records=dict(report["records"],READY_CONSENT=dict(consent,**changes)))
+                        with self.assertRaises(provider.BudgetError):
+                            manifest.compare_ready_consent_fixture(bad,durable,
+                                child_session=child_session,setup_consent=setup,now=103)
+                    with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_ALREADY_BOUND"):
+                        recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+                    self.assertEqual(snapshot(child_link.root),before_consent)
+                    self.assertFalse(child_link.execution_allowed())
+                    self.assertIsNone(child_link.host)
+                    self.assertEqual(hs.read(),child_hub_state)
+                    print("RCV01_JOINT_READY_CONSENT PASS exact finite consent binding original budget no grant",flush=True)
+
                     # Only this disposable fixture explicitly calls the kernel
                     # directly; the real DesktopBinding stays unauthorized.
                     from contextlib import nullcontext

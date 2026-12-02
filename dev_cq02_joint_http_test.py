@@ -42,6 +42,67 @@ class JointHTTP(unittest.TestCase):
         self.assertIn("('v2_rcv_manifest','app.hlt_v2_rcv_manifest')",candidate)
         print("RCV01_HUB_UNSIGNED_BUNDLE_REVIEW PASS exact reviewed source current distribution unchanged",flush=True)
 
+    def test_rcv01_local_close_preserves_hold(self):
+        import ast,importlib.util
+        from types import SimpleNamespace as NS
+        from app.foundation_runtime import Scheduler
+        from app import hlt_v2_rcv_manifest as manifest
+        root=Path(__file__).resolve().parent
+        spec=importlib.util.spec_from_file_location("hub_rcv_close_review",root/"scripts/bundle_hlt.py")
+        bundle=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundle)
+        candidate=bundle.unsigned_rcv01_review_source()
+        tree=ast.parse(candidate)
+        sources=ast.literal_eval(next(n.value for n in tree.body if isinstance(n,ast.Assign)
+            and any(isinstance(t,ast.Name) and t.id=="HLT_SOURCES" for t in n.targets)))
+        ns={"__name__":"review_close_desktop"}
+        exec(compile(sources["desktop"],"<review-close-desktop>","exec"),ns)
+        key="rcv01_local_close_hold_review_v1"
+        child=dict(profile_sha256=codec.PROFILE_SHA256,pairing_id="a"*32,
+            session_id="b"*32,contract_sha256="c"*64)
+        with tempfile.TemporaryDirectory() as td:
+            for phase in ("WAITING_OWNER","WAITING_ACK","RUNNING_REVIEW","HOLD_REVIEW"):
+                with self.subTest(phase=phase):
+                    path=Path(td)/(phase+".json")
+                    store=Store(FileFixtureVault(path))
+                    scheduler=Scheduler()
+                    owner=NS(store=store,scheduler=scheduler,busy=False,lab_open=False)
+                    link=ns["DesktopLink"](owner,legacy)
+                    review=manifest.RecoveryActivationReview(store,Path(td),
+                        dict(evidence=dict(parent_use_sha256="d"*64),candidate=dict(child=child)),
+                        owner_consent={},pairing=None,now=lambda:1)
+                    review.state=phase
+                    link.recovery_review=review
+                    if phase=="RUNNING_REVIEW":
+                        from app.foundation_runtime import Runtime,Budget,Control
+                        rt=Runtime(store,"fixture","fixture",Budget(tokens=1,requests=1),Control())
+                        review.scheduler=scheduler
+                        review.scheduled_controller=NS(rt=rt)
+                        scheduler.jobs[rt.id]=(rt,lambda:None,None)
+                    link.shutdown()
+                    self.assertEqual(review.state,"HOLD_REVIEW")
+                    if phase=="RUNNING_REVIEW":
+                        self.assertTrue(rt.control.stop.is_set())
+                        self.assertEqual(link.close_disposition(),"WAIT")
+                        self.assertNotIn(key,store.read())
+                        scheduler.jobs.pop(rt.id)
+                    self.assertEqual(link.close_disposition(),"READY")
+                    saved=store.read()[key]
+                    self.assertEqual(saved["remote_stop"],"UNVERIFIED")
+                    self.assertFalse(saved["automatic_retry"])
+                    self.assertTrue(link.busy())
+                    self.assertEqual(review.state,"HOLD_REVIEW")
+                    self.assertEqual(link.close_disposition(),"READY")
+                    reopened=ns["DesktopLink"](NS(store=Store(FileFixtureVault(path)),
+                        scheduler=Scheduler(),busy=False,lab_open=False),legacy)
+                    self.assertTrue(reopened.busy())
+                    self.assertIn("HOLD_REVIEW",reopened.poll(force=True))
+                    reopened.shutdown()
+                    self.assertEqual(reopened.close_disposition(),"READY")
+                    self.assertEqual(store.read()[key],saved)
+                    with self.assertRaises(Exception):
+                        reopened.attach_recovery_review(review,approved=True)
+        print("RCV01_LOCAL_CLOSE_HOLD PASS durable exclusion and local drain",flush=True)
+
     def test_rcv01_independent_manifest_candidates(self):
         sys.path[:0]=[str(Path(LAB)/"operations")]
         import runner_rcv01_manifest as lab

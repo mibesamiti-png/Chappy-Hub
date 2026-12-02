@@ -63,6 +63,12 @@ def unsigned_rcv01_review_source():
     def replace_once(value,old,new):
         if value.count(old)!=1:raise ValueError('RCV_DESKTOP_REVIEW_ANCHOR')
         return value.replace(old,new,1)
+    desktop=replace_once(desktop,'        self.report_cancel=threading.Event()',
+        '''        self.report_cancel=threading.Event()
+        try:
+            self.recovery_hold="rcv01_local_close_hold_review_v1" in self.o.store.read()
+        except Exception:
+            self.recovery_hold=True''')
     desktop=replace_once(desktop,'    def busy(self):\n        return (bool(self.probes)',
         '''    def attach_recovery_review(self,review,*,approved=False):
         # Caller must build a reviewed finite proposal from verified context.
@@ -83,9 +89,40 @@ def unsigned_rcv01_review_source():
             "RCV_DESKTOP_REVIEW_BUSY")
         return review.submit_fixture(self.o.scheduler,controller,approved=True,**fixture)
 
+    def close_disposition(self):
+        # Owner close is not clearance of an uncertain peer effect.
+        # Wait for local work, then persist a restart exclusion before exit.
+        if self.active() or self.probes or self.pending_setup is not None or (
+            self.setup_worker is not None and self.setup_worker.is_alive()) or (
+            self.report_worker is not None and self.report_worker.is_alive()) or any(
+            t.is_alive() for t in self.stop_threads):
+            return "WAIT"
+        with self.o.scheduler.lock:
+            if self.o.scheduler.jobs:return "WAIT"
+        review=getattr(self,"recovery_review",None)
+        if review is None or review.state=="CLOSED_REVIEW":return "READY"
+        if review.state!="HOLD_REVIEW":return "WAIT"
+        try:
+            key="rcv01_local_close_hold_review_v1"
+            def persist(state):
+                row=dict(schema=1,parent_use_sha256=review.parent,
+                    child=review.args["candidate"]["child"],state="HOLD_REVIEW",
+                    authority="NOT_ESTABLISHED",remote_stop="UNVERIFIED",
+                    automatic_retry=False)
+                if key in state:self.hlt.require(state[key]==row,"RCV_CLOSE_HOLD_CHANGED")
+                else:state[key]=row
+                return row
+            row=self.o.store.change(persist)
+            self.hlt.require(self.o.store.read().get(key)==row,"RCV_CLOSE_HOLD_READBACK")
+            self.recovery_hold=True
+            return "READY"
+        except Exception:
+            self.recovery_hold=True
+            return "BLOCKED"
+
     def busy(self):
         review=getattr(self,"recovery_review",None)
-        return ((review is not None and review.state!="CLOSED_REVIEW") or bool(self.probes)''')
+        return (self.recovery_hold or (review is not None and review.state!="CLOSED_REVIEW") or bool(self.probes)''')
     desktop=replace_once(desktop,'    def poll(self,*,force=False):\n        h=self.hlt;o=self.o',
         '''    def poll(self,*,force=False):
         review=getattr(self,"recovery_review",None)
@@ -97,6 +134,11 @@ def unsigned_rcv01_review_source():
             self.status='RCV-01 '+review.state+' / 検証候補・実行権限なし'
             if self.window is not None and self.window.winfo_exists():
                 if hasattr(self,'current_info'):self.current_info.set(self.status)
+            return self.status
+        if self.recovery_hold:
+            self.status="RCV-01 HOLD_REVIEW / 保存済み保留・再開と更新は禁止"
+            if self.window is not None and self.window.winfo_exists():
+                if hasattr(self,"current_info"):self.current_info.set(self.status)
             return self.status
         h=self.hlt;o=self.o''')
     desktop=replace_once(desktop,'    def stop_all(self):\n        # Local revocation',
@@ -115,5 +157,17 @@ def unsigned_rcv01_review_source():
     loader=V2_LOADER.replace(anchor,
         "('v2_provider','app.hlt_v2_provider'),('v2_rcv_manifest','app.hlt_v2_rcv_manifest'))")
     candidate=before+START+'HLT_SOURCES = '+json.dumps(sources,ensure_ascii=False,separators=(',',':'))+'\n'+loader+END+after
+    candidate=replace_once(candidate,'''        if self.hlt_link is not None and (self.hlt_link.active() or self.hlt_link.busy()):
+            self.hlt_link.shutdown()
+            self.root.after(150,self.close)
+            return''','''        if self.hlt_link is not None and (self.hlt_link.active() or self.hlt_link.busy()):
+            if not self.hlt_link.closing:self.hlt_link.shutdown()
+            disposition=self.hlt_link.close_disposition()
+            if disposition=="WAIT":
+                self.root.after(150,self.close)
+                return
+            if disposition!="READY":
+                messagebox.showerror("保存保留","安全保留の保存を確認できません。再実行・更新は行わず、保存状態を確認してください。",parent=self.root)
+                return''')
     compile(candidate,'<unsigned-rcv01-review>','exec')
     return candidate

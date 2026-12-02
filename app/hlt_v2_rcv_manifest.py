@@ -683,15 +683,18 @@ def compare_ready_host_fixture(report,intent,*,child_session,setup_consent,now):
 
 def execute_first_child_fixture(runtime,ledger,ledger_lock,evidence,candidate,*,
         parent_run_id,parent_ledger_rows,pairing,now,provider_name,model,
-        decision_sha256,request_body,fixture_send,day,fixture_approved=False,verify_history=False):
-    """First accounted request using the existing durable lifecycle.
+        decision_sha256,request_body,fixture_send,day,fixture_approved=False,verify_history=False,
+        current_proof=lambda:False):
+    """Accounted child request using the existing durable lifecycle.
 
     Disposable caller-owned fixture only; fixture_send is an artificial
     response adapter, never an installed provider route. Preserve parent
-    accounting and stop on ambiguity. No grant or subsequent reservation.
+    accounting and stop on ambiguity. No product grant; subsequent requests
+    require authenticated receipt and provider ledger reconciliation.
     """
     from app import hlt_v2_provider as provider
     need(fixture_approved is True,"RCV_CHILD_FIXTURE_APPROVAL")
+    need(callable(current_proof) and current_proof() is True,"RCV_CHILD_FRESH_PROOF")
     class CheckedReservations:
         def reserve(self,*,run_id,provider,model,decision_sha256,request_body,day,authorized):
             need(run_id==runtime.id,"RCV_CHILD_RUN_BINDING")
@@ -707,7 +710,7 @@ def execute_first_child_fixture(runtime,ledger,ledger_lock,evidence,candidate,*,
     return provider._execute_accounted_request(runtime,ledger,ledger_lock,
         provider=provider_name,model=model,decision_sha256=decision_sha256,
         request_body=request_body,authorized=lambda:fixture_approved is True
-            and candidate["issued"]<=now()<candidate["expires"],
+            and candidate["issued"]<=now()<candidate["expires"] and current_proof() is True,
         send=fixture_send,reservations=CheckedReservations(),day=day)
 
 def fixture_provider_body(state,parent,q):

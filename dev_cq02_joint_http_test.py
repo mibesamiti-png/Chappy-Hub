@@ -973,23 +973,52 @@ finally:
                             self.assertEqual(threading.get_ident(),owner_thread)
                             return original_get()
                         with patch.object(owner.token,"get",side_effect=owner_only_get):
-                            listener.start(approved=True)
+                            listener.start(approved=True,fresh_reconnect=True)
                             self.assertTrue(child_link.blocks_update())
                             self.assertTrue(owner.busy and owner.parquet_busy)
-                            self.assertEqual(listener.poll(),"ACTIVE")
+                            self.assertEqual(listener.poll(),"WAITING_FRESH_PROOF")
+                            from dataclasses import replace
+                            fresh_peer=replace(child_pair,port=listener.lifecycle._server.server_port)
+                            before_proof=journal.status(child_link.root,child["pairing_id"],child["session_id"],
+                                codec.PROFILE_SHA256,contract_sha256=child["contract_sha256"])
+                            premature=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
+                                pairing_id=child["pairing_id"],session_id=child["session_id"],
+                                request_id=secrets.token_hex(16),issued=103,op="tick",seq=1,
+                                body={"response":None})
+                            cc=control.ControlClient(hs,fresh_peer,transport=client.control_post,
+                                allowed=lambda:True,now=lambda:103)
                             try:
-                                yield listener.lifecycle._server.server_port
+                                with self.assertRaises(codec.CodecError):
+                                    raw=client.loopback_post(fresh_peer.port,codec.sign_request(premature,
+                                        fresh_peer.key,pairing_id=fresh_peer.pairing_id,
+                                        session_id=fresh_peer.session_id,now=103))
+                                    client.validate_response(raw,fresh_peer.key,premature)
+                                self.assertEqual(journal.status(child_link.root,child["pairing_id"],
+                                    child["session_id"],codec.PROFILE_SHA256,
+                                    contract_sha256=child["contract_sha256"]),before_proof)
+                                self.assertEqual(cc.reconnect(),child)
+                                self.assertEqual(listener.poll(),"ACTIVE")
+                                self.assertTrue(listener.data_attached)
+                                def current_proof():
+                                    try:
+                                        return cc.connection.read()==child and listener.data_attached
+                                    except (ValueError,OSError):
+                                        return False
+                                self.assertTrue(current_proof())
+                                yield fresh_peer.port,current_proof
                             finally:
+                                cc.connection.invalidate()
                                 listener.stop()
                                 self.assertTrue(child_link.blocks_update())
                                 listener.lifecycle._drain.join(timeout=15)
                                 self.assertEqual(listener.poll(),"DRAINED")
                         self.assertFalse(child_link.blocks_update())
                         self.assertFalse(owner.busy or owner.parquet_busy)
-                        print("RCV01_JOINT_RESERVED_LISTENER PASS owner auth sampling and exclusive drain",flush=True)
-                    with listening() as child_port:
+                        print("RCV01_JOINT_RESERVED_LISTENER PASS fresh mutual proof before data and accounting owner auth sampling exclusive drain",flush=True)
+                    with listening() as (child_port,current_proof):
                         replay=child_link.root.resolve()
                         def rpc(req,*,capture=False):
+                            self.assertTrue(current_proof())
                             raw=client.loopback_post(child_port,codec.sign_request(req,child_pair.key,
                                 pairing_id=child["pairing_id"],session_id=child["session_id"],now=103))
                             body=client.validate_response(raw,child_pair.key,req)
@@ -1101,11 +1130,21 @@ finally:
                                     self.assertEqual(raw,body_bytes)
                                     accounted_calls.append(raw)
                                     return artificial
+                                if seq==1:
+                                    before_refusal=account_store.read()
+                                    with self.assertRaisesRegex(provider.BudgetError,"RCV_CHILD_FRESH_PROOF"):
+                                        manifest.execute_first_child_fixture(child_runtime,child_ledger,child_ledger_lock,
+                                            e,auth,parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],pairing=child_pair,
+                                            now=lambda:103,provider_name=name,model=model_name,decision_sha256=q["request_sha256"],
+                                            request_body=body_bytes,fixture_send=fixture_send,day="2026-12-02",
+                                            fixture_approved=True,verify_history=True,current_proof=lambda:False)
+                                    self.assertEqual(account_store.read(),before_refusal)
+                                    self.assertEqual(accounted_calls,[])
                                 response=manifest.execute_first_child_fixture(child_runtime,child_ledger,child_ledger_lock,
                                     e,auth,parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],pairing=child_pair,
                                     now=lambda:103,provider_name=name,model=model_name,decision_sha256=q["request_sha256"],
                                     request_body=body_bytes,fixture_send=fixture_send,day="2026-12-02",
-                                    fixture_approved=True,verify_history=True)
+                                    fixture_approved=True,verify_history=True,current_proof=current_proof)
                                 parsed=provider.parse_model_output((gpt_text if name=="GPT" else ds_text)(response))
                                 # Reuse parent evidence and all authenticated
                                 # child question contexts for typed comparison.

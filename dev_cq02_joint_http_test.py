@@ -526,10 +526,14 @@ finally:
                     fresh.poll()
             self.assertEqual(snapshot(old.root),before)
 
+    def test_rcv01_stopped_parent_joint_preview(self):
+        self._joint_fixture("rcv_preview")
+
     def _joint_fixture(self,mode):
+        preview=mode=="rcv_preview"
         exact_boundary=mode=="exact"
         reported_boundary=mode=="reported"
-        reported=mode in ("reported","reported_normal","host_start")
+        reported=mode in ("reported","reported_normal","host_start","rcv_preview")
         threshold=100 if reported_boundary else 70 if exact_boundary else 30000
         policy=provider.REPORTED_POLICY if reported else provider.STRICT_POLICY
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
@@ -584,6 +588,9 @@ finally:
         def revoke():
             nonlocal allowed
             allowed=False
+            if preview:
+                from runner_rcv01_checkpoint_audit import _digest
+                record_io.once(f.root/cycles.REVOKED,{"session_sha256":_digest(f.session)})
             return True
         lifecycle=ListenerLifecycle(combined,0)
         self.assertFalse(lifecycle.blocks_update())
@@ -818,7 +825,14 @@ finally:
             j=link.journal
             self.assertEqual(rt.id,previous_run)
             self.assertEqual(j.next_seq(),2)
-            provider.submit_execution(link,rt,dj,scheduler,allowed=lambda:True,
+            def continue_at_checkpoint():
+                # Stop before the next operation, after the fixed receipt is
+                # durable on both peers. Do not fabricate or truncate journals.
+                if not preview:return True
+                ticks=j.snapshot()["ticks"]
+                return not any(t["result"] is not None and
+                    t["result"].get("stage")=="FIXED_COMPUTATION" for t in ticks)
+            provider.submit_execution(link,rt,dj,scheduler,allowed=continue_at_checkpoint,
                 decide=decide,capability_ready=lambda:True,consent=consent)
             until=time.monotonic()+60
             while time.monotonic()<until:
@@ -845,6 +859,55 @@ finally:
             with self.assertRaisesRegex(provider.BudgetError,"EXECUTION_AUTHORITY"):prepare()
             self.assertEqual(hs.read(),before_terminal)
             print("CQ02_CONSENT_START PASS durable_claim same_run_resume role_bound terminal_revocation",flush=True)
+            if preview:
+                from app import hlt_v2_rcv_manifest as manifest
+                import runner_rcv01_manifest as lab_manifest
+                from runner_rcv01_checkpoint_audit import audit_prefix,preview_child_baseline
+                before=hs.read();saved=before["runs"][rt.id]
+                lab_before=snapshot()
+                parent_args=dict(pairing_id=pair,session_id=sid,contract_sha256=contract)
+                audited=audit_prefix(f.root,f.s,describe=True,**parent_args)
+                self.assertFalse(audited["terminal"])
+                self.assertTrue(audited["revoked"] and audited["journal_stopped"])
+                self.assertEqual(f.computations,1)
+                common=provider.saved_common_prefix(before,saved)
+                self.assertEqual(common["common_prefix_sha256"],audited["common_prefix_sha256"])
+                local=manifest.local_budget_checkpoint(before,saved,ledger._rows()[1])
+                b=dict(local["budget"],reservations_limit=local["reservations_limit"],
+                       reservations_used=local["reservations_used"])
+                cp=audited["checkpoint"]
+                self.assertEqual(b["judgments_used"],cp["saved_decisions"])
+                # Kernel/storage and fresh-child identities are synthetic
+                # candidate inputs, not authenticated execution authority.
+                kw=dict(common=common,provider_lineage_sha256=local["provider_lineage_sha256"],
+                    kernel_sha256="4"*64,storage_binding_sha256=None,budget=b,schema=2)
+                e=manifest.checkpoint_evidence(cp,**kw)
+                self.assertEqual(codec.canonical(e),codec.canonical(lab_manifest.checkpoint_evidence(cp,**kw)))
+                child=dict(profile_sha256=codec.PROFILE_SHA256,pairing_id="c"*32,
+                    session_id="d"*32,contract_sha256="f"*64)
+                opts=dict(consent_sha256="5"*64,issued=102,expires=699,now=103,
+                    allowances=dict(mutations=2,judgments=1,tokens=100,reservations=1),
+                    consumed_parent_ids=frozenset())
+                auth=manifest.child_authorization(e,child,**opts)
+                self.assertEqual(codec.canonical(auth),codec.canonical(lab_manifest.child_authorization(e,child,**opts)))
+                sess=dict(f.session,session_id=child["session_id"],issued=102,expires=699)
+                result=preview_child_baseline(f.root,f.s,**parent_args,evidence=e,
+                    candidate=auth,child_session=sess,now=103)
+                self.assertEqual(result["next_step"]["stage"],"ANALYSIS")
+                self.assertTrue(result["fixed_result_reused"])
+                self.assertEqual(result["minimum_next_mutations"],2)
+                self.assertEqual(result["authority"],"NOT_ESTABLISHED")
+                short=manifest.child_authorization(e,child,**dict(opts,
+                    allowances=dict(opts["allowances"],mutations=1)))
+                with self.assertRaisesRegex(ValueError,"INSUFFICIENT_NEXT_TICKS"):
+                    preview_child_baseline(f.root,f.s,**parent_args,evidence=e,
+                        candidate=short,child_session=sess,now=103)
+                self.assertEqual(snapshot(),lab_before)
+                self.assertEqual(hs.read(),before)
+                self.assertEqual(f.computations,1)
+                self.assertEqual(len(provider_calls),cp["saved_decisions"])
+                print("RCV01_STOPPED_PARENT_PREVIEW PASS actual saved nonterminal prefix and quota fixed result reused no authority",flush=True)
+                return
             if exact_boundary or reported_boundary:
                 self.assertEqual(saved["state"],"needs_review")
                 self.assertEqual(saved["phase"],"response_received")

@@ -484,7 +484,7 @@ def fixture_accept_status(store,response,record,*,key,challenge,now):
 
 def reserve_first_child_fixture(store,evidence,candidate,*,parent_run_id,parent_ledger_rows,
         child_run_id,pairing,project,now,provider_name,model,decision_sha256,request_body,day,
-        fixture_approved=False):
+        fixture_approved=False,authorized=lambda:True):
     """Reuse existing reservation transaction with a verified cumulative gate.
 
     Disposable first-reservation candidate only. Does not dispatch or grant;
@@ -494,6 +494,8 @@ def reserve_first_child_fixture(store,evidence,candidate,*,parent_run_id,parent_
     """
     from app import hlt_v2_provider as provider,hlt_v2_contract as contract
     from types import SimpleNamespace
+    from dataclasses import asdict
+    from app.foundation_runtime import Budget
     need(fixture_approved is True,"RCV_CHILD_FIXTURE_APPROVAL")
     need(evidence["budget"]["policy"]==provider.REPORTED_POLICY
          and evidence["storage_binding_sha256"] is None,"RCV_CHILD_FIXTURE_SCOPE")
@@ -523,9 +525,9 @@ def reserve_first_child_fixture(store,evidence,candidate,*,parent_run_id,parent_
                     r.get("run_id")==child_run_id for r in state.get(provider.ROOT,{}).values()),
                     "RCV_CHILD_PRIOR_ATTEMPT_REVIEW")
                 a=candidate["allowances"]
-                need(run.get("budget")==dict(turns=a["mutations"],tools=a["mutations"],
+                need(run.get("budget")==asdict(Budget(turns=a["mutations"],tools=a["mutations"],
                     requests=a["reservations"],tokens=a["tokens"],
-                    seconds=candidate["expires"]-candidate["issued"]),
+                    seconds=candidate["expires"]-candidate["issued"])),
                     "RCV_CHILD_RUNTIME_CAP")
                 child_budget_gate(evidence,candidate,parent_proof=proof,state=state,
                     run=run,committed_judgments=0,now=now)
@@ -533,7 +535,7 @@ def reserve_first_child_fixture(store,evidence,candidate,*,parent_run_id,parent_
             return store.change(checked)
     return provider.ReportedReservations(CheckedStore(),approved_policy=provider.REPORTED_POLICY).reserve(
         run_id=child_run_id,provider=provider_name,model=model,decision_sha256=decision_sha256,
-        request_body=request_body,day=day,authorized=lambda:fixture_approved is True)
+        request_body=request_body,day=day,authorized=lambda:fixture_approved is True and authorized() is True)
 
 def compare_install_fixture(report,intent):
     """Compare Lab's append-only attempt/READY records, not a grant."""
@@ -666,3 +668,31 @@ def compare_ready_host_fixture(report,intent,*,child_session,setup_consent,now):
     expected["record_sha256"]=digest("RCV01-READY-HOST-ATTEMPT-FIXTURE-V1",expected)
     need(codec.canonical(actual)==codec.canonical(expected),"RCV_HOST_RECORD_MISMATCH")
     return dict(state="MATCH_HOST_ATTEMPT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False)
+
+def execute_first_child_fixture(runtime,ledger,ledger_lock,evidence,candidate,*,
+        parent_run_id,parent_ledger_rows,pairing,now,provider_name,model,
+        decision_sha256,request_body,fixture_send,day,fixture_approved=False):
+    """First accounted request using the existing durable lifecycle.
+
+    Disposable caller-owned fixture only; fixture_send is an artificial
+    response adapter, never an installed provider route. Preserve parent
+    accounting and stop on ambiguity. No grant or subsequent reservation.
+    """
+    from app import hlt_v2_provider as provider
+    need(fixture_approved is True,"RCV_CHILD_FIXTURE_APPROVAL")
+    class CheckedReservations:
+        def reserve(self,*,run_id,provider,model,decision_sha256,request_body,day,authorized):
+            need(run_id==runtime.id,"RCV_CHILD_RUN_BINDING")
+            return reserve_first_child_fixture(runtime.store,evidence,candidate,
+                parent_run_id=parent_run_id,parent_ledger_rows=parent_ledger_rows,
+                child_run_id=run_id,pairing=pairing,project=runtime.project,now=now(),
+                provider_name=provider,model=model,decision_sha256=decision_sha256,
+                request_body=request_body,day=day,fixture_approved=True,authorized=authorized)
+        def settle(self,rid,usage):
+            return provider.ReportedReservations(runtime.store,
+                approved_policy=provider.REPORTED_POLICY).settle(rid,usage)
+    return provider._execute_accounted_request(runtime,ledger,ledger_lock,
+        provider=provider_name,model=model,decision_sha256=decision_sha256,
+        request_body=request_body,authorized=lambda:fixture_approved is True
+            and candidate["issued"]<=now()<candidate["expires"],
+        send=fixture_send,reservations=CheckedReservations(),day=day)

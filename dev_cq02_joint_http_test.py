@@ -785,10 +785,12 @@ finally:
                         pin_sha256=pin["sha256"],
                         project_root_sha256=actual_binding["project_root_sha256"])
                     aa=auth["allowances"]
-                    child_run.update(phase="checkpoint",state="running",
-                        budget=dict(turns=aa["mutations"],tools=aa["mutations"],
-                            requests=aa["reservations"],tokens=aa["tokens"],
-                            seconds=auth["expires"]-auth["issued"]))
+                    from app.foundation_runtime import Budget,Runtime
+                    from dataclasses import asdict
+                    child_budget=Budget(turns=aa["mutations"],tools=aa["mutations"],
+                        requests=aa["reservations"],tokens=aa["tokens"],
+                        seconds=auth["expires"]-auth["issued"])
+                    child_run.update(phase="checkpoint",state="running",budget=asdict(child_budget))
                     reserve_store=Store(FileFixtureVault(base/"child-budget-fixture.json"))
                     reserve_store.change(lambda dst:dst.update(deepcopy(budget_state)))
                     reserve_args=dict(parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],
@@ -964,13 +966,27 @@ finally:
                         recovery.build_ready_host_fixture(child_link,replay_rt,approved=True,**consent_args)
                     @contextmanager
                     def listening():
-                        server=host.listener(0)
-                        worker=threading.Thread(target=server.serve_forever,daemon=True)
-                        worker.start()
-                        try:
-                            yield server.server_port
-                        finally:
-                            server.shutdown();server.server_close();worker.join(timeout=10)
+                        listener=recovery.ReadyListenerFixture(child_link,host)
+                        owner_thread=threading.get_ident()
+                        original_get=owner.token.get
+                        def owner_only_get():
+                            self.assertEqual(threading.get_ident(),owner_thread)
+                            return original_get()
+                        with patch.object(owner.token,"get",side_effect=owner_only_get):
+                            listener.start(approved=True)
+                            self.assertTrue(child_link.blocks_update())
+                            self.assertTrue(owner.busy and owner.parquet_busy)
+                            self.assertEqual(listener.poll(),"ACTIVE")
+                            try:
+                                yield listener.lifecycle._server.server_port
+                            finally:
+                                listener.stop()
+                                self.assertTrue(child_link.blocks_update())
+                                listener.lifecycle._drain.join(timeout=15)
+                                self.assertEqual(listener.poll(),"DRAINED")
+                        self.assertFalse(child_link.blocks_update())
+                        self.assertFalse(owner.busy or owner.parquet_busy)
+                        print("RCV01_JOINT_RESERVED_LISTENER PASS owner auth sampling and exclusive drain",flush=True)
                     with listening() as child_port:
                         replay=child_link.root.resolve()
                         def rpc(req):
@@ -996,6 +1012,17 @@ finally:
                             installed_limit,_,installed_rows=journal._inspect(db,pair2,sid2,codec.PROFILE_SHA256,sha2)
                         self.assertEqual(installed_limit,ceiling)
                         self.assertEqual(installed_rows,[])
+                        # Separate disposable Hub store and ledger for the first
+                        # real accounted lifecycle. No external provider calls.
+                        account_store=Store(FileFixtureVault(base/"child-accounted-runtime.json"))
+                        account_store.change(lambda dst:dst.update(deepcopy(child_hub_state)))
+                        child_runtime=Runtime(account_store,"hlt-v2:"+sid2,"fixture",child_budget,Control())
+                        child_runtime.data.update(hlt_v2_memory_binding=deepcopy(child_run["hlt_v2_memory_binding"]),
+                            provider_budget_policy=budget["policy"],state="running")
+                        child_runtime.save()
+                        child_ledger=Ledger(FileFixtureVault(base/"child-accounted-ledger.json"))
+                        child_ledger_lock=threading.RLock()
+                        accounted_calls=[];first_accounted_answer=None
                         answer=None;projected=initial;judgments=0
                         for seq in range(1,ceiling+1):
                             request=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
@@ -1038,6 +1065,38 @@ finally:
                                 self.assertLess(judgments,judgment_cap)
                                 answer=f.answer(actual);judgments+=1
                                 q=actual["request"]
+                                if seq==1:
+                                    from app.siwc_protocol import text_request
+                                    from app.siwc_transport import answer_text
+                                    template=legacy.trading_lab_template(q)
+                                    prompt=provider.prepare_prompt(q,template,typed_analysis=True)
+                                    body=text_request("fixture-gpt",[dict(role="user",content=prompt)],[dict(slug="fixture-gpt")])
+                                    body_bytes=json.dumps(body,ensure_ascii=False).encode("utf-8")
+                                    model=dict(answer["payload"],numeric_claims=claims)
+                                    artificial=dict(status="completed",output=[dict(type="message",role="assistant",
+                                        content=[dict(type="output_text",text=json.dumps(model,ensure_ascii=False))])],
+                                        usage=dict(input_tokens=10,output_tokens=15))
+                                    def fixture_send(raw):
+                                        self.assertEqual(raw,body_bytes)
+                                        accounted_calls.append(raw)
+                                        return artificial
+                                    response=manifest.execute_first_child_fixture(child_runtime,child_ledger,child_ledger_lock,
+                                        e,auth,parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],pairing=child_pair,
+                                        now=lambda:103,provider_name="GPT",model="fixture-gpt",decision_sha256=q["request_sha256"],
+                                        request_body=body_bytes,fixture_send=fixture_send,day="2026-12-02",fixture_approved=True)
+                                    parsed=provider.parse_model_output(answer_text(response))
+                                    answer["payload"]=provider.assemble_payload(parsed,template,q,typed_analysis=True,
+                                        receipt_verifier=lambda _q,cs:manifest.inherited_first_analysis_fixture(
+                                            claims=cs,**analysis_args)["review"])
+                                    first_accounted_answer=deepcopy(answer)
+                                    accounted=account_store.read()
+                                    ar=accounted["runs"][child_runtime.id]
+                                    self.assertEqual((ar["requests"],ar["input_tokens"],ar["output_tokens"],ar["usage_missing"]),(1,10,15,0))
+                                    rr=accounted[provider.ROOT][ar["strict_reservation_id"]]
+                                    self.assertEqual((rr["state"],rr["recovery"]["phase"]),("SETTLED","LEDGER_RECORDED"))
+                                    self.assertEqual(child_ledger._rows()[1][rr["ledger_id"]]["state"],"reported")
+                                    self.assertEqual(accounted["runs"][rid],child_hub_state["runs"][rid])
+                                    self.assertEqual(len(accounted_calls),1)
                                 if q["cycle"]==2 and q["stage"]=="PLAN":
                                     prior=q["context"]["previous"]["response"]
                                     for dest,src in (("question","next_question"),("method","next_method"),
@@ -1047,6 +1106,9 @@ finally:
                                 answer=None
                                 if seq==2:
                                     self.assertEqual((actual["state"],actual["stage"]),("SAVED","ANALYSIS"))
+                                    self.assertEqual(request["body"]["response"],first_accounted_answer)
+                                    self.assertEqual(len(accounted_calls),1)
+                                    print("RCV01_FIRST_CHILD_ACCOUNTED_RECEIPT PASS existing reservation settlement ledger and authenticated saved answer",flush=True)
                                 if actual["state"] in ("COMPLETE","STOPPED"):
                                     self.assertTrue(full)
                                     self.assertEqual(seq,ceiling)

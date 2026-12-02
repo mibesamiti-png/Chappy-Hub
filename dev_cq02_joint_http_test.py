@@ -1085,6 +1085,14 @@ finally:
                                     return publish_process(directory,raw,"publish_activation_proposal_file")
                                 dispatch_args=dict(owner_consent=owner_consent,pairing=child_pair,
                                     now=lambda:103,approved=True)
+                                # Exercise actual live setup-only listener drain
+                                # before the single owner confirmation. The
+                                # earlier drained setup was for historical preview.
+                                child_link.lifecycle=None
+                                child_link.start(approved=True)
+                                live_setup=control.ControlClient(hs,child_pair,transport=client.control_post,
+                                    allowed=lambda:True,now=lambda:103)
+                                self.assertEqual(live_setup.reconnect(),child)
                                 proposal=manifest.dispatch_proposal_review(dispatch_store,base,command_args,
                                     publish=subprocess_propose,**dispatch_args)
                                 self.assertEqual(proposal["state"],"PUBLISHED_REVIEW")
@@ -1106,8 +1114,24 @@ finally:
                                     child_link.poll()
                                     return True
                                 owner.hlt_recovery_review_confirm=confirm
-                                child_link.poll();child_link.poll()
-                                self.assertEqual(len(confirmations),1)
+                                try:
+                                    child_link.poll()
+                                    self.assertTrue(child_link.reserved)
+                                    self.assertEqual(confirmations,[])
+                                    self.assertFalse(er._local_approval_path(base).exists())
+                                    child_link.lifecycle._drain.join(timeout=15)
+                                    child_link.poll()
+                                    self.assertFalse(child_link.blocks_update())
+                                    self.assertFalse(owner.busy or owner.parquet_busy)
+                                    self.assertEqual(confirmations,[])
+                                    child_link.poll();child_link.poll()
+                                    self.assertEqual(len(confirmations),1)
+                                finally:
+                                    if child_link.reserved:
+                                        child_link.shutdown()
+                                        child_link.lifecycle._drain.join(timeout=15)
+                                        child_link.poll()
+                                print("RCV01_JOINT_ACTIVE_SETUP_DRAIN PASS real listener drain before single owner confirmation",flush=True)
                                 local_approval=er._read_local_approval(child_link,e,auth,child_session)
                                 self.assertEqual(local_approval["context"]["prior_parent"],local)
                                 self.assertEqual(local_approval["hub_consent"],owner_consent)
@@ -1480,11 +1504,15 @@ finally:
                         closure_path=base/manifest.RECOVERY_CLOSURE_REVIEW
                         closure_bytes=closure_path.read_bytes()
                         self.assertEqual(codec.decode(closure_bytes),child_link.recovery_review.closure)
-                        # The independently projected pre-stop snapshot already
-                        # contains the terminal record; signed STOP adds revocation.
+                        # Lab audit hashes reconstructed logical history,
+                        # excluding revocation. Verify revocation separately.
                         expected_records=dict(projected)
-                        expected_records[cycles.REVOKED]=codec.canonical(dict(session_sha256=hashlib.sha256(
-                            json.dumps(child_session,sort_keys=True,ensure_ascii=True,allow_nan=False,
+                        self.assertNotIn(cycles.REVOKED,expected_records)
+                        self.assertEqual(replay_io.snapshot(),dict(expected_records,**{
+                            cycles.REVOKED:replay_io.snapshot()[cycles.REVOKED]}))
+                        self.assertEqual(recovery_wire.decode(replay_io.snapshot()[cycles.REVOKED]),
+                            dict(session_sha256=hashlib.sha256(json.dumps(child_session,
+                                sort_keys=True,ensure_ascii=True,allow_nan=False,
                                 separators=(",",":")).encode()).hexdigest()))
                         expected_snapshot=hashlib.sha256(codec.canonical({name:hashlib.sha256(raw).hexdigest()
                             for name,raw in expected_records.items()})).hexdigest()

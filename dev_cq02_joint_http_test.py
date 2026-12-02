@@ -275,6 +275,12 @@ finally:
         self._joint_fixture("host_start")
 
     def test_fresh_trial_after_cancellation_actual_desktop_binding(self):
+        self._desktop_trial(False)
+
+    def test_rcv01_protected_closed_parent_preview(self):
+        self._desktop_trial(True)
+
+    def _desktop_trial(self,preview):
         import socket
         from types import SimpleNamespace as NS
         sys.path[:0]=[str(Path(LAB)/"operations"),str(Path(LAB)/"tests")]
@@ -387,7 +393,12 @@ finally:
                         self.assertEqual(net.return_value.open.call_count,1)
                         provider_calls.append(role["provider"])
                         return assembled
-                kwargs=dict(allowed=lambda:True,roles=roles,provider_identity=identity,
+                def allowed():
+                    if not preview:return True
+                    saved=hs.read().get(client.NAMESPACE,{}).get(p.session_id,{})
+                    return not any(t["result"] is not None and t["result"].get("stage")=="FIXED_COMPUTATION"
+                        for t in saved.get("ticks",[]))
+                kwargs=dict(allowed=allowed,roles=roles,provider_identity=identity,
                     current_identity=lambda:identity,catalog=[{"slug":"fixture-gpt"}],
                     session_for=lambda:session,deepseek_client=ds,capability_ready=lambda:True,
                     now=lambda:101)
@@ -406,6 +417,70 @@ finally:
                         time.sleep(.02)
                     else:self.fail("fresh recovery host did not finish")
                 state=hs.read();saved=state["runs"][rid]
+                if preview:
+                    from app import hlt_v2_rcv_manifest as manifest
+                    import runner_rcv01_manifest as lab_manifest
+                    import runner_rcv01_checkpoint_audit as recovery
+                    import runner_hlt_v2_validators as validators
+                    self.assertEqual(state[provider.EXECUTION_STOPS][p.session_id]["state"],"STOPPED")
+                    self.assertTrue(state[provider.EXECUTION_CONSENTS][p.session_id]["revoked"])
+                    self.assertTrue((fresh.root/cycles.REVOKED).exists())
+                    self.assertEqual(f.computations,1)
+                    self.assertFalse((fresh.root/desktop.SETUP_STOP).exists())
+                    rt=validators.bind_runtime(f.s)
+                    with self.assertRaises((ValueError,OSError)):
+                        recovery.closed_parent_checkpoint(fresh,rt)
+                    fresh.shutdown()
+                    fresh.lifecycle._drain.join(timeout=15)
+                    fresh.poll()
+                    self.assertFalse(fresh.blocks_update())
+                    closed_before=snapshot(fresh.root)
+                    self.assertEqual(recovery.finalize_remote_setup_stop(fresh,rt,approved=True),"CLOSED")
+                    closed_after=snapshot(fresh.root)
+                    self.assertEqual(set(closed_after)-set(closed_before),{desktop.SETUP_STOP})
+                    self.assertEqual(closed_before,{k:closed_after[k] for k in closed_before})
+                    with owner.runner_execution_lock:
+                        with self.assertRaisesRegex(ValueError,"RCV_PARENT_BUSY"):
+                            recovery.closed_parent_checkpoint(fresh,rt)
+                    local=recovery.closed_parent_checkpoint(fresh,rt)
+                    self.assertEqual(local["state"],"CLOSED_PARENT_LOCAL_ONLY")
+                    self.assertEqual(local["authority"],"NOT_ESTABLISHED")
+                    self.assertEqual(local["storage_live_verification"],"NOT_BOUND")
+                    common=provider.saved_common_prefix(state,saved)
+                    cp=local["checkpoint"]
+                    self.assertEqual(common["common_prefix_sha256"],cp["common_prefix_sha256"])
+                    quota=manifest.local_budget_checkpoint(state,saved,ledger._rows()[1])
+                    budget=dict(quota["budget"],reservations_limit=quota["reservations_limit"],
+                        reservations_used=quota["reservations_used"])
+                    self.assertEqual(budget["judgments_used"],cp["saved_decisions"])
+                    self.assertEqual(budget["expires"],local["lab_expires"])
+                    self.assertEqual(len(provider_calls),cp["saved_decisions"])
+                    # No actual child allocation or consent: these are fixture identities.
+                    kw=dict(common=common,provider_lineage_sha256=quota["provider_lineage_sha256"],
+                        kernel_sha256="4"*64,storage_binding_sha256=local["storage_binding_sha256"],
+                        budget=budget,schema=2)
+                    e=manifest.checkpoint_evidence(cp,**kw)
+                    self.assertEqual(codec.canonical(e),codec.canonical(lab_manifest.checkpoint_evidence(cp,**kw)))
+                    child=dict(profile_sha256=codec.PROFILE_SHA256,pairing_id="c"*32,
+                        session_id="d"*32,contract_sha256="f"*64)
+                    opts=dict(consent_sha256="5"*64,issued=102,expires=699,now=103,
+                        allowances=dict(mutations=2,judgments=1,tokens=100,reservations=1),
+                        consumed_parent_ids=frozenset())
+                    auth=manifest.child_authorization(e,child,**opts)
+                    child_session=dict(fresh.session,session_id=child["session_id"],issued=102,expires=699)
+                    result=recovery.preview_child_baseline(fresh.root,rt,pairing_id=p.pairing_id,
+                        session_id=p.session_id,contract_sha256=out["contract_sha256"],
+                        evidence=e,candidate=auth,child_session=child_session,now=103)
+                    self.assertEqual(result["next_step"]["stage"],"ANALYSIS")
+                    self.assertEqual(result["minimum_next_mutations"],2)
+                    self.assertTrue(result["fixed_result_reused"])
+                    self.assertEqual(result["authority"],"NOT_ESTABLISHED")
+                    self.assertEqual(snapshot(fresh.root),closed_after)
+                    self.assertEqual(snapshot(old.root),before)
+                    self.assertEqual(hs.read(),state)
+                    self.assertEqual(f.computations,1)
+                    print("RCV01_PROTECTED_PARENT_PREVIEW PASS closed desktop binding independent accounting fixed result preserved",flush=True)
+                    return
                 self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)
                 self.assertEqual((saved["turns"],saved["tools"],saved["requests"]),(18,18,8))
                 self.assertEqual((saved["input_tokens"],saved["output_tokens"],saved["usage_missing"]),(80,120,0))

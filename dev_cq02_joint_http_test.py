@@ -69,6 +69,53 @@ class JointHTTP(unittest.TestCase):
             exhausted=candidate_codec.checkpoint_evidence(cp,**dict(kwargs,budget=dict(
                 budget,tokens_used=30001)))
             self.assertEqual(exhausted["remaining"]["tokens"],0)
+        # Explicit v2, with unchanged v1 evidence/authorization bytes and
+        # stable parent consumption identity across schema versions.
+        v1_before=codec.canonical(e),codec.canonical(a)
+        b2=dict(budget,reservations_limit=11,reservations_used=4)
+        e2=hub.checkpoint_evidence(cp,**dict(kwargs,budget=b2,schema=2))
+        p2=lab.checkpoint_evidence(cp,**dict(kwargs,budget=b2,schema=2))
+        self.assertEqual(codec.canonical(e2),codec.canonical(p2))
+        self.assertEqual(e2["parent_use_sha256"],e["parent_use_sha256"])
+        self.assertEqual(e2["remaining"]["reservations"],7)
+        args2=dict(args,allowances=dict(args["allowances"],reservations=6))
+        a2=hub.child_authorization(e2,child,**args2)
+        self.assertEqual(codec.canonical(a2),codec.canonical(lab.child_authorization(p2,child,**args2)))
+        self.assertNotEqual(a2["checkpoint_evidence_sha256"],a["checkpoint_evidence_sha256"])
+        self.assertEqual((codec.canonical(hub.checkpoint_evidence(cp,**kwargs)),
+                          codec.canonical(hub.child_authorization(e,child,**args))),v1_before)
+        for candidate_codec,error in ((hub,provider.BudgetError),(lab,ValueError)):
+            for bad in (dict(b2,reservations_limit=10),dict(b2,reservations_used=5),
+                        dict(b2,reservations_used=True),dict(b2,unknown_liability=True),
+                        dict(b2,judgments_used=5,reservations_used=5)):
+                with self.assertRaises(error):
+                    candidate_codec.checkpoint_evidence(cp,**dict(kwargs,budget=bad,schema=2))
+            with self.assertRaises(error):
+                candidate_codec.checkpoint_evidence(cp,**dict(kwargs,budget=b2))
+            with self.assertRaises(error):
+                candidate_codec.child_authorization(dict(e2,schema=1),child,**args2)
+            with self.assertRaises(error):
+                candidate_codec.child_authorization(e2,child,**args)
+            with self.assertRaisesRegex(error,"RESERVATION_ALLOWANCE"):
+                candidate_codec.child_authorization(e2,child,**dict(args2,
+                    allowances=dict(args2["allowances"],reservations=7)))
+            for ev,opts in ((e,args),(e2,args2)):
+                with self.assertRaisesRegex(error,"PARENT_CONSUMED"):
+                    candidate_codec.child_authorization(ev,dict(child,session_id="9"*32),
+                        **dict(opts,consumed_parent_ids=frozenset({e["parent_use_sha256"]})))
+        # Compare the actual persistent HOLD records, not just candidates.
+        for ev,opts in ((e,args),(e2,args2)):
+            with tempfile.TemporaryDirectory() as tmp:
+                store=Store(FileFixtureVault(Path(tmp)/"vclaim.json"))
+                claim_opts={k:v for k,v in opts.items() if k!="consumed_parent_ids"}
+                record=hub.fixture_claim(store,ev,child,**claim_opts)
+                peer_record=lab.fixture_claim_record({},ev,child,**claim_opts)
+                self.assertEqual({k:v for k,v in record.items() if k!="authority"},peer_record)
+                other,other_opts=(e2,args2) if ev["schema"]==1 else (e,args)
+                with self.assertRaisesRegex(provider.BudgetError,"PARENT_CONSUMED"):
+                    hub.fixture_claim(store,other,child,
+                        **{k:v for k,v in other_opts.items() if k!="consumed_parent_ids"})
+        print("RCV01_MANIFEST_V2 PASS independent bytes reservation limits cross-version HOLD no downgrade",flush=True)
         from concurrent.futures import ThreadPoolExecutor
         claim_args={k:v for k,v in args.items() if k!="consumed_parent_ids"}
         with tempfile.TemporaryDirectory() as tmp:

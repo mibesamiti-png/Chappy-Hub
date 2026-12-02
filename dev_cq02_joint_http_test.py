@@ -188,6 +188,37 @@ class JointHTTP(unittest.TestCase):
                 hub.fixture_verify_and_hold(reopened,e2,a2,**accept)
             self.assertEqual(reopened.read(),saved)
         print("RCV01_ATOMIC_PROOF_HOLD PASS distinct finite challenges verify both consume and HOLD same transaction no authority",flush=True)
+        # Pre-send gate over the existing reservation schema, independently
+        # reconciled parent evidence and candidate-local allowance. No send.
+        b=e2["budget"]
+        parent_proof=dict(provider_lineage_sha256=e2["provider_lineage_sha256"],
+            budget={k:v for k,v in b.items() if k not in ("reservations_limit","reservations_used")},
+            reservations_limit=b["reservations_limit"],reservations_used=b["reservations_used"])
+        run=dict(id="a"*32,hlt_v2_memory_binding=dict(journal=a2["child"]),
+            provider_budget_policy=b["policy"],requests=0,input_tokens=0,output_tokens=0,usage_missing=0)
+        state=dict(runs={run["id"]:run},**{provider.ROOT:{}})
+        kw=dict(parent_proof=parent_proof,state=state,run=run,committed_judgments=0,now=201)
+        if b["policy"]=="STRICT_PRE_SEND_TOTAL":
+            kw["requested_token_bound"]=1
+        result=hub.child_budget_gate(e2,a2,**kw)
+        self.assertEqual(result["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(result["cumulative_tokens"],b["tokens_used"])
+        self.assertEqual(result["remaining_reservations"],a2["allowances"]["reservations"])
+        import copy
+        for status in ("PENDING","UNKNOWN","BOUND_VIOLATION"):
+            bad=copy.deepcopy(state);bad[provider.ROOT]["x"]=dict(state=status)
+            with self.assertRaisesRegex(provider.BudgetError,"RCV_CHILD_UNKNOWN_OR_BUSY"):
+                hub.child_budget_gate(e2,a2,**dict(kw,state=bad))
+        bad=copy.deepcopy(state)
+        bad["runs"][run["id"]]["requests"]=1
+        with self.assertRaisesRegex(provider.BudgetError,"RCV_CHILD_ACCOUNTING_MISMATCH"):
+            hub.child_budget_gate(e2,a2,**dict(kw,state=bad,run=bad["runs"][run["id"]]))
+        with self.assertRaisesRegex(provider.BudgetError,"RCV_CHILD_PARENT_ACCOUNTING"):
+            hub.child_budget_gate(e2,a2,**dict(kw,parent_proof=dict(parent_proof,reservations_used=0)))
+        with self.assertRaises(provider.BudgetError):
+            hub.child_budget_gate(e2,a2,**dict(kw,now=a2["expires"]))
+        print("RCV01_CHILD_BUDGET_GATE PASS parent lineage child reservation uncertainty cumulative caps no authority",flush=True)
+
 
 
 

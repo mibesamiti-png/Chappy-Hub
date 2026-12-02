@@ -316,3 +316,71 @@ def fixture_verify_and_hold(store,evidence,candidate,*,key,hub_proof,lab_proof,n
             {k:v for k,v in row.items() if k!="record_sha256"})
         return hold
     return store.change(tx)
+
+def child_budget_gate(evidence,candidate,*,parent_proof,state,run,committed_judgments,
+                      now,requested_token_bound=None):
+    """Candidate pre-send accounting check, not authorization or dispatch.
+
+    Caller must hold the existing Store transaction lock and independently
+    reverify durable activation, protected peer binding and parent proof.
+    Use actual persisted child reservations, never reset the parent counters.
+    This deliberately does not attach to the installed execution route.
+    """
+    from app import hlt_v2_provider as provider
+    need(type(evidence) is dict and evidence.get("schema")==2
+         and type(candidate) is dict and candidate.get("schema")==2,
+         "RCV_CHILD_BUDGET_SCHEMA")
+    expected=child_authorization(evidence,candidate["child"],
+        consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+        expires=candidate["expires"],allowances=candidate["allowances"],now=now,
+        consumed_parent_ids=frozenset())
+    need(codec.canonical(expected)==codec.canonical(candidate),"RCV_CHILD_BUDGET_CANDIDATE")
+    b=evidence["budget"];a=candidate["allowances"]
+    need(type(parent_proof) is dict
+         and parent_proof.get("provider_lineage_sha256")==evidence["provider_lineage_sha256"]
+         and codec.canonical(dict(parent_proof.get("budget",{}),
+             reservations_limit=parent_proof.get("reservations_limit"),
+             reservations_used=parent_proof.get("reservations_used")))==codec.canonical(b),
+         "RCV_CHILD_PARENT_ACCOUNTING")
+    need(type(run) is dict and _hex(run.get("id"),32)
+         and state.get("runs",{}).get(run["id"])==run
+         and type(run.get("hlt_v2_memory_binding")) is dict
+         and run["hlt_v2_memory_binding"].get("journal")==candidate["child"]
+         and run.get("provider_budget_policy",b["policy"])==b["policy"],
+         "RCV_CHILD_RUN_BINDING")
+    rows=state.get(provider.ROOT,{})
+    need(type(rows) is dict and all(type(r) is dict for r in rows.values()),
+         "RCV_CHILD_RESERVATIONS")
+    need(not any(r.get("state") in ("PENDING","UNKNOWN","BOUND_VIOLATION")
+                 for r in rows.values()),"RCV_CHILD_UNKNOWN_OR_BUSY")
+    own=[r for r in rows.values() if r.get("run_id")==run["id"]]
+    need(all(r.get("state")=="SETTLED" and r.get("budget_policy",provider.STRICT_POLICY)==b["policy"]
+         and _hex(r.get("decision_sha256")) and _hex(r.get("request_sha256"))
+         and number(r.get("actual_input"),0,2**63-1)
+         and number(r.get("actual_output"),0,2**63-1) for r in own),
+         "RCV_CHILD_SETTLEMENT")
+    n=len(own);i=sum(r["actual_input"] for r in own);o=sum(r["actual_output"] for r in own)
+    need(len({r["decision_sha256"] for r in own})==n
+         and number(committed_judgments,0,a["judgments"]) and committed_judgments==n
+         and all(type(run.get(k)) is int and run[k]==v for k,v in
+            (("requests",n),("input_tokens",i),("output_tokens",o),("usage_missing",0))),
+         "RCV_CHILD_ACCOUNTING_MISMATCH")
+    need(n<a["reservations"] and n<a["judgments"]
+         and b["reservations_used"]+n<b["reservations_limit"]
+         and b["judgments_used"]+n<b["judgments_limit"],"RCV_CHILD_REQUEST_CAP")
+    used=i+o
+    if b["policy"]=="STRICT_PRE_SEND_TOTAL":
+        need(number(requested_token_bound,1,2**63-1)
+             and used+requested_token_bound<=a["tokens"]
+             and b["tokens_used"]+used+requested_token_bound<=b["tokens_limit"],
+             "RCV_CHILD_TOKEN_CAP")
+    else:
+        need(requested_token_bound is None and used<a["tokens"]
+             and b["tokens_used"]+used<b["tokens_limit"],"RCV_CHILD_TOKEN_CAP")
+    return dict(state="LOCAL_BUDGET_CHECK_ONLY",authority="NOT_ESTABLISHED",
+        cumulative_reservations=b["reservations_used"]+n,
+        cumulative_judgments=b["judgments_used"]+n,
+        cumulative_tokens=b["tokens_used"]+used,
+        remaining_reservations=min(a["reservations"]-n,b["reservations_limit"]-b["reservations_used"]-n),
+        remaining_judgments=min(a["judgments"]-n,b["judgments_limit"]-b["judgments_used"]-n),
+        remaining_tokens=min(a["tokens"]-used,b["tokens_limit"]-b["tokens_used"]-used))

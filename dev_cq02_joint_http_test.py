@@ -149,6 +149,46 @@ class JointHTTP(unittest.TestCase):
                     with self.assertRaises(error):
                         peer.verify_fixture_child_proof(proof,ev,a2,**dict(opts,**changed))
         print("RCV01_MUTUAL_PROOF_MATCH PASS independent HUB and LAB canonical MAC bytes cross verification",flush=True)
+        # Fresh random challenges are durably bound to one candidate. Both
+        # proofs must pass before the same Store transaction records HOLD.
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"atomic-proof.json"
+            store=Store(FileFixtureVault(path))
+            issued=hub.fixture_issue_challenges(store,e2,a2,now=201)
+            self.assertNotEqual(issued["hub_challenge"],issued["lab_challenge"])
+            self.assertEqual(issued["expires"],261)
+            before=store.read()
+            with self.assertRaisesRegex(provider.BudgetError,"ALREADY_ISSUED"):
+                hub.fixture_issue_challenges(store,e2,a2,now=202)
+            self.assertEqual(store.read(),before)
+            hp=hub.fixture_child_proof(e2,a2,**dict(proof_args,
+                role="HUB",challenge=issued["hub_challenge"]))
+            lp=lab.fixture_child_proof(p2,a2,**dict(proof_args,
+                role="LAB",challenge=issued["lab_challenge"]))
+            accept=dict(key=proof_args["key"],hub_proof=hp,lab_proof=lp,now=202)
+            for changes in (dict(lab_proof=hp),dict(key=b"x"*32),dict(now=261)):
+                with self.assertRaises(provider.BudgetError):
+                    hub.fixture_verify_and_hold(store,e2,a2,**dict(accept,**changes))
+                self.assertEqual(store.read(),before)
+            # Inject failure after transaction action but before save.
+            class BeforeSaveFailure:
+                def change(self,action):
+                    data=store.read()
+                    action(data)
+                    raise OSError("fixture before save")
+            with self.assertRaises(OSError):
+                hub.fixture_verify_and_hold(BeforeSaveFailure(),e2,a2,**accept)
+            self.assertEqual(store.read(),before)
+            hold=hub.fixture_verify_and_hold(store,e2,a2,**accept)
+            self.assertEqual(hold["authority"],"NOT_ESTABLISHED")
+            reopened=Store(FileFixtureVault(path));saved=reopened.read()
+            self.assertEqual(saved[hub.FIXTURE_CHALLENGES][e2["parent_use_sha256"]]["state"],"CONSUMED")
+            self.assertEqual(len(saved[hub.FIXTURE_CLAIMS]),1)
+            with self.assertRaisesRegex(provider.BudgetError,"CHALLENGE_UNAVAILABLE"):
+                hub.fixture_verify_and_hold(reopened,e2,a2,**accept)
+            self.assertEqual(reopened.read(),saved)
+        print("RCV01_ATOMIC_PROOF_HOLD PASS distinct finite challenges verify both consume and HOLD same transaction no authority",flush=True)
+
 
 
         from concurrent.futures import ThreadPoolExecutor

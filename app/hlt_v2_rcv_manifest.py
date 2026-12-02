@@ -240,3 +240,79 @@ def verify_fixture_child_proof(proof,evidence,candidate,*,key,role,challenge,now
          and hmac.compare_digest(proof["mac"],expected["mac"]),"RCV_PROOF_MISMATCH")
     return dict(state="PROOF_MATCH_FIXTURE_ONLY",authority="NOT_ESTABLISHED",
                 automatic_retry=False)
+
+# Disposable transaction fixture only. The released Store lock is process
+# local; never use these rows as production claims or as a live grant.
+FIXTURE_CHALLENGES="rcv01_fixture_challenges_v1"
+
+def _challenge_rows(state):
+    rows=state.setdefault(FIXTURE_CHALLENGES,{})
+    need(type(rows) is dict and len(rows)<=40,"RCV_CHALLENGE_REGISTRY")
+    for parent,row in rows.items():
+        need(_hex(parent) and exact(row,("schema","parent_use_sha256","candidate_sha256",
+            "hub_challenge","lab_challenge","issued","expires","state","record_sha256"))
+            and type(row["schema"]) is int and row["schema"]==1
+            and row["parent_use_sha256"]==parent and _hex(row["candidate_sha256"])
+            and all(_hex(row[k],32) and row[k]!="0"*32 for k in ("hub_challenge","lab_challenge"))
+            and row["hub_challenge"]!=row["lab_challenge"]
+            and number(row["issued"],1,2**63-1)
+            and number(row["expires"],row["issued"]+1,min(row["issued"]+60,2**63-1))
+            and row["state"] in ("ISSUED","CONSUMED")
+            and row["record_sha256"]==digest("RCV01-FIXTURE-CHALLENGE-V1",
+                {k:v for k,v in row.items() if k!="record_sha256"}),
+            "RCV_CHALLENGE_REGISTRY")
+    return rows
+
+def fixture_issue_challenges(store,evidence,candidate,*,now):
+    """Issue one finite pair of distinct challenges, without renewal or effects."""
+    import secrets
+    hub_challenge=secrets.token_hex(16);lab_challenge=secrets.token_hex(16)
+    def tx(state):
+        rows=_challenge_rows(state)
+        claims=state.get(FIXTURE_CLAIMS,{})
+        need(type(claims) is dict,"RCV_FIXTURE_CLAIMS")
+        body=_fixture_proof_body(evidence,candidate,role="HUB",challenge=hub_challenge,
+            now=now,consumed_parent_ids=frozenset(claims))
+        parent=body["parent_use_sha256"]
+        need(parent not in rows and len(rows)<40,"RCV_CHALLENGE_ALREADY_ISSUED")
+        need(hub_challenge!=lab_challenge and _hex(lab_challenge,32)
+            and lab_challenge!="0"*32,"RCV_PROOF_CHALLENGE")
+        row=dict(schema=1,parent_use_sha256=parent,candidate_sha256=body["candidate_sha256"],
+            hub_challenge=hub_challenge,lab_challenge=lab_challenge,issued=now,
+            expires=min(candidate["expires"],now+60),state="ISSUED")
+        row["record_sha256"]=digest("RCV01-FIXTURE-CHALLENGE-V1",row)
+        rows[parent]=row
+        return dict(row,authority="NOT_ESTABLISHED")
+    return store.change(tx)
+
+def fixture_verify_and_hold(store,evidence,candidate,*,key,hub_proof,lab_proof,now):
+    """Atomically consume challenges and create HOLD, not execution authority.
+
+    The existing single-use fixture claim validator is reused inside the
+    same transaction. No nested durable save, no network, no import.
+    """
+    class TransactionView:
+        def __init__(self,state):self.state=state
+        def change(self,action):return action(self.state)
+    def tx(state):
+        rows=_challenge_rows(state)
+        claims=state.get(FIXTURE_CLAIMS,{})
+        need(type(claims) is dict,"RCV_FIXTURE_CLAIMS")
+        parent=evidence.get("parent_use_sha256")
+        need(_hex(parent) and parent in rows,"RCV_CHALLENGE_MISSING")
+        row=rows[parent]
+        need(row["state"]=="ISSUED" and number(now,row["issued"],row["expires"]-1),
+            "RCV_CHALLENGE_UNAVAILABLE")
+        need(row["candidate_sha256"]==digest("RCV01-CHILD-AUTHORIZATION-V2",candidate),
+            "RCV_CHALLENGE_CANDIDATE")
+        for role,proof,k in (("HUB",hub_proof,"hub_challenge"),("LAB",lab_proof,"lab_challenge")):
+            verify_fixture_child_proof(proof,evidence,candidate,key=key,role=role,
+                challenge=row[k],now=now,consumed_parent_ids=frozenset(claims))
+        hold=fixture_claim(TransactionView(state),evidence,candidate["child"],
+            consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+            expires=candidate["expires"],allowances=candidate["allowances"],now=now)
+        row["state"]="CONSUMED"
+        row["record_sha256"]=digest("RCV01-FIXTURE-CHALLENGE-V1",
+            {k:v for k,v in row.items() if k!="record_sha256"})
+        return hold
+    return store.change(tx)

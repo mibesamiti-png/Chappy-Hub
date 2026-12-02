@@ -1191,6 +1191,15 @@ finally:
                                 self.assertIn("WAITING_OWNER",review_view.poll(force=True))
                                 proposal=activation_review.proposal
                                 self.assertEqual(proposal["state"],"PUBLISHED_REVIEW")
+                                # Simulate process loss without invoking shutdown:
+                                # a fresh desktop can observe, never resume the attempt.
+                                restart=desktop_ns["DesktopLink"](NS(store=Store(vault_factory(
+                                    base/"activation-dispatch-review.json")),scheduler=Scheduler(),
+                                    busy=False,lab_open=False),legacy)
+                                self.assertTrue(restart.busy())
+                                self.assertIn("HOLD_REVIEW",restart.poll(force=True))
+                                with self.assertRaises(Exception):
+                                    restart.attach_recovery_review(activation_review,approved=True)
                                 self.assertFalse(manifest.proposal_approval_hint(dispatch_store,base,command_args,now=103))
                                 with self.assertRaisesRegex(provider.BudgetError,"RCV_PROPOSAL_APPROVAL_PENDING"):
                                     manifest.dispatch_activation_review(dispatch_store,base,command_args,**dispatch_args)
@@ -1660,6 +1669,11 @@ finally:
                         self.assertEqual(activation_review.accept_closed(child_runtime.id,account_store=account_store),
                             "CLOSED_REVIEW")
                         self.assertFalse(review_view.busy())
+                        restart=type(review_view)(NS(store=Store(vault_factory(
+                            base/"activation-dispatch-review.json")),scheduler=Scheduler(),
+                            busy=False,lab_open=False),legacy)
+                        self.assertFalse(restart.busy())
+                        print("RCV01_RESTART_DISPATCH_EXCLUSION PASS incomplete held verified closure available",flush=True)
                         print("RCV01_HUB_DESKTOP_LIFECYCLE PASS embedded owner poll proposal approval ACK closure",flush=True)
                         with self.assertRaisesRegex(provider.BudgetError,"RCV_CLOSURE_NOT_OUTSTANDING"):
                             manifest.accept_recovery_closure_review(account_store,base,child_runtime.id,**closure_args)

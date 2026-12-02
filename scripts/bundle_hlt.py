@@ -66,7 +66,28 @@ def unsigned_rcv01_review_source():
     desktop=replace_once(desktop,'        self.report_cancel=threading.Event()',
         '''        self.report_cancel=threading.Event()
         try:
-            self.recovery_hold="rcv01_local_close_hold_review_v1" in self.o.store.read()
+            saved=self.o.store.read()
+            self.recovery_hold="rcv01_local_close_hold_review_v1" in saved
+            proposals=saved.get("rcv01_proposal_dispatch_review_v1",{})
+            starts=saved.get("rcv01_activation_dispatch_review_v1",{})
+            closed=saved.get("rcv01_desktop_closure_review_v1",{})
+            if not all(type(x) is dict for x in (proposals,starts,closed)):
+                self.recovery_hold=True
+            else:
+                for parent in set(proposals)|set(starts):
+                    p=proposals.get(parent,{})
+                    a=starts.get(parent,{})
+                    c=closed.get(parent,{})
+                    if not (p.get("state")=="PUBLISHED_REVIEW"
+                        and a.get("state")=="QUEUED_REVIEW"
+                        and c.get("state")=="CLOSED_REVIEW"
+                        and c.get("child")==p.get("child")==a.get("child")
+                        and c.get("proposal_sha256")==p.get("proposal_sha256")
+                        and c.get("command_sha256")==a.get("command_sha256")
+                        and c.get("ack_sha256")==a.get("ack_sha256")
+                        and c.get("authority")=="NOT_ESTABLISHED"
+                        and c.get("automatic_retry") is False):
+                        self.recovery_hold=True
         except Exception:
             self.recovery_hold=True''')
     desktop=replace_once(desktop,'    def busy(self):\n        return (bool(self.probes)',
@@ -97,10 +118,11 @@ def unsigned_rcv01_review_source():
             self.report_worker is not None and self.report_worker.is_alive()) or any(
             t.is_alive() for t in self.stop_threads):
             return "WAIT"
-        with self.o.scheduler.lock:
-            if self.o.scheduler.jobs:return "WAIT"
         review=getattr(self,"recovery_review",None)
         if review is None or review.state=="CLOSED_REVIEW":return "READY"
+        controller=getattr(review,"scheduled_controller",None)
+        with self.o.scheduler.lock:
+            if controller is not None and controller.rt.id in self.o.scheduler.jobs:return "WAIT"
         if review.state!="HOLD_REVIEW":return "WAIT"
         try:
             key="rcv01_local_close_hold_review_v1"

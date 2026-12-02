@@ -1543,6 +1543,30 @@ class RecoveryActivationReview:
             and close.get("peer",{}).get("parent_use_sha256")==self.parent
             and close.get("peer",{}).get("child")==self.args["candidate"]["child"]
             and close.get("authority")=="NOT_ESTABLISHED","RCV_ACTIVATION_CLOSURE_REQUIRED")
+        # Keep the dispatch Store's restart gate bound to the independently
+        # reconciled account Store record. Failure leaves the review held.
+        def remember(state):
+            p=state.get(PROPOSAL_DISPATCH_REVIEW,{}).get(self.parent,{})
+            a=state.get(ACTIVATION_DISPATCH_REVIEW,{}).get(self.parent,{})
+            need(p.get("state")=="PUBLISHED_REVIEW" and a.get("state")=="QUEUED_REVIEW"
+                and p.get("child")==a.get("child")==self.args["candidate"]["child"]
+                and all(_hex(x) for x in (p.get("proposal_sha256"),a.get("command_sha256"),
+                    a.get("ack_sha256"),close.get("peer_sha256")))
+                and close.get("snapshot_independently_matched") is True,
+                "RCV_DESKTOP_CLOSURE_BINDING")
+            rows=state.setdefault("rcv01_desktop_closure_review_v1",{})
+            need(self.parent not in rows,"RCV_DESKTOP_CLOSURE_ALREADY_RECORDED")
+            rows[self.parent]=dict(state="CLOSED_REVIEW",child=p["child"],
+                proposal_sha256=p["proposal_sha256"],command_sha256=a["command_sha256"],
+                ack_sha256=a["ack_sha256"],closure_sha256=digest("RCV01-DESKTOP-CLOSURE-REVIEW",close),
+                authority="NOT_ESTABLISHED",automatic_retry=False)
+            return rows[self.parent]
+        try:
+            saved=self.store.change(remember)
+            need(self.store.read().get("rcv01_desktop_closure_review_v1",{}).get(self.parent)==saved,
+                "RCV_DESKTOP_CLOSURE_READBACK")
+        except Exception:
+            self.state="HOLD_REVIEW";self.error="CLOSURE_SAVE_UNCERTAIN";raise
         self.state="CLOSED_REVIEW"
         return self.state
 

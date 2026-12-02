@@ -1006,6 +1006,46 @@ class RecoveryControllerFixture:
             return answer
         finally:self.lock.release()
 
+    def run_bounded_fixture(self,*,fixture_send,ledger_lock,day,
+                            before_tick=lambda *_:None,after_tick=lambda *_:None,
+                            after_decision=lambda *_:None,before_stop=lambda *_:None):
+        """One finite synthetic continuation on the existing scheduler worker.
+        No real provider transport; caller supplies artificial responses.
+        Pending/unsettled operations remain durable HOLD on failure.
+        """
+        import secrets
+        need(callable(fixture_send),"RCV_SCHEDULE_FIXTURE_SEND")
+        state=self.rt.store.read();run=state["runs"][self.rt.id]
+        self._row(run,state)
+        need(not run.get("rcv_fixture_receipts") and run["requests"]==0,
+            "RCV_SCHEDULE_ALREADY_STARTED")
+        p=self.pairing
+        answer=None;last=None
+        for seq in range(1,self.candidate["allowances"]["mutations"]+1):
+            self._current()
+            self.rt.check_authority()
+            self._current()
+            request=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
+                pairing_id=p.pairing_id,session_id=p.session_id,request_id=secrets.token_hex(16),
+                issued=self.now(),op="tick",seq=seq,body={"response":answer})
+            before_tick(request)
+            last=self.tick(request)
+            after_tick(request,last)
+            answer=None
+            if last["state"]=="NEED_DECISION":
+                need(seq<self.candidate["allowances"]["mutations"],"RCV_SCHEDULE_NO_ANSWER_SLOT")
+                q=last["request"]
+                self.rt.check_authority()
+                answer=self.decide(q,fixture_send=lambda raw:fixture_send(q,raw),
+                    ledger_lock=ledger_lock,day=day)
+                after_decision(q,answer)
+            elif last["state"] in ("COMPLETE","STOPPED"):
+                break
+        summary=self.finish()
+        before_stop(summary,last,request)
+        stopped=self.stop_peer()
+        return dict(summary=summary,last=last,stop=stopped)
+
     def stop_peer(self):
         """One signed STOP after local accounting closure. No retry."""
         from app import hlt_v2_client as client
@@ -1432,6 +1472,14 @@ class RecoveryActivationReview:
 
     def poll(self):
         self._owner()
+        if self.state=="RUNNING_REVIEW":
+            with self.scheduler.lock:
+                active=self.scheduled_controller.rt.id in self.scheduler.jobs
+            if not active:
+                if self.worker_result is None:
+                    self.state="HOLD_REVIEW";self.error="SCHEDULE_UNCERTAIN"
+                else:self.state="WAITING_CLOSURE"
+            return self.state
         if self.state not in ("WAITING_OWNER","WAITING_ACK"):return self.state
         try:
             if self.state=="WAITING_OWNER":
@@ -1452,15 +1500,46 @@ class RecoveryActivationReview:
     def cancel(self):
         self._owner()
         if self.state not in ("CLOSED_REVIEW","HOLD_REVIEW"):
+            if self.state=="RUNNING_REVIEW":
+                self.scheduler.stop(self.scheduled_controller.rt.id)
             self.state="HOLD_REVIEW";self.error="LOCAL_CANCEL_NOT_REMOTE_STOP"
+        return self.state
+
+    def submit_fixture(self,scheduler,controller,*,fixture_send,ledger_lock,day,
+                       before_tick=lambda *_:None,after_tick=lambda *_:None,
+                       after_decision=lambda *_:None,before_stop=lambda *_:None,approved=False):
+        """Bind one accepted activation to the existing finite scheduler.
+        No real model transport or generic resume.
+        """
+        self._owner()
+        need(approved is True and self.state=="QUEUED_REVIEW"
+            and not hasattr(self,"scheduled_controller")
+            and controller.parent_use==self.parent
+            and controller.candidate==self.args["candidate"]
+            and controller.pairing==self.pairing,"RCV_SCHEDULE_BINDING")
+        self.scheduled_controller=controller
+        self.scheduler=scheduler;self.worker_result=None
+        self.worker_error=None;self.state="RUNNING_REVIEW"
+        def work():
+            try:
+                self.worker_result=controller.run_bounded_fixture(fixture_send=fixture_send,
+                    ledger_lock=ledger_lock,day=day,before_tick=before_tick,after_tick=after_tick,
+                    after_decision=after_decision,before_stop=before_stop)
+            except Exception as exc:
+                self.worker_error=exc
+                raise
+        try:scheduler.submit(controller.rt,work,root=str(self.base))
+        except Exception:
+            self.state="HOLD_REVIEW";self.error="SCHEDULE_UNCERTAIN";raise
         return self.state
 
     def accept_closed(self,run_id,*,account_store):
         self._owner()
-        need(self.state=="QUEUED_REVIEW","RCV_ACTIVATION_NOT_QUEUED")
+        need(self.state=="WAITING_CLOSURE","RCV_ACTIVATION_NOT_QUEUED")
         row=account_store.read().get("runs",{}).get(run_id,{})
         close=row.get("rcv_closure_review",{})
-        need(close.get("state")=="JOINT_CLOSURE_MATCH_REVIEW"
+        need(run_id==self.scheduled_controller.rt.id and account_store is self.scheduled_controller.rt.store
+            and close.get("state")=="JOINT_CLOSURE_MATCH_REVIEW"
             and close.get("peer",{}).get("parent_use_sha256")==self.parent
             and close.get("peer",{}).get("child")==self.args["candidate"]["child"]
             and close.get("authority")=="NOT_ESTABLISHED","RCV_ACTIVATION_CLOSURE_REQUIRED")

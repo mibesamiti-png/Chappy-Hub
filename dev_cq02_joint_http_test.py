@@ -1339,10 +1339,10 @@ finally:
                             manifest.RecoveryControllerFixture(duplicate_runtime,child_pair,e,auth,**controller_args)
                         accounted_calls=[];first_accounted_answer=None
                         answer=None;projected=initial;judgments=0
-                        for seq in range(1,ceiling+1):
-                            request=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
-                                pairing_id=pair2,session_id=sid2,request_id="%032x"%seq,
-                                issued=103,op="tick",seq=seq,body={"response":answer})
+                        actual=request=step=None;prepared_send=None
+                        def before_tick(req):
+                            nonlocal request,step
+                            request=req;seq=req["seq"]
                             step=planner.project(projected,child_session,replay_rt,request,
                                 now=103,authorized=True,key=child_pair.key,
                                 fixed_result_bound=replay_rt["pilot_expected"]())
@@ -1357,7 +1357,9 @@ finally:
                                 with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_ANSWER_BINDING"):
                                     runner.tick(bad)
                                 self.assertEqual(account_store.read(),unchanged)
-                            actual=runner.tick(request)
+                        def after_tick(req,result):
+                            nonlocal actual,projected,judgments,prepared_send,answer
+                            actual=result;seq=req["seq"]
                             self.assertEqual(actual,step["result"])
                             self.assertIsNone(child_runtime.data["rcv_controller_fixture"]["pending"])
                             projected=dict(projected,**dict(step["writes"]))
@@ -1421,18 +1423,7 @@ finally:
                                             fixture_approved=True,verify_history=True,current_proof=lambda:False)
                                     self.assertEqual(account_store.read(),before_refusal)
                                     self.assertEqual(accounted_calls,[])
-                                answer=runner.decide(q,fixture_send=fixture_send,
-                                    ledger_lock=child_ledger_lock,day="2026-12-02")
-                                if seq==1:first_accounted_answer=deepcopy(answer)
-                                accounted=account_store.read()
-                                ar=accounted["runs"][child_runtime.id]
-                                self.assertEqual((ar["requests"],ar["input_tokens"],ar["output_tokens"],ar["usage_missing"]),
-                                    (judgments,10*judgments,15*judgments,0))
-                                rr=accounted[provider.ROOT][ar["strict_reservation_id"]]
-                                self.assertEqual((rr["state"],rr["recovery"]["phase"]),("SETTLED","LEDGER_RECORDED"))
-                                self.assertEqual(child_ledger._rows()[1][rr["ledger_id"]]["state"],"reported")
-                                self.assertEqual(accounted["runs"][rid],child_hub_state["runs"][rid])
-                                self.assertEqual(len(accounted_calls),judgments)
+                                prepared_send=fixture_send
                             else:
                                 answer=None
                                 if seq==2:
@@ -1443,79 +1434,116 @@ finally:
                                 if actual["state"] in ("COMPLETE","STOPPED"):
                                     self.assertTrue(full)
                                     self.assertEqual(seq,ceiling)
-                                    break
-                        self.assertEqual(judgments,judgment_cap)
-                        accounting=account_store.read()
-                        ar=accounting["runs"][child_runtime.id]
-                        final_lineage=runner.finish()
-                        self.assertEqual(child_runtime.data["rcv_controller_fixture"]["state"],"ACCOUNTING_CLOSED")
-                        self.assertEqual(child_runtime.data["turns"],ceiling)
-                        with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_HOLD"):
-                            runner.tick(request)
-                        self.assertIsNone(final_lineage["pending_request"])
-                        self.assertEqual(final_lineage["committed_judgments"],judgments)
-                        self.assertEqual(final_lineage["cumulative_tokens"],budget["tokens_used"]+25*judgments)
-                        self.assertEqual(len(accounted_calls),judgments)
-                        print("RCV01_RECOVERY_CONTROLLER PASS durable mutation intent authenticated commit accounting closure",flush=True)
-                        print("RCV01_ALL_CHILD_ACCOUNTED PASS all authenticated decisions and retained provider ledger cumulative usage",flush=True)
-                        if full:
-                            # Existing uninterrupted fixture intentionally ends
-                            # at its evaluator stop condition after two cycles.
-                            self.assertEqual((actual["state"],actual["reason"]),("STOPPED","EVALUATOR_STOP"))
-                            self.assertEqual(actual["completed_cycles"],2)
-                            self.assertEqual(actual["research_access"],"LOCKED")
-                            self.assertEqual(actual["holdout"],"LOCKED")
-                            self.assertEqual(budget["mutations_used"]+ceiling,18)
-                            self.assertEqual(budget["judgments_used"]+judgments,8)
-                            self.assertEqual(actual["scientific_evaluation"],"NOT_PERFORMED")
-                            self.assertEqual(actual["independent_review"],"UNVERIFIED")
-                            self.assertEqual(recovery_wire.decode(projected["synthetic_cycle_terminal.local.json"]),actual)
-                        else:
-                            self.assertEqual(set(projected)-set(initial),{"synthetic_cycle_01/analysis.local.json"})
-                        with journal._connection(replay) as db:
-                            limit,_,rows=journal._inspect(db,pair2,sid2,codec.PROFILE_SHA256,sha2)
-                        self.assertEqual(limit,ceiling)
-                        self.assertEqual(len(rows),ceiling)
-                        self.assertTrue(all(row[5] is not None for row in rows))
-                        self.assertLessEqual(budget["mutations_used"]+len(rows),budget["mutations_limit"])
-                        self.assertLessEqual(budget["judgments_used"]+judgments,budget["judgments_limit"])
-                        self.assertLessEqual(budget["reservations_used"]+judgments,budget["reservations_limit"])
-                        receipt=read_receipt(ceiling,request)
-                        self.assertEqual(receipt["result"],actual)
-                        db_before=(replay/journal.NAME).read_bytes()
-                        with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
-                            journal.claim(replay,request,step,snapshot=replay_io.snapshot,
-                                now=103,authorized=lambda:True,contract_sha256=sha2)
-                        if not full:
-                            next_request=dict(request,seq=3,request_id="%032x"%3,body={"response":None})
-                            next_step=planner.project(projected,child_session,replay_rt,next_request,
-                                now=103,authorized=True,key=child_pair.key,
-                                fixed_result_bound=replay_rt["pilot_expected"]())
+                        def send_fixture(q,raw):
+                            self.assertEqual(actual["request"],q)
+                            return prepared_send(raw)
+                        def after_decision(q,value):
+                            nonlocal answer,first_accounted_answer
+                            answer=value;seq=request["seq"]
+                            if seq==1:first_accounted_answer=deepcopy(answer)
+                            accounted=account_store.read()
+                            ar=accounted["runs"][child_runtime.id]
+                            self.assertEqual((ar["requests"],ar["input_tokens"],ar["output_tokens"],ar["usage_missing"]),
+                                (judgments,10*judgments,15*judgments,0))
+                            rr=accounted[provider.ROOT][ar["strict_reservation_id"]]
+                            self.assertEqual((rr["state"],rr["recovery"]["phase"]),("SETTLED","LEDGER_RECORDED"))
+                            self.assertEqual(child_ledger._rows()[1][rr["ledger_id"]]["state"],"reported")
+                            self.assertEqual(accounted["runs"][rid],child_hub_state["runs"][rid])
+                            self.assertEqual(len(accounted_calls),judgments)
+                        def before_stop(final_lineage,last,last_request):
+                            self.assertEqual(last,actual)
+                            self.assertEqual(last_request,request)
+                            self.assertEqual(judgments,judgment_cap)
+                            accounting=account_store.read()
+                            ar=accounting["runs"][child_runtime.id]
+                            self.assertEqual(child_runtime.data["rcv_controller_fixture"]["state"],"ACCOUNTING_CLOSED")
+                            self.assertEqual(child_runtime.data["turns"],ceiling)
+                            with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTROLLER_HOLD"):
+                                runner.tick(request)
+                            self.assertIsNone(final_lineage["pending_request"])
+                            self.assertEqual(final_lineage["committed_judgments"],judgments)
+                            self.assertEqual(final_lineage["cumulative_tokens"],budget["tokens_used"]+25*judgments)
+                            self.assertEqual(len(accounted_calls),judgments)
+                            print("RCV01_RECOVERY_CONTROLLER PASS durable mutation intent authenticated commit accounting closure",flush=True)
+                            print("RCV01_ALL_CHILD_ACCOUNTED PASS all authenticated decisions and retained provider ledger cumulative usage",flush=True)
+                            if full:
+                                # Existing uninterrupted fixture intentionally ends
+                                # at its evaluator stop condition after two cycles.
+                                self.assertEqual((actual["state"],actual["reason"]),("STOPPED","EVALUATOR_STOP"))
+                                self.assertEqual(actual["completed_cycles"],2)
+                                self.assertEqual(actual["research_access"],"LOCKED")
+                                self.assertEqual(actual["holdout"],"LOCKED")
+                                self.assertEqual(budget["mutations_used"]+ceiling,18)
+                                self.assertEqual(budget["judgments_used"]+judgments,8)
+                                self.assertEqual(actual["scientific_evaluation"],"NOT_PERFORMED")
+                                self.assertEqual(actual["independent_review"],"UNVERIFIED")
+                                self.assertEqual(recovery_wire.decode(projected["synthetic_cycle_terminal.local.json"]),actual)
+                            else:
+                                self.assertEqual(set(projected)-set(initial),{"synthetic_cycle_01/analysis.local.json"})
+                            with journal._connection(replay) as db:
+                                limit,_,rows=journal._inspect(db,pair2,sid2,codec.PROFILE_SHA256,sha2)
+                            self.assertEqual(limit,ceiling)
+                            self.assertEqual(len(rows),ceiling)
+                            self.assertTrue(all(row[5] is not None for row in rows))
+                            self.assertLessEqual(budget["mutations_used"]+len(rows),budget["mutations_limit"])
+                            self.assertLessEqual(budget["judgments_used"]+judgments,budget["judgments_limit"])
+                            self.assertLessEqual(budget["reservations_used"]+judgments,budget["reservations_limit"])
+                            receipt=read_receipt(ceiling,request)
+                            self.assertEqual(receipt["result"],actual)
+                            db_before=(replay/journal.NAME).read_bytes()
                             with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
-                                journal.claim(replay,next_request,next_step,snapshot=replay_io.snapshot,
+                                journal.claim(replay,request,step,snapshot=replay_io.snapshot,
                                     now=103,authorized=lambda:True,contract_sha256=sha2)
-                        with self.assertRaisesRegex(ValueError,"RCV_SNAPSHOT_PREFIX"):
-                            recovery.audit_prefix(replay,replay_rt,pairing_id=pair2,session_id=sid2,contract_sha256=sha2)
-                        child_audit=recovery.audit_staged_child_fixture(fresh.root,stage,replay,replay_rt,
-                            evidence=e,candidate=auth,child_session=child_session,challenge=peer_consumed,
-                            hold=peer_hold,header=stage_header)
-                        self.assertEqual(child_audit["state"],"INHERITED_PREFIX_VERIFIED_LOCAL_ONLY")
-                        self.assertEqual(child_audit["child_prefix"]["committed"],ceiling)
-                        self.assertEqual(child_audit["child_prefix"]["terminal"],full)
-                        self.assertEqual(child_audit["cumulative_mutations"],budget["mutations_used"]+ceiling)
-                        self.assertEqual(child_audit["cumulative_saved_decisions"],budget["judgments_used"]+judgments)
-                        self.assertEqual(child_audit["provider_accounting"],"REQUIRED")
-                        self.assertEqual(child_audit["further_continuation"],"NOT_AUTHORIZED")
-                        self.assertEqual((replay/journal.NAME).read_bytes(),db_before)
-                        self.assertEqual(replay_io.snapshot(),projected)
-                        print("RCV01_JOINT_INHERITED_AUDIT PASS persisted receipts cumulative limits no authority",flush=True)
+                            if not full:
+                                next_request=dict(request,seq=3,request_id="%032x"%3,body={"response":None})
+                                next_step=planner.project(projected,child_session,replay_rt,next_request,
+                                    now=103,authorized=True,key=child_pair.key,
+                                    fixed_result_bound=replay_rt["pilot_expected"]())
+                                with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
+                                    journal.claim(replay,next_request,next_step,snapshot=replay_io.snapshot,
+                                        now=103,authorized=lambda:True,contract_sha256=sha2)
+                            with self.assertRaisesRegex(ValueError,"RCV_SNAPSHOT_PREFIX"):
+                                recovery.audit_prefix(replay,replay_rt,pairing_id=pair2,session_id=sid2,contract_sha256=sha2)
+                            child_audit=recovery.audit_staged_child_fixture(fresh.root,stage,replay,replay_rt,
+                                evidence=e,candidate=auth,child_session=child_session,challenge=peer_consumed,
+                                hold=peer_hold,header=stage_header)
+                            self.assertEqual(child_audit["state"],"INHERITED_PREFIX_VERIFIED_LOCAL_ONLY")
+                            self.assertEqual(child_audit["child_prefix"]["committed"],ceiling)
+                            self.assertEqual(child_audit["child_prefix"]["terminal"],full)
+                            self.assertEqual(child_audit["cumulative_mutations"],budget["mutations_used"]+ceiling)
+                            self.assertEqual(child_audit["cumulative_saved_decisions"],budget["judgments_used"]+judgments)
+                            self.assertEqual(child_audit["provider_accounting"],"REQUIRED")
+                            self.assertEqual(child_audit["further_continuation"],"NOT_AUTHORIZED")
+                            self.assertEqual((replay/journal.NAME).read_bytes(),db_before)
+                            self.assertEqual(replay_io.snapshot(),projected)
+                            print("RCV01_JOINT_INHERITED_AUDIT PASS persisted receipts cumulative limits no authority",flush=True)
+                            if full:
+                                print("RCV01_FULL_FIXTURE_CONTINUATION PASS two cycles 18 cumulative ticks 8 judgments no recompute",flush=True)
+                            else:
+                                print("RCV01_JOINT_CHILD_JOURNAL PASS two committed receipts exact cap duplicate and excess refused",flush=True)
+                            # Stop through the signed wire after auditing the exact
+                            # committed prefix. No later mutation or host reattach.
+                        fixture=dict(fixture_send=send_fixture,ledger_lock=child_ledger_lock,
+                            day="2026-12-02",before_tick=before_tick,after_tick=after_tick,
+                            after_decision=after_decision,before_stop=before_stop)
                         if full:
-                            print("RCV01_FULL_FIXTURE_CONTINUATION PASS two cycles 18 cumulative ticks 8 judgments no recompute",flush=True)
+                            self.assertEqual(review_view.submit_recovery_fixture(runner,approved=True,**fixture),
+                                "RUNNING_REVIEW")
+                            import time as worker_time
+                            deadline=worker_time.monotonic()+90
+                            while worker_time.monotonic()<deadline:
+                                review_view.poll(force=True)
+                                if activation_review.state!="RUNNING_REVIEW":break
+                                worker_time.sleep(.02)
+                            if activation_review.worker_error is not None:
+                                raise activation_review.worker_error
+                            self.assertEqual(activation_review.state,"WAITING_CLOSURE")
+                            self.assertFalse(review_view.o.scheduler.jobs)
+                            outcome=activation_review.worker_result
+                            print("RCV01_EXISTING_SCHEDULER_FIXTURE PASS finite child loop existing scheduler and signed stop",flush=True)
                         else:
-                            print("RCV01_JOINT_CHILD_JOURNAL PASS two committed receipts exact cap duplicate and excess refused",flush=True)
-                        # Stop through the signed wire after auditing the exact
-                        # committed prefix. No later mutation or host reattach.
-                        stopped=runner.stop_peer()
+                            outcome=runner.run_bounded_fixture(**fixture)
+                        stopped=outcome["stop"]
                         with self.assertRaisesRegex(provider.BudgetError,"RCV_STOP_ALREADY_ATTEMPTED"):
                             runner.stop_peer()
                         self.assertEqual(stopped["state"],"STOPPED")

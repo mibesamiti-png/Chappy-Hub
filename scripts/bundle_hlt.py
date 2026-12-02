@@ -75,6 +75,14 @@ def unsigned_rcv01_review_source():
         self.recovery_review=review
         return review.begin(approved=True)
 
+    def submit_recovery_fixture(self,controller,*,approved=False,**fixture):
+        review=getattr(self,"recovery_review",None)
+        self.hlt.require(approved is True and review is not None
+            and review.state=="QUEUED_REVIEW" and not self.closing
+            and not self.o.scheduler.updating and not self.o.scheduler.jobs,
+            "RCV_DESKTOP_REVIEW_BUSY")
+        return review.submit_fixture(self.o.scheduler,controller,approved=True,**fixture)
+
     def busy(self):
         review=getattr(self,"recovery_review",None)
         return ((review is not None and review.state!="CLOSED_REVIEW") or bool(self.probes)''')

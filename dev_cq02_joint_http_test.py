@@ -470,12 +470,14 @@ finally:
                     self.assertEqual(budget["judgments_used"],cp["saved_decisions"])
                     self.assertEqual(budget["expires"],local["lab_expires"])
                     self.assertEqual(len(provider_calls),cp["saved_decisions"])
-                    # No actual child allocation or consent: these are fixture identities.
+                    # Build evidence before allocating a fresh setup-only child.
                     kw=dict(common=common,provider_lineage_sha256=quota["provider_lineage_sha256"],
                         kernel_sha256="4"*64,storage_binding_sha256=local["storage_binding_sha256"],
                         budget=budget,schema=2)
                     e=manifest.checkpoint_evidence(cp,**kw)
                     self.assertEqual(codec.canonical(e),codec.canonical(lab_manifest.checkpoint_evidence(cp,**kw)))
+                    # Preview must run while the original parent is current.
+                    # A synthetic child identity is used for this first preview.
                     child=dict(profile_sha256=codec.PROFILE_SHA256,pairing_id="c"*32,
                         session_id="d"*32,contract_sha256="f"*64)
                     opts=dict(consent_sha256="5"*64,issued=102,expires=699,now=103,
@@ -495,16 +497,52 @@ finally:
                     self.assertEqual(hs.read(),state)
                     self.assertEqual(f.computations,1)
 
-                    # Pure authentication comparison over the actual stopped
-                    # parent's candidate. Key/challenges are disposable fixture
-                    # inputs, NOT protected child key provenance or live wire.
+                    # Offline proof comparison using a newly provisioned setup
+                    # pairing; challenges remain fixture inputs, no live wire.
+                    # Allocate an actual fresh setup-only pairing via the
+                    # released trial flow, after the parent preview. No execution
+                    # consent or inherited data is installed in this child.
+                    child_path=desktop.prepare_setup(owner,approved=True,port=port,crypto=crypto,fresh=True)
+                    child_link=desktop.DesktopBinding(owner,runtime,now=lambda:103,crypto=crypto)
+                    owner.hlt_link=child_link
+                    self.assertEqual(child_link.root,child_path.parent)
+                    child_pair=client.import_protected_pairing(child_path,unprotect=lambda raw:raw)
+                    child_record=pairing.load(child_link.root,crypto=crypto)
+                    self.assertEqual(child_pair.key,bytes.fromhex(child_record["key_hex"]))
+                    self.assertNotEqual(child_pair.key,p.key)
+                    self.assertNotEqual(child_pair.session_id,p.session_id)
+                    self.assertNotEqual(child_pair.pairing_id,p.pairing_id)
+                    try:
+                        child_link.start(approved=True)
+                        self.assertEqual(client.control_setup_mode(hs,child_pair,"fixture"),"SETUP")
+                        child_out=client.exchange_control(hs,child_pair,"fixture",mode="SETUP",
+                            approved=True,allowed=lambda:True,now=lambda:103)
+                        self.assertEqual(child_out["state"],"CONTROL_CONFIRMED")
+                        child_sha=child_out["contract_sha256"]
+                        self.assertEqual(child_link.control.read_binding()["contract_sha256"],child_sha)
+                        self.assertNotEqual(child_sha,out["contract_sha256"])
+                        child=dict(profile_sha256=codec.PROFILE_SHA256,pairing_id=child_pair.pairing_id,
+                            session_id=child_pair.session_id,contract_sha256=child_sha)
+                        self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
+                        self.assertFalse((child_link.root/cycles.SESSION).exists())
+                        self.assertFalse((child_link.root/journal.NAME).exists())
+                    finally:
+                        child_link.shutdown()
+                        if child_link.lifecycle is not None:
+                            child_link.lifecycle._drain.join(timeout=15);child_link.poll()
+                    self.assertFalse(child_link.blocks_update())
+                    self.assertEqual(snapshot(fresh.root),closed_after)
+                    child_hub_state=hs.read()
+                    self.assertNotIn(child_pair.session_id,child_hub_state.get(provider.EXECUTION_CONSENTS,{}))
+                    self.assertNotIn(child_pair.session_id,child_hub_state.get(client.NAMESPACE,{}))
+                    auth=manifest.child_authorization(e,child,**opts)
                     peer_auth=lab_manifest.child_authorization(e,child,**opts)
                     self.assertEqual(codec.canonical(auth),codec.canonical(peer_auth))
                     proofs=[]
                     for role,signer,verifier,challenge in (
                             ("HUB",manifest,lab_manifest,"a"*32),
                             ("LAB",lab_manifest,manifest,"b"*32)):
-                        proof_args=dict(key=b"k"*32,role=role,challenge=challenge,
+                        proof_args=dict(key=child_pair.key,role=role,challenge=challenge,
                             now=103,consumed_parent_ids=frozenset())
                         proof=signer.fixture_child_proof(e,auth,**proof_args)
                         self.assertEqual(verifier.verify_fixture_child_proof(proof,e,peer_auth,**proof_args),
@@ -527,8 +565,12 @@ finally:
                                 **dict(proof_args,consumed_parent_ids=consumed))
                     self.assertEqual(claim_store.read(),persisted)
                     self.assertEqual(snapshot(fresh.root),closed_after)
-                    self.assertEqual(hs.read(),state)
+                    self.assertEqual(hs.read(),child_hub_state)
                     self.assertEqual(f.computations,1)
+                    self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
+                    self.assertFalse((child_link.root/cycles.SESSION).exists())
+                    self.assertFalse((child_link.root/journal.NAME).exists())
+                    print("RCV01_FRESH_SETUP_CHILD_PROOF PASS fresh protected pairing and contract no execution consent",flush=True)
                     print("RCV01_PROTECTED_PARENT_MUTUAL_HOLD PASS actual parent candidate mutual proof consumed replay refused",flush=True)
                     print("RCV01_PROTECTED_PARENT_PREVIEW PASS closed desktop binding independent accounting fixed result preserved",flush=True)
                     return

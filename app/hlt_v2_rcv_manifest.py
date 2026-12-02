@@ -595,3 +595,53 @@ def compare_ready_consent_fixture(report,intent,*,child_session,setup_consent,no
     expected["record_sha256"]=digest("RCV01-READY-CONSENT-FIXTURE-V1",expected)
     need(codec.canonical(saved)==codec.canonical(expected),"RCV_READY_CONSENT_MISMATCH")
     return dict(state="MATCH_READY_CONSENT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False)
+
+def inherited_first_analysis_fixture(state,parent_run,ledger_rows,evidence,candidate,
+                                      preview,child_receipt,claims,*,now):
+    """Review the first inherited ANALYSIS context using the original verified
+    Hub computation receipt and an independently verified child tick receipt.
+
+    Caller supplies the read-back child result of the actual installed
+    disposable journal. No fabricated fixed computation in the child,
+    no provider dispatch, no production authority or memory mutation.
+    """
+    from app import hlt_v2_provider as provider,hlt_local as old
+    proof=local_budget_checkpoint(state,parent_run,ledger_rows)
+    parent_budget=dict(proof["budget"],reservations_limit=proof["reservations_limit"],
+        reservations_used=proof["reservations_used"])
+    need(codec.canonical(parent_budget)==codec.canonical(evidence["budget"])
+        and proof["provider_lineage_sha256"]==evidence["provider_lineage_sha256"],
+        "RCV_INHERITED_ACCOUNTING")
+    jb=parent_run["hlt_v2_memory_binding"]["journal"]
+    need(all(jb.get(k)==evidence["parent"][k] for k in IDENTITY)
+        and codec.canonical(provider.saved_common_prefix(state,parent_run))==codec.canonical(evidence["common"]),
+        "RCV_INHERITED_PARENT")
+    expected=child_authorization(evidence,candidate["child"],
+        consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+        expires=candidate["expires"],allowances=candidate["allowances"],now=now,
+        consumed_parent_ids=frozenset())
+    need(evidence["schema"]==2 and evidence["storage_binding_sha256"] is None
+        and codec.canonical(expected)==codec.canonical(candidate),"RCV_INHERITED_CANDIDATE")
+    need(type(child_receipt) is dict and child_receipt.get("state")=="NEED_DECISION"
+        and type(child_receipt.get("request")) is dict,"RCV_INHERITED_CONTEXT")
+    q=child_receipt["request"]
+    need(q.get("stage")=="ANALYSIS" and preview.get("fixed_result_reused") is True
+        and preview.get("next_step")==dict(kind="NEED_DECISION",cycle=q["cycle"],
+            stage=q["stage"],context_sha256=q["request_sha256"]),
+        "RCV_INHERITED_CONTEXT")
+    old.validate_tick(child_receipt)
+    ticks,decisions=provider._saved_journals(state,parent_run)
+    need(all(t["result"] is not None for t in ticks) and
+        sum(t["result"].get("stage")=="FIXED_COMPUTATION" and
+            t["result"].get("state")=="SAVED" for t in ticks)==1,
+        "RCV_INHERITED_COMPUTATION")
+    # First inherited question after fixed compute: use original immutable
+    # prefix plus the verified new context solely for the existing projection.
+    # Its synthetic seq below is a display/projection index, never a journal
+    # entry, request counter, or replacement receipt.
+    projection=old.project_saved_hlt(ticks+[dict(seq=len(ticks)+1,result=child_receipt)],
+        decisions,communication_profile=codec.PROFILE_SHA256)
+    review=old.compare_hlt_analysis_claims(parent_run,q,claims,projection)
+    return dict(classification="INHERITED_FIRST_ANALYSIS_FIXTURE",
+        authority="NOT_ESTABLISHED",review=review,
+        parent_common_prefix_sha256=evidence["common"]["common_prefix_sha256"])

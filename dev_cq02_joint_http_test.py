@@ -923,7 +923,12 @@ finally:
                     consent=recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
                     report=recovery.read_install_fixture(base,e["parent_use_sha256"])
                     self.assertEqual(report["records"]["READY_CONSENT"],consent)
-                    setup=codec.decode((child_link.root/desktop.SETUP_CONSENT).read_bytes())
+                    # Local setup records use the private-record JSON format,
+                    # not the canonical wire codec. Check the actual record
+                    # against the existing protected setup constructor.
+                    from runner_job_controller import _read
+                    setup=_read(child_link.root/desktop.SETUP_CONSENT)
+                    self.assertEqual(setup,desktop.setup_record(child_record,owner.saved_token))
                     self.assertEqual(manifest.compare_ready_consent_fixture(report,durable,
                         child_session=child_session,setup_consent=setup,now=103),
                         dict(state="MATCH_READY_CONSENT_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
@@ -988,6 +993,24 @@ finally:
                                 self.assertEqual(actual["request"]["stage"],"ANALYSIS")
                                 self.assertEqual(actual["request"]["request_sha256"],
                                     actual_preview["preview"]["next_step"]["context_sha256"])
+                                # Use the actual committed child receipt, not
+                                # the new request alone, for inherited evidence.
+                                first_receipt=journal.receipt(replay,pair2,sid2,codec.PROFILE_SHA256,1,
+                                    recovery_wire.request_digest(request),can_read=lambda:True,contract_sha256=sha2)
+                                self.assertEqual(first_receipt["result"],actual)
+                                template=legacy.trading_lab_template(actual["request"])
+                                claims=[dict(field=k,value=v,unit=legacy.HLT_MEASUREMENT_UNITS[k])
+                                    for k,v in template["observed"].items()]
+                                analysis_args=dict(state=state,parent_run=saved,ledger_rows=ledger._rows()[1],
+                                    evidence=e,candidate=auth,preview=actual_preview["preview"],
+                                    child_receipt=first_receipt["result"],now=103)
+                                review=manifest.inherited_first_analysis_fixture(claims=claims,**analysis_args)
+                                self.assertEqual(review["review"]["status"],"ALL_TYPED_VALUES_MATCH")
+                                self.assertEqual(review["authority"],"NOT_ESTABLISHED")
+                                wrong_claims=[dict(c) for c in claims];wrong_claims[0]["value"]+=1
+                                self.assertEqual(manifest.inherited_first_analysis_fixture(
+                                    claims=wrong_claims,**analysis_args)["review"]["status"],"HOLD_MISMATCH")
+                                print("RCV01_INHERITED_ANALYSIS_RECEIPT PASS original verified compute and actual child context no repeat",flush=True)
                             if actual["state"]=="NEED_DECISION":
                                 self.assertEqual(step["writes"],())
                                 self.assertLess(judgments,judgment_cap)

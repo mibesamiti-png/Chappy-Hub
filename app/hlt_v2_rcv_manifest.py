@@ -1006,6 +1006,40 @@ class RecoveryControllerFixture:
             return answer
         finally:self.lock.release()
 
+    def stop_peer(self):
+        """One signed STOP after local accounting closure. No retry."""
+        from app import hlt_v2_client as client
+        import secrets
+        from copy import deepcopy
+        need(self.lock.acquire(blocking=False),"RCV_CONTROLLER_BUSY")
+        try:
+            self._current()
+            p=self.pairing
+            req=dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
+                pairing_id=p.pairing_id,session_id=p.session_id,request_id=secrets.token_hex(16),
+                issued=self.now(),op="stop",seq=None,body={})
+            def intent(state):
+                run=state["runs"][self.rt.id]
+                row=run.get("rcv_controller_fixture",{})
+                need(row.get("binding")==self.binding and row.get("state")=="ACCOUNTING_CLOSED"
+                    and row.get("pending") is None and row.get("answer") is None
+                    and "rcv_stop_review" not in run,"RCV_STOP_ALREADY_ATTEMPTED")
+                run["rcv_stop_review"]=dict(state="ATTEMPTED_HOLD",request=deepcopy(req))
+            self.rt.store.change(intent)
+            self._current()
+            raw=self.transport(codec.sign_request(req,p.key,pairing_id=p.pairing_id,
+                session_id=p.session_id,now=self.now()))
+            result=client.validate_response(raw,p.key,req)
+            need(result["state"]=="STOPPED","RCV_STOP_UNCONFIRMED")
+            def commit(state):
+                run=state["runs"][self.rt.id];record=run["rcv_stop_review"]
+                need(record==dict(state="ATTEMPTED_HOLD",request=req),"RCV_STOP_CHANGED")
+                run["rcv_stop_review"]=dict(record,state="SIGNED_STOP_OBSERVED",response_hex=raw.hex())
+            self.rt.store.change(commit)
+            self.rt.data=self.rt.store.read()["runs"][self.rt.id]
+            return result
+        finally:self.lock.release()
+
     def finish(self):
         self._current()
         with self.rt.store.lock:
@@ -1268,3 +1302,93 @@ def read_activation_review_ack(store,base,parent,*,pairing,now):
             ack_sha256=hashlib.sha256(raw).hexdigest())
         return rows[parent]
     return store.change(accept)
+
+RECOVERY_CLOSURE_REVIEW="rcv01-recovery-closure-review.json"
+_CLOSURE_DOMAIN=b"RCV01-RECOVERY-CLOSURE-REVIEW-V1"
+
+def accept_recovery_closure_review(store,base,run_id,*,parent_run_id,evidence,candidate,
+        parent_ledger_rows,child_ledger_rows,pairing,intent,ready_host,expected_snapshot_sha256=None):
+    """Independently reconcile signed peer closure with retained Hub records.
+
+    Historical observation only, no current authorization or second-generation
+    continuation. The peer snapshot is attested by Lab; a supplied independent
+    expected snapshot digest is additionally compared (used in fixed fixture).
+    """
+    from app import hlt_v2_provider as provider,hlt_v2_client as client
+    from pathlib import Path
+    import os,stat,hmac,json
+    state=store.read();run=state["runs"][run_id];parent=state["runs"][parent_run_id]
+    r=run.get("rcv_controller_fixture",{})
+    need(r.get("state")=="ACCOUNTING_CLOSED" and r.get("pending") is None
+        and r.get("answer") is None and "rcv_closure_review" not in run,
+        "RCV_CLOSURE_NOT_OUTSTANDING")
+    stop=run.get("rcv_stop_review")
+    need(exact(stop,("state","request","response_hex")) and stop["state"]=="SIGNED_STOP_OBSERVED",
+        "RCV_CLOSURE_STOP_REQUIRED")
+    child=candidate["child"]
+    need(pairing.pairing_id==child["pairing_id"] and pairing.session_id==child["session_id"]
+        and stop["request"]["op"]=="stop"
+        and stop["request"]["pairing_id"]==pairing.pairing_id
+        and stop["request"]["session_id"]==pairing.session_id
+        and client.validate_response(bytes.fromhex(stop["response_hex"]),pairing.key,
+            stop["request"])["state"]=="STOPPED","RCV_CLOSURE_STOP_REQUIRED")
+    # Recheck accounting from actual retained authenticated receipts and ledger.
+    # The observation is historical, so use the original finite issue time.
+    accounting=child_accounting_fixture(state,parent,run,evidence,candidate,
+        parent_ledger_rows,child_ledger_rows,pairing,now=candidate["issued"])
+    need(accounting["pending_request"] is None,"RCV_CLOSURE_PENDING")
+    history=run["rcv_fixture_receipts"];entries=[];last=None
+    for seq,x in enumerate(history,1):
+        req=x["request"]
+        last=client.validate_response(bytes.fromhex(x["response_hex"]),pairing.key,req)
+        entries.append(dict(seq=seq,request_sha256=codec.request_digest(req),
+            result_sha256=codec.journal_result_digest(last)))
+    prefix=provider.common_prefix_proof(pairing_id=child["pairing_id"],session_id=child["session_id"],
+        contract_sha256=child["contract_sha256"],entries=entries)
+    need(last is not None and run["turns"]==run["tools"]==len(entries)
+        and run["requests"]==accounting["committed_judgments"],"RCV_CLOSURE_COUNTERS")
+    base=Path(base)
+    need(base.is_absolute() and base.is_dir(),"RCV_ACTIVATION_BASE")
+    for p in (base,*base.parents):
+        info=p.lstat()
+        need(stat.S_ISDIR(info.st_mode) and not p.is_symlink()
+            and not getattr(info,"st_file_attributes",0)&0x400,"RCV_ACTIVATION_BASE")
+    path=base/RECOVERY_CLOSURE_REVIEW
+    info=path.lstat()
+    need(stat.S_ISREG(info.st_mode) and not path.is_symlink()
+        and not getattr(info,"st_file_attributes",0)&0x400 and 0<info.st_size<=8192,
+        "RCV_CLOSURE_FILE")
+    with path.open("rb") as stream:raw=stream.read(8193)
+    value=codec.decode(raw,ceiling=8192)
+    need(exact(value,("body","mac")) and _hex(value["mac"]),"RCV_CLOSURE_MAC")
+    body=value["body"]
+    need(hmac.compare_digest(value["mac"],codec._mac(_CLOSURE_DOMAIN,pairing.key,body)),
+        "RCV_CLOSURE_MAC")
+    snapshot_sha=body.get("snapshot_sha256")
+    need(_hex(snapshot_sha) and (expected_snapshot_sha256 is None or
+        expected_snapshot_sha256==snapshot_sha),"RCV_CLOSURE_SNAPSHOT")
+    terminal=hashlib.sha256(json.dumps(last,sort_keys=True,ensure_ascii=True,allow_nan=False,
+        separators=(",",":")).encode()).hexdigest() if last["state"] in ("COMPLETE","STOPPED") else None
+    b=evidence["budget"]
+    expected=dict(schema=1,purpose="RCV01_RECOVERY_CLOSURE_REVIEW",
+        authority="NOT_ESTABLISHED",state="CLOSED_LOCAL_ONLY",
+        parent_use_sha256=evidence["parent_use_sha256"],child=child,
+        intent_sha256=intent["record_sha256"],ready_host_sha256=ready_host["record_sha256"],
+        baseline_sha256=intent["baseline_sha256"],common_prefix_sha256=prefix["common_prefix_sha256"],
+        snapshot_sha256=snapshot_sha,committed=len(entries),max_ticks=candidate["allowances"]["mutations"],
+        cumulative_mutations=b["mutations_used"]+len(entries),
+        cumulative_saved_decisions=b["judgments_used"]+accounting["committed_judgments"],
+        last_state=last["state"],terminal_sha256=terminal,provider_accounting="REQUIRED",
+        further_continuation="NOT_AUTHORIZED",automatic_retry=False)
+    need(codec.canonical(body)==codec.canonical(expected),"RCV_CLOSURE_MISMATCH")
+    result=dict(state="JOINT_CLOSURE_MATCH_REVIEW",authority="NOT_ESTABLISHED",
+        further_continuation="NOT_AUTHORIZED",automatic_retry=False,
+        peer_sha256=hashlib.sha256(raw).hexdigest(),peer=body,
+        cumulative_tokens=accounting["cumulative_tokens"],
+        snapshot_independently_matched=expected_snapshot_sha256 is not None)
+    def commit(dst):
+        need(dst["runs"][run_id]==run and dst["runs"][parent_run_id]==parent,
+            "RCV_CLOSURE_CHANGED")
+        dst["runs"][run_id]["rcv_closure_review"]=result
+    store.change(commit)
+    return result

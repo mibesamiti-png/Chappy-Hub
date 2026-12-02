@@ -1468,14 +1468,45 @@ finally:
                             print("RCV01_JOINT_CHILD_JOURNAL PASS two committed receipts exact cap duplicate and excess refused",flush=True)
                         # Stop through the signed wire after auditing the exact
                         # committed prefix. No later mutation or host reattach.
-                        stopped=rpc(dict(v=2,kind="request",profile_sha256=codec.PROFILE_SHA256,
-                            pairing_id=pair2,session_id=sid2,request_id=secrets.token_hex(16),
-                            issued=103,op="stop",seq=None,body={}))
+                        stopped=runner.stop_peer()
+                        with self.assertRaisesRegex(provider.BudgetError,"RCV_STOP_ALREADY_ATTEMPTED"):
+                            runner.stop_peer()
                         self.assertEqual(stopped["state"],"STOPPED")
                         self.assertTrue(journal.stopped(replay,pair2,sid2,codec.PROFILE_SHA256,contract_sha256=sha2))
                         self.assertTrue((replay/cycles.REVOKED).exists())
                         print("RCV01_JOINT_AUTHENTICATED_RESUME PASS signed loopback actual installed child receipts and stop",flush=True)
                     installed_after=snapshot(child_link.root)
+                    if full:
+                        closure_path=base/manifest.RECOVERY_CLOSURE_REVIEW
+                        closure_bytes=closure_path.read_bytes()
+                        self.assertEqual(codec.decode(closure_bytes),child_link.recovery_review.closure)
+                        # The independently projected pre-stop snapshot already
+                        # contains the terminal record; signed STOP adds revocation.
+                        expected_records=dict(projected)
+                        expected_records[cycles.REVOKED]=codec.canonical(dict(session_sha256=hashlib.sha256(
+                            json.dumps(child_session,sort_keys=True,ensure_ascii=True,allow_nan=False,
+                                separators=(",",":")).encode()).hexdigest()))
+                        expected_snapshot=hashlib.sha256(codec.canonical({name:hashlib.sha256(raw).hexdigest()
+                            for name,raw in expected_records.items()})).hexdigest()
+                        closure_args=dict(parent_run_id=rid,evidence=e,candidate=auth,
+                            parent_ledger_rows=ledger._rows()[1],child_ledger_rows=child_ledger._rows()[1],
+                            pairing=child_pair,intent=durable,ready_host=report["records"]["READY_HOST_ATTEMPT"],
+                            expected_snapshot_sha256=expected_snapshot)
+                        before_closure=account_store.read()
+                        with self.assertRaisesRegex(provider.BudgetError,"RCV_CLOSURE_SNAPSHOT"):
+                            manifest.accept_recovery_closure_review(account_store,base,child_runtime.id,
+                                **dict(closure_args,expected_snapshot_sha256="0"*64))
+                        self.assertEqual(account_store.read(),before_closure)
+                        closed=manifest.accept_recovery_closure_review(account_store,base,child_runtime.id,**closure_args)
+                        self.assertEqual(closed["state"],"JOINT_CLOSURE_MATCH_REVIEW")
+                        self.assertEqual(closed["peer"]["cumulative_mutations"],18)
+                        self.assertEqual(closed["peer"]["cumulative_saved_decisions"],8)
+                        self.assertEqual(closed["cumulative_tokens"],200)
+                        self.assertTrue(closed["snapshot_independently_matched"])
+                        with self.assertRaisesRegex(provider.BudgetError,"RCV_CLOSURE_NOT_OUTSTANDING"):
+                            manifest.accept_recovery_closure_review(account_store,base,child_runtime.id,**closure_args)
+                        self.assertEqual(closure_path.read_bytes(),closure_bytes)
+                        print("RCV01_JOINT_FINAL_CLOSURE PASS signed stop drain prefix snapshot terminal and 200 cumulative tokens",flush=True)
                     self.assertFalse(child_link.execution_allowed())
                     self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
                     self.assertFalse((child_link.root/desktop.EXECUTION_CLAIM).exists())

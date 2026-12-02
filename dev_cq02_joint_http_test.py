@@ -135,6 +135,21 @@ class JointHTTP(unittest.TestCase):
         with self.assertRaises(provider.BudgetError):
             hub.verify_fixture_child_proof(signed,e,a,**proof_args)
         print("RCV01_CHILD_PROOF_FIXTURE PASS role challenge key candidate expiry consumed parent refusal no authority",flush=True)
+        for role,challenge in (("HUB","a"*32),("LAB","b"*32)):
+            opts=dict(proof_args,role=role,challenge=challenge)
+            left=hub.fixture_child_proof(e2,a2,**opts)
+            right=lab.fixture_child_proof(p2,a2,**opts)
+            self.assertEqual(codec.canonical(left),codec.canonical(right))
+            self.assertEqual(hub.verify_fixture_child_proof(right,e2,a2,**opts),
+                             lab.verify_fixture_child_proof(left,p2,a2,**opts))
+            for peer,proof,ev,error in ((hub,right,e2,provider.BudgetError),(lab,left,p2,ValueError)):
+                for changed in (dict(key=b"x"*32),dict(role="LAB" if role=="HUB" else "HUB"),
+                                dict(challenge="c"*32),dict(now=900),
+                                dict(consumed_parent_ids=frozenset({e2["parent_use_sha256"]}))):
+                    with self.assertRaises(error):
+                        peer.verify_fixture_child_proof(proof,ev,a2,**dict(opts,**changed))
+        print("RCV01_MUTUAL_PROOF_MATCH PASS independent HUB and LAB canonical MAC bytes cross verification",flush=True)
+
 
         from concurrent.futures import ThreadPoolExecutor
         claim_args={k:v for k,v in args.items() if k!="consumed_parent_ids"}
@@ -479,6 +494,42 @@ finally:
                     self.assertEqual(snapshot(old.root),before)
                     self.assertEqual(hs.read(),state)
                     self.assertEqual(f.computations,1)
+
+                    # Pure authentication comparison over the actual stopped
+                    # parent's candidate. Key/challenges are disposable fixture
+                    # inputs, NOT protected child key provenance or live wire.
+                    peer_auth=lab_manifest.child_authorization(e,child,**opts)
+                    self.assertEqual(codec.canonical(auth),codec.canonical(peer_auth))
+                    proofs=[]
+                    for role,signer,verifier,challenge in (
+                            ("HUB",manifest,lab_manifest,"a"*32),
+                            ("LAB",lab_manifest,manifest,"b"*32)):
+                        proof_args=dict(key=b"k"*32,role=role,challenge=challenge,
+                            now=103,consumed_parent_ids=frozenset())
+                        proof=signer.fixture_child_proof(e,auth,**proof_args)
+                        self.assertEqual(verifier.verify_fixture_child_proof(proof,e,peer_auth,**proof_args),
+                            dict(state="PROOF_MATCH_FIXTURE_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+                        proofs.append((verifier,proof,proof_args))
+                    # A separate disposable claim store, not either live
+                    # parent's state. A successful proof does not grant work.
+                    claim_store=Store(FileFixtureVault(base/"rcv-claim-fixture.json"))
+                    claim_opts={k:v for k,v in opts.items() if k!="consumed_parent_ids"}
+                    hold=manifest.fixture_claim(claim_store,e,child,**claim_opts)
+                    self.assertEqual(hold["state"],"HOLD_REVIEW")
+                    self.assertEqual(hold["authority"],"NOT_ESTABLISHED")
+                    self.assertEqual({k:v for k,v in hold.items() if k!="authority"},
+                        lab_manifest.fixture_claim_record({},e,child,**claim_opts))
+                    persisted=claim_store.read()
+                    consumed=frozenset(persisted[manifest.FIXTURE_CLAIMS])
+                    for verifier,proof,proof_args in proofs:
+                        with self.assertRaisesRegex(ValueError,"PARENT_CONSUMED"):
+                            verifier.verify_fixture_child_proof(proof,e,auth,
+                                **dict(proof_args,consumed_parent_ids=consumed))
+                    self.assertEqual(claim_store.read(),persisted)
+                    self.assertEqual(snapshot(fresh.root),closed_after)
+                    self.assertEqual(hs.read(),state)
+                    self.assertEqual(f.computations,1)
+                    print("RCV01_PROTECTED_PARENT_MUTUAL_HOLD PASS actual parent candidate mutual proof consumed replay refused",flush=True)
                     print("RCV01_PROTECTED_PARENT_PREVIEW PASS closed desktop binding independent accounting fixed result preserved",flush=True)
                     return
                 self.assertEqual(saved["hlt_terminal"]["completed_cycles"],2)

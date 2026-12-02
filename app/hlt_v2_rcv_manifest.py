@@ -481,3 +481,56 @@ def fixture_accept_status(store,response,record,*,key,challenge,now):
         row["state"]="CONSUMED"
         return dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False)
     return store.change(tx)
+
+def reserve_first_child_fixture(store,evidence,candidate,*,parent_run_id,parent_ledger_rows,
+        child_run_id,pairing,project,now,provider_name,model,decision_sha256,request_body,day,
+        fixture_approved=False):
+    """Reuse existing reservation transaction with a verified cumulative gate.
+
+    Disposable first-reservation candidate only. Does not dispatch or grant;
+    the caller supplies an isolated fixture Store and historical ledger
+    snapshot. Subsequent reservations require committed child decision and
+    ledger reconciliation, not an externally asserted count.
+    """
+    from app import hlt_v2_provider as provider,hlt_v2_contract as contract
+    from types import SimpleNamespace
+    need(fixture_approved is True,"RCV_CHILD_FIXTURE_APPROVAL")
+    need(evidence["budget"]["policy"]==provider.REPORTED_POLICY
+         and evidence["storage_binding_sha256"] is None,"RCV_CHILD_FIXTURE_SCOPE")
+    class CheckedStore:
+        def change(self,action):
+            def checked(state):
+                runs=state.get("runs",{})
+                parent=runs.get(parent_run_id);run=runs.get(child_run_id)
+                need(type(parent) is dict and type(run) is dict
+                     and parent_run_id!=child_run_id
+                     and parent.get("project")==run.get("project")==project,
+                     "RCV_CHILD_RUN_BINDING")
+                proof=local_budget_checkpoint(state,parent,parent_ledger_rows)
+                pb=parent["hlt_v2_memory_binding"]["journal"]
+                need(all(pb.get(k)==evidence["parent"][k] for k in IDENTITY),
+                     "RCV_CHILD_PARENT_ACCOUNTING")
+                binding=provider.ExecutionConsent._binding(state,pairing,project)
+                need(all(binding[k]==candidate["child"][k] for k in IDENTITY)
+                     and run.get("conversation")=="hlt-v2:"+pairing.session_id,
+                     "RCV_CHILD_RUN_BINDING")
+                pin=contract.read_pin(SimpleNamespace(read=lambda:state),pairing.key,
+                    "HUB",pairing.pairing_id,pairing.session_id)
+                expected=dict(journal={k:binding[k] for k in IDENTITY+("project","app","port")},
+                    pin_sha256=pin["sha256"],project_root_sha256=binding["project_root_sha256"])
+                need(run.get("hlt_v2_memory_binding")==expected,"RCV_CHILD_RUN_BINDING")
+                need(run.get("requests")==0 and not any(
+                    r.get("run_id")==child_run_id for r in state.get(provider.ROOT,{}).values()),
+                    "RCV_CHILD_PRIOR_ATTEMPT_REVIEW")
+                a=candidate["allowances"]
+                need(run.get("budget")==dict(turns=a["mutations"],tools=a["mutations"],
+                    requests=a["reservations"],tokens=a["tokens"],
+                    seconds=candidate["expires"]-candidate["issued"]),
+                    "RCV_CHILD_RUNTIME_CAP")
+                child_budget_gate(evidence,candidate,parent_proof=proof,state=state,
+                    run=run,committed_judgments=0,now=now)
+                return action(state)
+            return store.change(checked)
+    return provider.ReportedReservations(CheckedStore(),approved_policy=provider.REPORTED_POLICY).reserve(
+        run_id=child_run_id,provider=provider_name,model=model,decision_sha256=decision_sha256,
+        request_body=request_body,day=day,authorized=lambda:fixture_approved is True)

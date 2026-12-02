@@ -771,6 +771,56 @@ finally:
                     self.assertEqual(gate["authority"],"NOT_ESTABLISHED")
                     self.assertEqual(hs.read(),child_hub_state)
                     print("RCV01_LAB_ACTIVATION_HOLD_MATCH PASS durable peer record parent budget no authority",flush=True)
+                    # Exercise the real reservation write transaction using
+                    # an isolated copy of the actual parent accounting state.
+                    from app import hlt_v2_contract as rc_contract
+                    pin=rc_contract.read_pin(hs,child_pair.key,"HUB",
+                        child_pair.pairing_id,child_pair.session_id)
+                    actual_binding=provider.ExecutionConsent._binding(budget_state,child_pair,"fixture")
+                    child_run["hlt_v2_memory_binding"]=dict(
+                        journal={k:actual_binding[k] for k in manifest.IDENTITY+("project","app","port")},
+                        pin_sha256=pin["sha256"],
+                        project_root_sha256=actual_binding["project_root_sha256"])
+                    aa=auth["allowances"]
+                    child_run.update(phase="checkpoint",state="running",
+                        budget=dict(turns=aa["mutations"],tools=aa["mutations"],
+                            requests=aa["reservations"],tokens=aa["tokens"],
+                            seconds=auth["expires"]-auth["issued"]))
+                    reserve_store=Store(FileFixtureVault(base/"child-budget-fixture.json"))
+                    reserve_store.change(lambda dst:dst.update(deepcopy(budget_state)))
+                    reserve_args=dict(parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],
+                        child_run_id=child_run["id"],pairing=child_pair,project="fixture",
+                        now=103,provider_name="GPT",model="fixture-gpt",
+                        decision_sha256=actual_preview["preview"]["next_step"]["context_sha256"],
+                        request_body=b'{"fixture":"no network"}',day="2026-12-02",
+                        fixture_approved=True)
+                    reserved_before=reserve_store.read()
+                    for changes in (dict(fixture_approved=False),dict(pairing=p),dict(now=auth["expires"])):
+                        with self.assertRaises(provider.BudgetError):
+                            manifest.reserve_first_child_fixture(reserve_store,e,auth,
+                                **dict(reserve_args,**changes))
+                        self.assertEqual(reserve_store.read(),reserved_before)
+                    reservation=manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
+                    after_reserve=reserve_store.read()
+                    self.assertEqual(after_reserve[provider.ROOT][reservation]["state"],"PENDING")
+                    self.assertEqual(after_reserve["runs"][child_run["id"]]["requests"],1)
+                    self.assertEqual(after_reserve["runs"][rid],reserved_before["runs"][rid])
+                    self.assertEqual({k:after_reserve[provider.ROOT][k] for k in reserved_before[provider.ROOT]},
+                        reserved_before[provider.ROOT])
+                    with self.assertRaisesRegex(provider.BudgetError,"PRIOR_ATTEMPT_REVIEW"):
+                        manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
+                    self.assertEqual(reserve_store.read(),after_reserve)
+                    # No real dispatch. Unknown settlement remains HOLD.
+                    account=provider.ReportedReservations(reserve_store,approved_policy=provider.REPORTED_POLICY)
+                    self.assertEqual(account.settle(reservation,None),"UNKNOWN")
+                    unknown=reserve_store.read()
+                    self.assertEqual(unknown["runs"][child_run["id"]]["usage_missing"],1)
+                    with self.assertRaisesRegex(provider.BudgetError,"PRIOR_ATTEMPT_REVIEW"):
+                        manifest.reserve_first_child_fixture(reserve_store,e,auth,**reserve_args)
+                    self.assertEqual(reserve_store.read(),unknown)
+                    self.assertEqual(hs.read(),child_hub_state)
+                    print("RCV01_FIRST_CHILD_RESERVATION PASS actual parent lineage fresh pin atomic existing reservation no dispatch",flush=True)
+
                     # The Lab signs an exact durable HOLD observation using
                     # its new pairing key. Hub consumes its own outstanding
                     # query in one local transaction; no live wire or grant.

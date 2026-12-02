@@ -426,3 +426,58 @@ def compare_activation_intent_fixture(record,evidence,candidate,stage,hold,*,now
     row["record_sha256"]=digest("RCV01-ACTIVATION-INTENT-FIXTURE-V1",row)
     need(codec.canonical(record)==codec.canonical(row),"RCV_ACTIVATION_RECORD_MISMATCH")
     return dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False)
+
+# Read-only reconciliation: outstanding queries are local fixture state.
+# They cannot authorize activation, renewal, or an automatic repeat.
+FIXTURE_STATUS_QUERIES="rcv01_fixture_status_queries_v1"
+
+def fixture_status_query(store,record,*,now):
+    import secrets
+    need(type(record) is dict and record.get("state")=="HOLD_REVIEW"
+         and record.get("authority")=="NOT_ESTABLISHED"
+         and all(_hex(record.get(k)) for k in ("parent_use_sha256","candidate_sha256","record_sha256"))
+         and number(now,1,2**63-61),"RCV_STATUS_INTENT")
+    challenge=secrets.token_hex(16)
+    def tx(state):
+        rows=state.setdefault(FIXTURE_STATUS_QUERIES,{})
+        need(type(rows) is dict and len(rows)<40 and challenge not in rows
+             and _hex(challenge,32) and challenge!="0"*32,"RCV_STATUS_QUERY")
+        req=dict(parent_use_sha256=record["parent_use_sha256"],
+            candidate_sha256=record["candidate_sha256"],challenge=challenge,issued=now)
+        rows[challenge]=dict(request=req,child=identity(record["child"]),
+            intent_sha256=record["record_sha256"],state="OUTSTANDING")
+        return req
+    return store.change(tx)
+
+def fixture_accept_status(store,response,record,*,key,challenge,now):
+    """Verify and consume a locally outstanding query once; never grant work."""
+    import hmac
+    need(type(key) is bytes and len(key)==32 and _hex(challenge,32)
+         and number(now,1,2**63-1),"RCV_STATUS_QUERY")
+    def tx(state):
+        rows=state.get(FIXTURE_STATUS_QUERIES,{})
+        row=rows.get(challenge)
+        need(exact(row,("request","child","intent_sha256","state"))
+             and row["state"]=="OUTSTANDING","RCV_STATUS_NOT_OUTSTANDING")
+        req=row["request"]
+        need(exact(req,("parent_use_sha256","candidate_sha256","challenge","issued"))
+             and req["challenge"]==challenge and number(req["issued"],1,now)
+             and now-req["issued"]<=60,"RCV_STATUS_EXPIRED")
+        need(type(record) is dict and record.get("state")=="HOLD_REVIEW"
+             and record.get("authority")=="NOT_ESTABLISHED"
+             and record.get("record_sha256")==row["intent_sha256"]
+             and record.get("parent_use_sha256")==req["parent_use_sha256"]
+             and record.get("candidate_sha256")==req["candidate_sha256"]
+             and record.get("child")==row["child"],"RCV_STATUS_INTENT")
+        body=dict(schema=1,purpose="RCV01_ACTIVATION_STATUS_FIXTURE",authority="NOT_ESTABLISHED",
+            parent_use_sha256=req["parent_use_sha256"],candidate_sha256=req["candidate_sha256"],
+            child=row["child"],challenge=challenge,request_issued=req["issued"],
+            intent_sha256=row["intent_sha256"],state="HOLD_REVIEW",automatic_retry=False)
+        tag=hmac.new(key,b"RCV01-ACTIVATION-STATUS-FIXTURE-V1\x00"+codec.canonical(body),
+            hashlib.sha256).hexdigest()
+        need(exact(response,("body","mac")) and _hex(response["mac"])
+             and codec.canonical(response["body"])==codec.canonical(body)
+             and hmac.compare_digest(response["mac"],tag),"RCV_STATUS_MISMATCH")
+        row["state"]="CONSUMED"
+        return dict(state="MATCH_HOLD_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False)
+    return store.change(tx)

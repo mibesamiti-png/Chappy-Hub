@@ -771,6 +771,46 @@ finally:
                     self.assertEqual(gate["authority"],"NOT_ESTABLISHED")
                     self.assertEqual(hs.read(),child_hub_state)
                     print("RCV01_LAB_ACTIVATION_HOLD_MATCH PASS durable peer record parent budget no authority",flush=True)
+                    # The Lab signs an exact durable HOLD observation using
+                    # its new pairing key. Hub consumes its own outstanding
+                    # query in one local transaction; no live wire or grant.
+                    status_store=Store(FileFixtureVault(base/"status-query-fixture.json"))
+                    registry=base/recovery.ACTIVATION_REGISTRY_FIXTURE
+                    registry_before=registry.read_bytes()
+                    query=manifest.fixture_status_query(status_store,durable,now=103)
+                    response=recovery.activation_status_fixture(child_link,**query)
+                    status_before=status_store.read()
+                    verify_args=dict(key=child_pair.key,challenge=query["challenge"],now=103)
+                    for bad,changed in ((response,dict(key=p.key)),
+                        (dict(response,body=dict(response["body"],state="READY")),{}),
+                        (response,dict(now=164))):
+                        with self.assertRaises(provider.BudgetError):
+                            manifest.fixture_accept_status(status_store,bad,durable,
+                                **dict(verify_args,**changed))
+                        self.assertEqual(status_store.read(),status_before)
+                    accepted=manifest.fixture_accept_status(status_store,response,durable,**verify_args)
+                    self.assertEqual(accepted,dict(state="MATCH_HOLD_ONLY",
+                        authority="NOT_ESTABLISHED",automatic_retry=False))
+                    status_saved=status_store.read()
+                    with self.assertRaisesRegex(provider.BudgetError,"NOT_OUTSTANDING"):
+                        manifest.fixture_accept_status(status_store,response,durable,**verify_args)
+                    self.assertEqual(status_store.read(),status_saved)
+                    # A fresh diagnostic query after expiry must not renew it.
+                    before_clock=child_link.now
+                    late=auth["expires"]+1
+                    try:
+                        child_link.now=lambda:late
+                        late_query=manifest.fixture_status_query(status_store,durable,now=late)
+                        late_response=recovery.activation_status_fixture(child_link,**late_query)
+                        self.assertEqual(manifest.fixture_accept_status(status_store,late_response,durable,
+                            key=child_pair.key,challenge=late_query["challenge"],now=late),accepted)
+                    finally:
+                        child_link.now=before_clock
+                    self.assertEqual(registry.read_bytes(),registry_before)
+                    self.assertEqual(snapshot(child_link.root),child_before)
+                    self.assertEqual(hs.read(),child_hub_state)
+                    print("RCV01_ACTIVATION_STATUS_MATCH PASS actual peer key one-use local query expiry diagnostic no authority",flush=True)
+
                     print("RCV01_LAB_NONEMPTY_STAGE_MATCH PASS independent stage marker and actual fixed result bytes",flush=True)
                     def write_once(path,raw):
                         path.parent.mkdir(parents=True,exist_ok=True)

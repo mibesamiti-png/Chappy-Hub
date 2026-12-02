@@ -407,6 +407,20 @@ finally:
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp).resolve()
             crypto=lambda data,protect:data
+            vault_factory=FileFixtureVault
+            real_dpapi=full and os.name=="nt"
+            if real_dpapi:
+                # Reuse the exact existing Hub vault and signed Lab primitive.
+                # Redirect paths BEFORE any read/write; never touch owner data.
+                import importlib.util
+                from dev_siwc_live_probe import WindowsVault
+                spec=importlib.util.spec_from_file_location("joint_lab_windows_vault",
+                    Path(LAB)/"operations/runner_dist/vault.py")
+                lab_vault=importlib.util.module_from_spec(spec);spec.loader.exec_module(lab_vault)
+                crypto=lab_vault.dpapi
+                def vault_factory(path):
+                    v=WindowsVault();v.path=path.with_suffix(".dpapi")
+                    return v
             owner=NS(path=str(base/"jobs.sqlite3"),busy=False,resident=False,
                 parquet_busy=False,catalog_busy=False,folder_dialog=None,closing=False,
                 saved_token="fixture-auth",token=NS(get=lambda:"fixture-auth"),
@@ -430,10 +444,10 @@ finally:
             owner.hlt_link=fresh
             self.assertEqual(fresh.root,path.parent)
             self.assertEqual(trials.roots(base),(old.root,fresh.root))
-            hs=Store(FileFixtureVault(base/"hub.json"))
+            hs=Store(vault_factory(base/"hub.json"))
             hs.change(lambda state:state.setdefault("projects",{}).update(fixture={"root":str(base)}))
-            p=client.import_protected_pairing(path,unprotect=lambda raw:raw)
-            prior=client.import_protected_pairing(old_path,unprotect=lambda raw:raw)
+            p=client.import_protected_pairing(path,unprotect=lambda raw:crypto(raw,False))
+            prior=client.import_protected_pairing(old_path,unprotect=lambda raw:crypto(raw,False))
             self.assertNotEqual(p.session_id,prior.session_id)
             self.assertNotEqual(p.pairing_id,prior.pairing_id)
             self.assertNotEqual(p.key,prior.key)
@@ -468,7 +482,7 @@ finally:
                 from app.deepseek_provider import DeepSeekClient
                 from unittest.mock import patch
                 import time
-                ledger=Ledger(FileFixtureVault(base/"ledger.json"))
+                ledger=Ledger(vault_factory(base/"ledger.json"))
                 ledger_lock=threading.RLock();scheduler=Scheduler()
                 roles={stage:dict(provider="DeepSeek",model="deepseek-flash") if stage in ("CRITIQUE","REASSESS")
                        else dict(provider="GPT",model="fixture-gpt") for stage in legacy.STAGES}
@@ -605,7 +619,7 @@ finally:
                     child_link=desktop.DesktopBinding(owner,runtime,now=lambda:103,crypto=crypto)
                     owner.hlt_link=child_link
                     self.assertEqual(child_link.root,child_path.parent)
-                    child_pair=client.import_protected_pairing(child_path,unprotect=lambda raw:raw)
+                    child_pair=client.import_protected_pairing(child_path,unprotect=lambda raw:crypto(raw,False))
                     child_record=pairing.load(child_link.root,crypto=crypto)
                     self.assertEqual(child_pair.key,bytes.fromhex(child_record["key_hex"]))
                     self.assertNotEqual(child_pair.key,p.key)
@@ -673,7 +687,7 @@ finally:
                     print("RCV01_ACTUAL_CHILD_REPREVIEW_JOINT PASS independent original quota actual child common lock old bytes unchanged",flush=True)
                     # Use the verified new pairing and transaction fixture
                     # together, with finite random challenges, not fixed ones.
-                    claim_store=Store(FileFixtureVault(base/"rcv-claim-fixture.json"))
+                    claim_store=Store(vault_factory(base/"rcv-claim-fixture.json"))
                     issued=manifest.fixture_issue_challenges(claim_store,e,auth,now=103)
                     expected_challenge=lab_manifest.fixture_challenge_record({}, {},e,peer_auth,
                         hub_challenge=issued["hub_challenge"],lab_challenge=issued["lab_challenge"],now=103)
@@ -833,7 +847,7 @@ finally:
                             requests=aa["reservations"],tokens=aa["tokens"],
                             seconds=auth["expires"]-auth["issued"])
                         child_run.update(phase="checkpoint",state="running",budget=asdict(child_budget))
-                        reserve_store=Store(FileFixtureVault(base/"child-budget-fixture.json"))
+                        reserve_store=Store(vault_factory(base/"child-budget-fixture.json"))
                         reserve_store.change(lambda dst:dst.update(deepcopy(budget_state)))
                         reserve_args=dict(parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],
                             child_run_id=child_run["id"],pairing=child_pair,project="fixture",
@@ -871,7 +885,7 @@ finally:
                         # The Lab signs an exact durable HOLD observation using
                         # its new pairing key. Hub consumes its own outstanding
                         # query in one local transaction; no live wire or grant.
-                        status_store=Store(FileFixtureVault(base/"status-query-fixture.json"))
+                        status_store=Store(vault_factory(base/"status-query-fixture.json"))
                         registry=base/recovery.ACTIVATION_REGISTRY_FIXTURE
                         registry_before=registry.read_bytes()
                         query=manifest.fixture_status_query(status_store,durable,now=103)
@@ -1068,7 +1082,7 @@ finally:
                                 # Actual fixed IPC file published by an independent
                                 # process. No key on command line, no mock mailbox.
                                 import subprocess
-                                dispatch_store=Store(FileFixtureVault(base/"activation-dispatch-review.json"))
+                                dispatch_store=Store(vault_factory(base/"activation-dispatch-review.json"))
                                 published_path=base/manifest.ACTIVATION_COMMAND_REVIEW
                                 def publish_process(directory,raw,function):
                                     script=("import sys; from app.hlt_v2_rcv_manifest import "+function+"; "
@@ -1162,7 +1176,7 @@ finally:
                                     manifest.proposal_approval_hint(dispatch_store,base,command_args,now=proposal["expires"])
                                 # A separate disposable Hub state simulates a lost
                                 # publication ACK. Do not write another real command.
-                                lost=Store(FileFixtureVault(base/"activation-lost-review.json"))
+                                lost=Store(vault_factory(base/"activation-lost-review.json"))
                                 lost.change(lambda dst:dst.update(deepcopy(dispatch_store.read())))
                                 def lost_ack(directory,raw):
                                     raise OSError("fixture lost publication acknowledgement")
@@ -1319,13 +1333,13 @@ finally:
                         self.assertEqual(installed_rows,[])
                         # Separate disposable Hub store and ledger for the first
                         # real accounted lifecycle. No external provider calls.
-                        account_store=Store(FileFixtureVault(base/"child-accounted-runtime.json"))
+                        account_store=Store(vault_factory(base/"child-accounted-runtime.json"))
                         account_store.change(lambda dst:dst.update(deepcopy(child_hub_state)))
                         child_runtime=Runtime(account_store,"hlt-v2:"+sid2,"fixture",child_budget,Control())
                         child_runtime.data.update(hlt_v2_memory_binding=deepcopy(child_run["hlt_v2_memory_binding"]),
                             provider_budget_policy=budget["policy"],state="running")
                         child_runtime.save()
-                        child_ledger=Ledger(FileFixtureVault(base/"child-accounted-ledger.json"))
+                        child_ledger=Ledger(vault_factory(base/"child-accounted-ledger.json"))
                         child_ledger_lock=threading.RLock()
                         controller_args=dict(parent_run_id=rid,parent_ledger_rows=ledger._rows()[1],
                             ledger=child_ledger,transport=lambda raw:client.loopback_post(child_port,raw),
@@ -1590,6 +1604,22 @@ finally:
                             manifest.accept_recovery_closure_review(account_store,base,child_runtime.id,**closure_args)
                         self.assertEqual(closure_path.read_bytes(),closure_bytes)
                         print("RCV01_JOINT_FINAL_CLOSURE PASS signed stop drain prefix snapshot terminal and 200 cumulative tokens",flush=True)
+                        if real_dpapi:
+                            # Same-user independent process verifies stored
+                            # recovery/accounting evidence, not secret output.
+                            import subprocess
+                            code=("import sys,json,hashlib,win32crypt; from pathlib import Path; "
+                                "v=json.loads(win32crypt.CryptUnprotectData(Path(sys.argv[1]).read_bytes(),None,None,None,1)[1]); "
+                                "print(hashlib.sha256(json.dumps(v,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode()).hexdigest())")
+                            for store in (hs,review_view.o.store,account_store):
+                                state_copy=store.read();blob=store.vault.path.read_bytes()
+                                self.assertNotEqual(blob,json.dumps(state_copy).encode())
+                                expected=hashlib.sha256(json.dumps(state_copy,sort_keys=True,
+                                    ensure_ascii=True,separators=(",",":")).encode()).hexdigest()
+                                result=subprocess.run([sys.executable,"-c",code,str(store.vault.path)],
+                                    capture_output=True,text=True,check=True,timeout=15)
+                                self.assertEqual(result.stdout.strip(),expected)
+                            print("RCV01_JOINT_WINDOWS_DPAPI PASS actual Hub vault and Lab protected pairing/approval across full scheduler closure",flush=True)
                     self.assertFalse(child_link.execution_allowed())
                     self.assertFalse((child_link.root/desktop.EXECUTION_CONSENT).exists())
                     self.assertFalse((child_link.root/desktop.EXECUTION_CLAIM).exists())

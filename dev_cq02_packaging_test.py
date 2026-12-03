@@ -245,7 +245,12 @@ def reader(url,limit):
 def spawn_phase(name,kwargs):
     # Real processes, but fixture adapters replace the remote transport and
     # instrument the exact application/helper entry points.
-    return real_popen([sys.executable,"-I",str(base/"driver.py"),str(root),name],**kwargs)
+    assert name in ("helper","reopen")
+    # CREATE_NO_WINDOW on Windows does not guarantee inherited stdout.
+    # Retain explicit per-process streams without changing the launch flags.
+    with (base/(name+".log")).open("xb") as log:
+        return real_popen([sys.executable,"-I",str(base/"driver.py"),str(root),name],
+            stdout=log,stderr=subprocess.STDOUT,**kwargs)
 if phase=="helper":
     import integrated_update_helper as helper
     assert (root/u.VERSION).read_text().strip()=="37"
@@ -330,10 +335,18 @@ else:
             env=dict(os.environ,LOCALAPPDATA=str(root/"private-appdata"))
             run=subprocess.run([sys.executable,"-I",str(driver),str(dest),"gui"],
                 cwd=dest,env=env,capture_output=True,text=True,timeout=75)
-            self.assertEqual(run.returncode,0,run.stdout+run.stderr)
-            self.assertIn("H07_HELPER_RELAUNCH PASS",run.stdout)
-            self.assertIn("H07_AUTO_REOPEN PASS",run.stdout)
-            print(run.stdout.strip())
+            logs={name:(root/(name+".log")).read_text(encoding="utf-8",errors="replace")
+                if (root/(name+".log")).is_file() else "<missing>" for name in ("helper","reopen")}
+            diagnostic=run.stdout+run.stderr+"\n"+"\n".join(name+": "+log for name,log in logs.items())
+            self.assertEqual(run.returncode,0,diagnostic)
+            self.assertIn("H07_HELPER_RELAUNCH PASS",logs["helper"],diagnostic)
+            self.assertIn("H07_AUTO_REOPEN PASS",logs["reopen"],diagnostic)
+            self.assertEqual((dest/integrated_update.VERSION).read_text().strip(),"38")
+            self.assertFalse((dest/integrated_update.PENDING).exists())
+            self.assertTrue((dest/integrated_update.BACKUP).is_file())
+            for name,sha in files.items():
+                self.assertEqual(hashlib.sha256((dest/name).read_bytes()).hexdigest(),sha,name)
+            print(diagnostic.strip())
 
 
     def test_versioned_setup_is_read_only_and_never_downgrades(self):

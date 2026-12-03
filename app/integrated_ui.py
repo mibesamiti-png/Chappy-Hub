@@ -1397,12 +1397,25 @@ class IntegratedApp(FoundationApp):
                 if v2:validate_development_inputs(workspace,job)
                 elif batch_objective(workspace,job) or (limited and workspace.path(job["objective_path"]).exists()):
                     raise ProtocolError("承認中に成果ファイルが変更されました")
-            d.grab_set();active.set();loaded.clear();resume_data.clear();records.clear();fill(log,"")
-            progress.configure(maximum=3*len(plan["jobs"]),value=0);tabs.select(1)
+            d.grab_set();active.set()
             import uuid
             try:
-                runtime=Runtime(self.store,old["conversation"] if old else "batch:"+uuid.uuid4().hex,pid,budget,control,lambda k,v:self.events.put((k,v)),run_id=resume_id)
+                # Keep admission and Runtime's read/save of the approved run
+                # under the same Store lock. It is reentrant inside Runtime.
+                with self.store.lock:
+                    latest=self.store.read()
+                    if latest.get("projects",{}).get(pid)!=project:
+                        raise ProtocolError("実行の直前にプロジェクト設定が変わりました")
+                    latest_runs=latest.get("runs",{})
+                    if resume_id:
+                        if latest_runs.get(resume_id)!=old:
+                            raise ProtocolError("実行の直前に再開記録が変わりました")
+                    elif batch_history_status(latest_runs,snap,pid)["status"]!="NEW":
+                        raise ProtocolError("実行の直前に同一指示の実行記録が作成されました")
+                    runtime=Runtime(self.store,old["conversation"] if old else "batch:"+uuid.uuid4().hex,pid,budget,control,lambda k,v:self.events.put((k,v)),run_id=resume_id)
             except Exception:active.clear();raise
+            loaded.clear();resume_data.clear();records.clear();fill(log,"")
+            progress.configure(maximum=3*len(plan["jobs"]),value=0);tabs.select(1)
             budget=runtime.budget
             runtime.github_write=bool(report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited,
                 batch_root=project["root"],batch_models=[gm_id,dm_id]);runtime.save()

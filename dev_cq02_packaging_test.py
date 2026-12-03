@@ -274,6 +274,26 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             with patch.object(app,"approve_dialog",return_value=False):start.invoke()
             assert not app.scheduler.jobs and not app.store.read().get("runs")
             print("H05_BATCH_MODAL_RECHECK PASS stop revoke refusal no runtime")
+            if phase=="clean":
+                from app.ai_collaboration import validate_development_inputs
+                admission=[False]
+                def admit_for_test(*args):
+                    admission[0]=True
+                    return True
+                def revoke_after_modal_checks(workspace,job):
+                    result=validate_development_inputs(workspace,job)
+                    if admission[0] and job["id"]=="source":
+                        app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=False))
+                    return result
+                with patch.object(app,"approve_dialog",side_effect=admit_for_test), \
+                        patch("app.ai_collaboration.validate_development_inputs",side_effect=revoke_after_modal_checks), \
+                        patch("tkinter.messagebox.showerror") as error:
+                    start.invoke()
+                    assert error.call_count==1 and "実行の直前" in str(error.call_args)
+                assert not app.scheduler.jobs and not app.store.read().get("runs")
+                assert not list(Path(project["root"]).iterdir())
+                app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=True))
+                print("H05_BATCH_RUNTIME_ADMISSION PASS late permission change no run or file",flush=True)
             # Only the provider network boundary is simulated; the existing
             # GPT/DeepSeek adapters, scoped tools and ledger actually run.
             from app.deepseek_provider import DeepSeekClient,MODELS
@@ -435,6 +455,7 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
                 if phase=="clean":
                     self.assertIn("H05_PREPARATION_RECHECK PASS",run.stdout)
                     self.assertIn("H05_BATCH_APPROVAL_BUDGET PASS",run.stdout)
+                    self.assertIn("H05_BATCH_RUNTIME_ADMISSION PASS",run.stdout)
                     self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
                     self.assertIn("H05_BATCH_GUI_COMPLETE PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)

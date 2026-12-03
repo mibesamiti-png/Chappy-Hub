@@ -319,6 +319,12 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             def one_approval(name,args):
                 approvals.append(name)
                 assert name=="固定ジョブ列の実行"
+                assert {k:args[k] for k in ("max_requests","max_seconds","max_turns","max_tools",
+                    "reported_token_stop_threshold")}==dict(max_requests=24,max_seconds=900,
+                    max_turns=6,max_tools=20,reported_token_stop_threshold=100000)
+                assert args["already_used"]==dict(turns=0,requests=0,seconds=0,tools=0,
+                    input_tokens=0,output_tokens=0,usage_missing=0)
+                assert "料金上限ではありません" in args["note"]
                 return True
             with patch.object(app,"approve_dialog",side_effect=one_approval), \
                     patch("app.siwc_desktop_core.ensure_session",return_value=object()), \
@@ -345,6 +351,9 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             assert approvals==["固定ジョブ列の実行"],approvals
             run=next(iter(app.store.read()["runs"].values()))
             receipt=run["development_acceptance"]
+            assert {k:run["budget"][k] for k in ("turns","requests","seconds","tools","tokens")}==dict(
+                turns=6,requests=24,seconds=900,tools=20,tokens=100000)
+            print("H05_BATCH_APPROVAL_BUDGET PASS shown limits match Runtime, tokens are not a price cap",flush=True)
             if boundary_case:
                 assert run["state"]=="stopped" and run["phase"]=="checkpoint",run.get("batch_summary")
                 assert (run["turns"],run["requests"],run["tools"],run["usage_missing"])==(3,5,2,0)
@@ -425,6 +434,7 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
                     "H07_HELD_UPDATE_REFUSAL PASS "+phase,run.stdout)
                 if phase=="clean":
                     self.assertIn("H05_PREPARATION_RECHECK PASS",run.stdout)
+                    self.assertIn("H05_BATCH_APPROVAL_BUDGET PASS",run.stdout)
                     self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
                     self.assertIn("H05_BATCH_GUI_COMPLETE PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)

@@ -1351,6 +1351,14 @@ class IntegratedApp(FoundationApp):
                 if len(files)!=1:raise ProtocolError("公式GitHub MCP実行ファイルが必要です")
                 base=self.writebase.get().strip();ProjectWriteTools(owner,repo,branch,base)
                 report_config=(str(files[0].resolve()),owner,repo,branch,base,token)
+            # Use the same finite budget in the approval and Runtime. A
+            # resumed run keeps its saved budget; it does not get fresh quota.
+            budget=Budget(**old["budget"]) if old else Budget(turns=3*len(plan["jobs"]),
+                requests=12*len(plan["jobs"]),tools=10*len(plan["jobs"]),
+                seconds=900,tokens=100000,interval=0,early_done=False)
+            budget.validate()
+            counted=("turns","requests","seconds","tools","input_tokens","output_tokens","usage_missing")
+            already_used={name:old[name] if old else 0 for name in counted}
             # A Tk modal can run other callbacks. Reset only BEFORE asking;
             # a later stop or boundary request must never be cleared by approval.
             control.stop.clear();boundary.clear()
@@ -1361,13 +1369,14 @@ class IntegratedApp(FoundationApp):
             try:
                 accepted=self.approve_dialog("固定ジョブ列の実行",{"snapshot":snap,"project":project["root"],
                 "acceptance_checkpoint":"1件完了後に試験用停止・保存状態を読み直して同一予算で再開（利用者の停止は尊重）" if acceptance and not docker_test and not resume_id else None,
-                "models":[gm_id,dm_id],"max_requests":12*len(plan["jobs"]),"max_seconds":900,
-                "report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
+                "models":[gm_id,dm_id],"max_requests":budget.requests,"max_seconds":budget.seconds,
+                "max_turns":budget.turns,"max_tools":budget.tools,"reported_token_stop_threshold":budget.tokens,
+                "already_used":already_used,"report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
                 "isolation":{"docker":runner.docker,"image":runner.image} if runner else None,"note":(
                     "v2：指定入力SHA・編集前SHA固定、成果ファイル1件/ジョブの新規作成または変更、固定モデルへの送信、指定された独立測定（Python実行判定は検証済みDocker内のみ）をこの実行限り一括承認。"
                     if v2 else "この実行限り、固定GPT・DeepSeekモデルへの課題・許可済み成果データ送信を一括承認。指定パスへのハッシュ一致の新規書込のみ。範囲外は停止。GitHub報告は別途承認。"
                     if limited else "各API送信・ファイル操作は個別承認。工程開始の重複確認なし。")
-                    +" DeepSeekは有料。最初の不一致で停止。トークン上限は処理中要求分を超える場合があります。"})
+                    +" DeepSeekは有料。最初の不一致で停止。トークン数はAPI報告値で停止判定し、料金上限ではありません。送信済みのリクエストにより時間・トークンの停止値を超える場合があります。"})
             finally:confirming[0]=False
             if not accepted or control.stop.is_set() or boundary.is_set() or not d.winfo_exists():return
             fresh=self.store.read()
@@ -1391,8 +1400,6 @@ class IntegratedApp(FoundationApp):
             d.grab_set();active.set();loaded.clear();resume_data.clear();records.clear();fill(log,"")
             progress.configure(maximum=3*len(plan["jobs"]),value=0);tabs.select(1)
             import uuid
-            budget=Budget(turns=3*len(plan["jobs"]),requests=12*len(plan["jobs"]),tools=10*len(plan["jobs"]),
-                          seconds=900,tokens=100000,interval=0,early_done=False)
             try:
                 runtime=Runtime(self.store,old["conversation"] if old else "batch:"+uuid.uuid4().hex,pid,budget,control,lambda k,v:self.events.put((k,v)),run_id=resume_id)
             except Exception:active.clear();raise

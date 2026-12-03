@@ -272,6 +272,134 @@ class G3Tests(unittest.TestCase):
         self.assertEqual(sent,[b"fixture"])
 
 
+    def test_rcv01_boundary_fault_matrix_persists_without_replay(self):
+        import threading
+        from unittest.mock import patch
+        from app.collaboration_ledger import Ledger
+        cases=("before_send","during_send","before_settlement","before_ledger","complete")
+        for k,case in enumerate(cases):
+            with self.subTest(case=case):
+                path=Path(self.tmp.name)/("rcv-%d.json"%k)
+                store=Store(FileFixtureVault(path))
+                rt=Runtime(store,"fixture-chat","fixture-project",
+                           Budget(tokens=100,requests=4),Control())
+                ledger=Ledger(FileFixtureVault(path.with_suffix(".ledger")))
+                calls=[]
+                response=dict(status="completed",output=[],usage=dict(input_tokens=10,output_tokens=15))
+                def send(raw):
+                    calls.append(raw)
+                    if case=="during_send":raise OSError("fixture")
+                    return response
+                kw=dict(provider="fixture",model="fixture-bounded",decision_sha256="a"*64,
+                    request_body=b"fixture",authorized=lambda:True,send=send,
+                    bound_adapter=fixture_bound,day=self.day)
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    if case=="before_send":
+                        stack.enter_context(patch.object(ledger,"begin",side_effect=OSError("fixture")))
+                    elif case=="before_settlement":
+                        stack.enter_context(patch.object(g3.Reservations,"settle",side_effect=OSError("fixture")))
+                    elif case=="before_ledger":
+                        stack.enter_context(patch.object(ledger,"record",side_effect=OSError("fixture")))
+                    if case=="complete":
+                        g3.execute_bounded_request(rt,ledger,threading.RLock(),**kw)
+                    else:
+                        with self.assertRaises(OSError):
+                            g3.execute_bounded_request(rt,ledger,threading.RLock(),**kw)
+                saved=Store(FileFixtureVault(path)).read()
+                run=saved["runs"][rt.id];row=saved[g3.ROOT][run["strict_reservation_id"]]
+                marker=row["recovery"]
+                self.assertEqual(marker["phase"],dict(before_send="PREPARED",
+                    during_send="DISPATCH_INTENT",before_settlement="RESPONSE_CAPTURED",
+                    before_ledger="ACCOUNTING_RECORDED",complete="LEDGER_RECORDED")[case])
+                self.assertEqual(len(calls),0 if case=="before_send" else 1)
+                if case in ("before_settlement","before_ledger","complete"):
+                    self.assertEqual(marker["response"],response)
+                else:self.assertNotIn("response",marker)
+                self.assertEqual(run["usage_missing"],1 if case in (
+                    "before_send","during_send","before_settlement") else 0)
+                self.assertEqual(run["input_tokens"],10 if case in ("before_ledger","complete") else 0)
+                self.assertEqual(run["requests"],1)
+                view=g3.recovery_assessment(saved,run,ledger._rows()[1])
+                self.assertFalse(view["automatic_retry"])
+                self.assertTrue(view["attempt_count_matches"])
+                item=view["reservations"][0]
+                self.assertEqual(item["diagnosis"],dict(before_send="REVIEW_PROVEN_PRE_DISPATCH",
+                    during_send="HOLD_DELIVERY_UNKNOWN",before_settlement="REVIEW_SAVED_RESPONSE_AND_ACCOUNTING",
+                    before_ledger="REVIEW_SAVED_RESPONSE_AND_ACCOUNTING",complete="REVIEW_SAVED_RESPONSE")[case])
+                self.assertEqual(item["usage_reconciled"],case=="complete")
+                if case=="complete":
+                    bad=copy.deepcopy(saved)
+                    bad[g3.ROOT][run["strict_reservation_id"]]["recovery"]["response"]["output"]=["changed"]
+                    with self.assertRaisesRegex(g3.BudgetError,"RECOVERY_RESPONSE_CHANGED"):
+                        g3.recovery_assessment(bad,bad["runs"][rt.id],ledger._rows()[1])
+                self.assertEqual(Store(FileFixtureVault(path)).read(),saved)
+        self.assertEqual(g3.recovery_response({"output":["x"*(129*1024)]})["capture"],"DIGEST_ONLY")
+
+    def test_rcv01_saved_ledger_reconciliation_is_local_and_idempotent(self):
+        import threading
+        from unittest.mock import patch
+        from app.collaboration_ledger import Ledger
+        ledger=Ledger(FileFixtureVault(Path(self.tmp.name)/"ledger-recovery.json"))
+        lock=threading.RLock();calls=[]
+        response=dict(status="completed",output=[],usage=dict(input_tokens=10,output_tokens=15))
+        def send(raw):
+            calls.append(raw)
+            return response
+        def execute(prompt,rt):
+            return g3.execute_bounded_request(rt,ledger,lock,provider="fixture",
+                model="fixture-bounded",decision_sha256="a"*64,request_body=b"fixture",
+                authorized=lambda:True,send=send,bound_adapter=fixture_bound,day=self.day)
+        with patch.object(ledger,"record",side_effect=OSError("fixture ledger failure")):
+            with self.assertRaises(OSError):self.rt.run("fixture",execute,lambda *_:None)
+        state=self.store.read();run=state["runs"][self.rt.id];rid=run["strict_reservation_id"]
+        row=state[g3.ROOT][rid];lid=row["ledger_id"]
+        self.assertEqual(row["state"],"SETTLED")
+        self.assertEqual(ledger._rows()[1][lid]["state"],"unknown")
+        def reconcile(allowed=True):
+            return g3.reconcile_saved_ledger(self.store,ledger,lock,run_id=self.rt.id,
+                reservation_id=rid,quiescent=lambda:allowed)
+        before=ledger._rows()[0]
+        with self.assertRaisesRegex(g3.BudgetError,"RECOVERY_BUSY"):reconcile(False)
+        self.assertEqual(ledger._rows()[0],before)
+        self.assertEqual(reconcile(),"RECONCILED")
+        after=ledger._rows()[0]
+        self.assertEqual(after["requests"][lid]["usage"]["input_tokens"],10)
+        self.assertEqual(after["requests"][lid]["recovery"]["previous_state"],"unknown")
+        self.assertEqual(reconcile(),"ALREADY_RECONCILED")
+        self.assertEqual(ledger._rows()[0],after)
+        self.assertEqual(self.store.read(),state)
+        self.assertEqual(calls,[b"fixture"])
+        self.assertEqual(len(ledger._rows()[1]),1)
+        view=g3.recovery_assessment(state,run,ledger._rows()[1])
+        self.assertTrue(view["reservations"][0]["usage_reconciled"])
+        bad=copy.deepcopy(after)
+        bad["requests"][lid]["usage"]["input_tokens"]=11
+        ledger.vault.save(bad)
+        with self.assertRaisesRegex(g3.BudgetError,"RECOVERY_LEDGER_CONFLICT"):reconcile()
+        self.assertEqual(ledger._rows()[0],bad)
+        self.assertEqual(self.store.read(),state)
+        self.assertEqual(calls,[b"fixture"])
+
+    def test_rcv01_common_prefix_canonical_and_exact(self):
+        entries=[dict(seq=1,request_sha256="a"*64,result_sha256="b"*64),
+                 dict(seq=2,request_sha256="c"*64,result_sha256="d"*64)]
+        kw=dict(pairing_id="1"*32,session_id="2"*32,contract_sha256="3"*64)
+        local=g3.common_prefix_proof(**kw,entries=entries)
+        payload=dict(schema=1,profile_sha256=codec.PROFILE_SHA256,**kw,entries=entries)
+        expected=hashlib.sha256(b"RCV01-COMMITTED-PREFIX-V1"+bytes([0])+
+            json.dumps(payload,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+        self.assertEqual(local,dict(schema=1,committed=2,common_prefix_sha256=expected))
+        self.assertEqual(g3.compare_common_prefix(local,local)["state"],"MATCH")
+        for peer in (g3.common_prefix_proof(**kw,entries=entries[:1]),
+            g3.common_prefix_proof(**dict(kw,session_id="4"*32),entries=entries),
+            g3.common_prefix_proof(**kw,entries=[dict(entries[0],result_sha256="f"*64),entries[1]])):
+            self.assertEqual(g3.compare_common_prefix(local,peer)["state"],"HOLD_REVIEW")
+        self.assertFalse(g3.compare_common_prefix(local,local)["automatic_retry"])
+        for bad in (entries[::-1],[dict(entries[0],result_sha256=None)],
+                    [dict(entries[0],seq=True)],[dict(entries[0],extra=1)]):
+            with self.assertRaises(g3.BudgetError):g3.common_prefix_proof(**kw,entries=bad)
+
     def test_old_foundation_distribution_without_v2_modules(self):
         import subprocess
         import zipfile

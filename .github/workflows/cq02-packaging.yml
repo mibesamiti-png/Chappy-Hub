@@ -1,7 +1,7 @@
 name: CQ02 integrated distribution compatibility
 on:
   push:
-    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202', 'chappy-work/cq02-ux-recovery-20261202']
+    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202', 'chappy-work/cq02-ux-recovery-20261202', 'chappy-work/rcv01-recovery-20261202']
     paths:
       - 'scripts/bundle_hlt.py'
       - 'app/integrated_ui.py'
@@ -37,7 +37,7 @@ jobs:
               return subprocess.check_output(["git","show",f"{ref}:{name}"])
           commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
           official=json.loads(blob("HEAD","integrated-update-manifest.json"))
-          assert official["revision"] in (35,36) and official["channel"]==CHANNEL
+          assert official["revision"] in (35,36,37) and official["channel"]==CHANNEL
           files={}
           for name in UPDATE_FILES:
               data=blob(commit,name)
@@ -69,12 +69,12 @@ jobs:
         if: runner.os == 'Linux'
         env:
           CHAPPY_QA01_TK: '1'
-        run: xvfb-run -a python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent
+        run: xvfb-run -a python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent dev_hlt_desktop_test.DesktopIntegrationTests.test_rcv01_actual_mixed_evidence_gui
       - name: Required guided GUI test (Windows)
         if: runner.os == 'Windows'
         env:
           CHAPPY_QA01_TK: '1'
-        run: python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent
+        run: python -m unittest -v dev_hlt_desktop_test.DesktopIntegrationTests.test_v2_guided_settings_one_picker_and_independent_consent dev_hlt_desktop_test.DesktopIntegrationTests.test_rcv01_actual_mixed_evidence_gui
 
       - uses: actions/checkout@v4
         with:
@@ -86,10 +86,16 @@ jobs:
         env:
           CHAPPY_HLT_V2_LAB: ${{ github.workspace }}/.cq-lab
         run: python -m unittest -v dev_cq02_control_test.ControlTests.test_desktop_exchange_with_independent_lab_http
+      - name: Install Windows DPAPI test dependency
+        if: runner.os == 'Windows'
+        run: python -m pip install pywin32
       - name: Required real v2 DPAPI handoff
         if: runner.os == 'Windows'
         env:
           CHAPPY_HLT_V2_LAB: ${{ github.workspace }}/.cq-lab
-        run: |
-          python -m pip install pywin32
-          python -m unittest -v dev_cq02_packaging_test.Packaging.test_real_v2_dpapi_cross_process
+        # A later test must not mask an earlier failure in PowerShell.
+        run: >-
+          python -m unittest -v
+          dev_cq02_packaging_test.Packaging.test_real_v2_dpapi_cross_process
+          dev_cq02_packaging_test.Packaging.test_rcv01_isolated_installed_gui_lifecycle
+          dev_cq02_packaging_test.Packaging.test_h07_automatic_update_helper_relaunch

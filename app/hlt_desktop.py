@@ -352,14 +352,57 @@ class DesktopLink:
             terminal=run.get('hlt_terminal') or {}
             rows.append(dict(session='v2:'+sid,project=intent.get('project'),deadline=cfg.get('deadline'),
                 authority=authority,runtime=run.get('state','NOT_STARTED'),terminal=terminal.get('state'),
-                scheduled=rid in jobs,blocked='v2 実AI有効化未承認' if not cfg.get('revoked') else None,
+                run_id=rid,scheduled=rid in jobs,blocked='v2 実AI有効化未承認' if not cfg else None,
                 state=intent.get('state','UNKNOWN'),ticks=len(ticks),max_ticks=cfg.get('max_ticks'),
                 requests=run.get('requests',0),max_decisions=cfg.get('max_decisions'),
                 tokens=run.get('input_tokens',0)+run.get('output_tokens',0),token_limit=cfg.get('tokens'),
-                cycles=last.get('completed_cycles'),reason=None,
+                cycles=terminal.get('completed_cycles',last.get('completed_cycles')),
+                reason=run.get('error') or terminal.get('reason') or last.get('reason'),
+                usage_missing=run.get('usage_missing'),
                 remote_stop=('STOPPED' if state.get('hlt_v2_stop_observations',{}).get(sid,{}).get('state')=='STOPPED'
                              else '未確認（v2）')))
         return rows
+
+    def evidence_ids(self,state):
+        # Keep legacy IDs stable; qualify v2 to avoid collisions.
+        return list(state.get('hlt_project_bindings',{}))+[
+            'v2:'+sid for sid in state.get('cq02_v2_setup_intents',{})]
+
+    def v2_evidence_view(self,state,sid):
+        # No network, consent creation, or public report. Reuse the installed
+        # bundle's historical journal validator, not a live peer connection.
+        h=self.hlt
+        h.require(sid.startswith('v2:'),'HLT_EVIDENCE_SELECTION')
+        key=sid[3:]
+        intent=state['cq02_v2_setup_intents'][key]
+        launch=state.get('hlt_v2_execution_launches',{}).get(key,{})
+        cfg=state.get('hlt_v2_execution_consents',{}).get(key,{})
+        rid=launch.get('run_id')
+        if not rid:
+            return dict(classification='LOCAL_ONLY_UNFINALIZED',session=sid,
+                outcome='NOT_STARTED' if not launch and not cfg else 'NEEDS_REVIEW',
+                authority='NOT_ESTABLISHED')
+        run=state['runs'][rid]
+        h.require(run.get('id')==rid and run.get('conversation')=='hlt-v2:'+key
+            and run.get('project')==intent.get('project'),'HLT_EVIDENCE_BINDING')
+        ticks,decisions=self.o.hlt_v2_saved_journals(state,run)
+        stop=state.get('hlt_v2_stop_observations',{}).get(key,{})
+        ledger=self.evidence_ledger()
+        assess=getattr(self.o,'hlt_v2_recovery_assessment',None)
+        recovery=assess(state,run,ledger,decisions) if assess else None
+        # Snapshot is read-only historical local verification, not a new
+        # independent signature or immutable final evidence capture.
+        return dict(classification='LOCAL_ONLY_VERIFIED_PROJECTION',
+            observed_at=int(time.time()),session=sid,scope=h.SCOPE,
+            runtime={k:run.get(k) for k in ('state','phase','error','requests','input_tokens',
+                'output_tokens','usage_missing','hlt_provider_attempts','hlt_terminal','hlt_memory_capture')},
+            revoked=cfg.get('revoked'),deadline=cfg.get('deadline'),
+            mutation_intents=len(ticks),mutation_receipts=sum(t.get('result') is not None for t in ticks),
+            decisions_committed=sum(x.get('answer') is not None for x in decisions),
+            ticks=[{k:t.get(k) for k in ('seq','request_sha256','result','result_sha256')} for t in ticks],
+            decisions=[{k:x.get(k) for k in ('cycle','stage','request_sha256','answer','answer_sha256')} for x in decisions],
+            stop={k:stop.get(k) for k in ('state','reason','at')},
+            provider_usage=session_usage(run,ledger),recovery=recovery,lab_db_save='UNVERIFIED')
 
     def evidence_source(self,state,sid):
         """Single Store snapshot; local only, deliberately excludes credentials/config."""
@@ -487,9 +530,13 @@ class DesktopLink:
         d=tk.Toplevel(self.o.root);d.title('保存済み証拠（暗号化ローカル専用）');d.geometry('700x480')
         footer=ttk.Frame(d);footer.pack(side='bottom',fill='x')
         ttk.Button(footer,text='閉じる',command=d.destroy).pack(side='right',padx=6,pady=6)
-        state=self.o.store.read();ids=list(state.get('hlt_project_bindings',{}))
+        state=self.o.store.read();ids=self.evidence_ids(state)
         chooser=ttk.Combobox(d,values=ids,state='readonly');chooser.pack(fill='x',padx=6,pady=4)
-        if ids:chooser.current(len(ids)-1)
+        if ids:
+            # Prefer latest executed v2, not a newer unexecuted setup.
+            executed=[i for i,sid in enumerate(ids) if sid.startswith('v2:')
+                and state.get('hlt_v2_execution_launches',{}).get(sid[3:],{}).get('run_id')]
+            chooser.current(executed[-1] if executed else len(ids)-1)
         info=tk.StringVar(value='実行を選択してください。公開・AI送信なし。')
         label=ttk.Label(d,textvariable=info,wraplength=650);label.pack(fill='x',padx=6)
         scroll=ttk.Scrollbar(d);scroll.pack(side='right',fill='y')
@@ -500,17 +547,28 @@ class DesktopLink:
                 if not 0<=chooser.current()<len(ids):return
                 sid=ids[chooser.current()]
                 fresh=self.o.store.read()
-                info.set(self.evidence_status(fresh,sid))
-                rec=self.verified_evidence(fresh,sid)
-                value=rec if rec is not None else {'classification':'LOCAL_ONLY_UNFINALIZED','evidence':self.evidence(sid)}
+                is_v2=sid.startswith('v2:')
+                save_btn.configure(state='disabled' if is_v2 else 'normal')
+                publish_btn.configure(state='disabled' if is_v2 else 'normal')
+                if is_v2:
+                    value=self.v2_evidence_view(fresh,sid)
+                    info.set('v2 保存記録の読取照合 / ローカル専用 / 新規権限なし'
+                        if value['classification']=='LOCAL_ONLY_VERIFIED_PROJECTION'
+                        else 'v2 未確定 / 保存状態を確認')
+                else:
+                    info.set(self.evidence_status(fresh,sid))
+                    rec=self.verified_evidence(fresh,sid)
+                    value=rec if rec is not None else {'classification':'LOCAL_ONLY_UNFINALIZED','evidence':self.evidence(sid)}
                 text.configure(state='normal');text.delete('1.0','end')
                 text.insert('1.0',json.dumps(value,ensure_ascii=False,indent=2));text.configure(state='disabled')
             except Exception:
+                save_btn.configure(state='disabled');publish_btn.configure(state='disabled')
                 info.set('NEEDS_REVIEW / 証拠読み取り失敗')
                 text.configure(state='normal');text.delete('1.0','end');text.configure(state='disabled')
         def save():
             if not 0<=chooser.current()<len(ids):return
             sid=ids[chooser.current()]
+            if sid.startswith('v2:'):return
             try:self.capture_evidence(sid)
             except Exception:self.evidence_failures.add(sid)
             refresh()
@@ -520,6 +578,7 @@ class DesktopLink:
                 h.require(not(self.closing or self.busy() or self.active() or o.scheduler.jobs or o.busy or o.lab_open or o.scheduler.updating),'HLT_BUSY')
                 h.require(0<=chooser.current()<len(ids),'HLT_REPORT_SELECTION')
                 sid=ids[chooser.current()]
+                h.require(not sid.startswith('v2:'),'HLT_REPORT_SELECTION')
                 record=self.verified_evidence(o.store.read(),sid)
                 h.require(record is not None and sid not in self.evidence_failures,'HLT_EVIDENCE_NOT_FINAL')
                 path,content=public_report_file(h,record)
@@ -552,9 +611,12 @@ class DesktopLink:
                 d.after(100,done)
             except Exception:
                 if d.winfo_exists():info.set('公開前提・保存証拠・GitHub設定を確認してください。送信・自動再試行なし。')
-        ttk.Button(footer,text='証拠を確定・照合',command=save).pack(side='left',padx=6,pady=6)
+        save_btn=ttk.Button(footer,text='証拠を確定・照合',command=save)
+        save_btn.pack(side='left',padx=6,pady=6)
         ttk.Button(footer,text='表示更新',command=refresh).pack(side='left',padx=6,pady=6)
-        ttk.Button(footer,text='公開集計をGitHubへ',command=publish).pack(side='left',padx=6,pady=6)
+        publish_btn=ttk.Button(footer,text='公開集計をGitHubへ',command=publish)
+        publish_btn.pack(side='left',padx=6,pady=6)
+        self.evidence_controls=(chooser,text,save_btn,publish_btn)
         chooser.bind('<<ComboboxSelected>>',lambda _:refresh())
         refresh()
 
@@ -645,7 +707,20 @@ class DesktopLink:
             if self.info.get()!=info:self.info.set(info)
             if hasattr(self,'current_info') and self.current_info.get()!=self.status:
                 self.current_info.set(self.status)
+            self.sync_launch_summary(rows)
         return self.status
+
+    def sync_launch_summary(self,rows):
+        rid=getattr(self,'settings_launch_run',None)
+        if not rid:return
+        row=next((r for r in rows if r.get('run_id')==rid),None)
+        if row is None:return
+        if not row['scheduled'] and row['runtime'] in ('completed','stopped','needs_review','budget_reached','interrupted'):
+            self.settings_summary.set('実行終了 / '+str(row['runtime'])+
+                ' / 理由: '+str(row.get('reason') or '要確認')+
+                ' / 相手側停止: '+str(row['remote_stop'])+' / 保存履歴を確認')
+            # Retain selected identity while final peer-stop evidence settles.
+            if row['remote_stop']=='STOPPED':self.settings_launch_run=None
 
     def current_summary(self,rows):
         scheduled=[r for r in rows if r['scheduled']]
@@ -757,6 +832,7 @@ class DesktopLink:
         if ids:chooser.current(0)
         selected_v2={}
         summary=tk.StringVar(value='Labで「接続ファイル場所コピー」→ v2接続を選択。契約と実行同意は別です。')
+        self.settings_summary=summary;self.settings_launch_run=None
         status=ttk.Label(d,textvariable=summary,wraplength=600,justify='left',padding=6)
         status.pack(fill='x')
         tabs=ttk.Notebook(d);tabs.pack(fill='both',expand=True,padx=6,pady=4)
@@ -805,6 +881,7 @@ class DesktopLink:
             except Exception:render(prep_text,setup_diagnostic('HLT_LOCAL_ERROR'))
         def project_changed(_):
             self.cancel_setup()
+            self.settings_launch_run=None
             selected_v2.clear()
             button.configure(state='normal',text='接続ファイルを選択')
             summary.set('対象を変更しました。接続ファイルを選択してください。')
@@ -926,6 +1003,7 @@ class DesktopLink:
                                 self.finish_v2_start(generation,cancel)
                                 success=ok and isinstance(rid,str) and bool(rid) and not cancel.is_set()
                                 if success:
+                                    self.settings_launch_run=rid
                                     selected_v2.clear()
                                     button.configure(state='normal',text='接続ファイルを選択')
                                 else:button.configure(state='normal')
@@ -1013,6 +1091,7 @@ class DesktopLink:
                     if d.winfo_exists():button.configure(state='normal')
             d.after(100,ready)
         def setup_safe():
+            self.settings_launch_run=None
             try:setup()
             except Exception as exc:summary.set(setup_diagnostic(exc))
         def close_settings():

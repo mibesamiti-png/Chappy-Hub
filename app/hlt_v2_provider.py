@@ -191,7 +191,8 @@ class Reservations:
             row=dict(run_id=run_id,project=project,day=day,provider=provider,model=model,
                      decision_sha256=decision_sha256,request_sha256=req_sha,
                      input_bound=bound["input_bound"],output_bound=bound["output_bound"],
-                     evidence=bound["evidence"],state="PENDING")
+                     evidence=bound["evidence"],state="PENDING",
+                     recovery=dict(schema=1,phase="PREPARED"))
             if self.policy==REPORTED_POLICY:row["budget_policy"]=self.policy
             rows[rid]=row
             for target in (run,daily,per):target["requests"]+=1
@@ -276,6 +277,202 @@ def execute_reported_request(runtime,ledger,ledger_lock,*,provider,model,
         send=send,reservations=ReportedReservations(runtime.store,approved_policy=approved_policy),day=day)
 
 
+# RCV-01: durable boundary evidence only. No replay or new authority.
+def recovery_boundary(runtime,rid,previous,phase,**facts):
+    with runtime.store.lock:
+        def tx(state):
+            run=state["runs"][runtime.id];row=state[ROOT][rid]
+            need(row["run_id"]==runtime.id and run.get("strict_reservation_id")==rid,
+                 "RECOVERY_BINDING")
+            marker=row.get("recovery")
+            need(type(marker) is dict and marker.get("schema")==1
+                 and marker.get("phase")==previous,"RECOVERY_PHASE")
+            marker.update(phase=phase,**facts)
+        runtime.store.change(tx)
+        sync_runtime(runtime)
+
+
+def recovery_response(response):
+    # Local encrypted Store only; never record headers, credentials, or raw
+    # exception strings. Bounded normalized response, not a wire receipt.
+    if type(response) is not dict:return dict(capture="UNAVAILABLE")
+    try:
+        value={k:response[k] for k in ("status","output","usage") if k in response}
+        data=json.dumps(value,ensure_ascii=False,sort_keys=True,
+                        separators=(",",":"),allow_nan=False).encode("utf-8")
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        return dict(capture="UNAVAILABLE")
+    out=dict(capture="DIGEST_ONLY",response_sha256=hashlib.sha256(data).hexdigest(),
+             response_bytes=len(data))
+    if len(data)<=128*1024:
+        out.update(capture="RETAINED",response=json.loads(data))
+    return out
+
+
+def recovery_assessment(state,run,ledger_rows,decisions=()):
+    """Read-only diagnosis, never an execution/retry grant.
+    The caller must validate the historical journal binding separately.
+    Missing markers on old trials are not proof of no dispatch.
+    """
+    need(state.get("runs",{}).get(run.get("id"))==run,"RECOVERY_BINDING")
+    rows=state.get(ROOT,{})
+    need(type(rows) is dict and type(ledger_rows) is dict,"RECOVERY_ROWS")
+    attempts=run.get("hlt_provider_attempts",[])
+    need(type(attempts) is list and all(type(a) is dict for a in attempts),"RECOVERY_ATTEMPTS")
+    items=[];linked=set();seen=set()
+    for rid,row in rows.items():
+        if type(row) is not dict or row.get("run_id")!=run.get("id"):continue
+        decision=row.get("decision_sha256")
+        need(_hex(run.get("id"),32) and _hex(decision)
+             and rid==hashlib.sha256((run["id"]+":"+decision).encode("ascii")).hexdigest()
+             and _hex(row.get("request_sha256")) and row.get("project")==run.get("project")
+             and row.get("state") in ("PENDING","SETTLED","UNKNOWN","BOUND_VIOLATION"),
+             "RECOVERY_RESERVATION")
+        need(decision not in seen,"RECOVERY_DUPLICATE");seen.add(decision)
+        a=[x for x in attempts if x.get("reservation_id")==rid]
+        lid=row.get("ledger_id")
+        if lid is None:
+            need(not a,"RECOVERY_LEDGER_BINDING")
+            ledger={}
+        else:
+            need(_hex(lid,32) and lid not in linked and len(a)==1
+                 and all(a[0].get(k)==row.get(k) for k in
+                         ("ledger_id","provider","model","request_sha256")),
+                 "RECOVERY_LEDGER_BINDING")
+            linked.add(lid)
+            ledger=ledger_rows.get(lid,{})
+            need(type(ledger) is dict,"RECOVERY_LEDGER_BINDING")
+            if ledger:
+                need(all(ledger.get(k)==row.get(k) for k in ("provider","model")),
+                     "RECOVERY_LEDGER_BINDING")
+        matches=[d for d in decisions if d.get("request_sha256")==decision]
+        need(len(matches)<=1,"RECOVERY_DECISION_BINDING")
+        committed=bool(matches and matches[0].get("answer") is not None)
+        marker=row.get("recovery")
+        phase="LEGACY_UNKNOWN";capture="UNAVAILABLE";validation=None
+        if marker is not None:
+            need(type(marker) is dict and marker.get("schema")==1
+                 and marker.get("phase") in ("PREPARED","DISPATCH_INTENT","RESPONSE_CAPTURED",
+                      "ACCOUNTING_RECORDED","LEDGER_RECORDED"),"RECOVERY_PHASE")
+            phase=marker["phase"];capture=marker.get("capture","UNAVAILABLE")
+            validation=marker.get("validation")
+            need(capture in ("UNAVAILABLE","DIGEST_ONLY","RETAINED")
+                 and validation in (None,"VALIDATED","REJECTED"),"RECOVERY_CAPTURE")
+            if phase in ("PREPARED","DISPATCH_INTENT"):
+                need(set(marker)=={"schema","phase"} and not committed
+                     and row["state"] in ("PENDING","UNKNOWN"),"RECOVERY_PHASE")
+            else:
+                if capture=="RETAINED":
+                    check=recovery_response(marker.get("response"))
+                    need(check.get("capture")=="RETAINED" and
+                         all(check.get(k)==marker.get(k) for k in
+                             ("response","response_sha256","response_bytes")),"RECOVERY_RESPONSE_CHANGED")
+                elif capture=="DIGEST_ONLY":
+                    need(_hex(marker.get("response_sha256")) and
+                         _int(marker.get("response_bytes"),128*1024+1)
+                         and "response" not in marker,"RECOVERY_CAPTURE")
+                else:need("response" not in marker,"RECOVERY_CAPTURE")
+                if phase in ("ACCOUNTING_RECORDED","LEDGER_RECORDED"):
+                    need(marker.get("settlement")==row["state"],"RECOVERY_SETTLEMENT")
+                if validation is not None:
+                    need(phase=="LEDGER_RECORDED" and len(a)==1 and
+                         a[0].get("response_validation")==validation and
+                         row["state"]=="SETTLED","RECOVERY_VALIDATION")
+                if committed:
+                    need(phase=="LEDGER_RECORDED" and validation=="VALIDATED",
+                         "RECOVERY_DECISION_BINDING")
+        usage=ledger.get("usage")
+        accounted=(row["state"]=="SETTLED" and ledger.get("state")=="reported"
+            and type(usage) is dict and _int(row.get("actual_input"))
+            and _int(row.get("actual_output"))
+            and usage.get("input_tokens")==row["actual_input"]
+            and usage.get("output_tokens")==row["actual_output"])
+        if committed and accounted:
+            action="REUSE_COMMITTED_DECISION_CANDIDATE"
+        elif committed:
+            action="HOLD_ACCOUNTING_REVIEW"
+        elif phase=="PREPARED":
+            action="REVIEW_PROVEN_PRE_DISPATCH"
+        elif phase=="DISPATCH_INTENT" or phase=="LEGACY_UNKNOWN":
+            action="HOLD_DELIVERY_UNKNOWN"
+        elif validation=="REJECTED":
+            action="HOLD_REJECTED_RESPONSE"
+        elif capture=="RETAINED":
+            action="REVIEW_SAVED_RESPONSE" if accounted else "REVIEW_SAVED_RESPONSE_AND_ACCOUNTING"
+        else:
+            action="HOLD_RESPONSE_UNAVAILABLE"
+        items.append(dict(reservation_id=rid,decision_sha256=decision,phase=phase,
+            capture=capture,validation=validation,accounting=row["state"],
+            ledger_state=ledger.get("state","UNAVAILABLE"),usage_reconciled=accounted,
+            decision_committed=committed,diagnosis=action))
+    # Include unlinked attempts and claims, rather than silently omitting them.
+    need(all(x.get("ledger_id") in linked for x in attempts),"RECOVERY_ATTEMPT_UNLINKED")
+    return dict(classification="LOCAL_ONLY_DIAGNOSTIC",authority="NOT_ESTABLISHED",
+        automatic_retry=False,attempt_count_matches=run.get("requests")==len(items),
+        unbound_decisions=sum(d.get("request_sha256") not in seen for d in decisions),
+        reservations=items)
+
+
+def reconcile_saved_ledger(store,ledger,ledger_lock,*,run_id,reservation_id,quiescent):
+    """Isolated RCV-01 candidate for the local accounting/ledger gap.
+
+    Only a retained, digest-checked response with already-settled usage may
+    repair its existing linked ledger row. No new request, quota adjustment,
+    consent, journal mutation, provider call, or runtime restart. The caller
+    must hold the exclusive project/scheduler maintenance gate throughout.
+    No installed call site: historical stopped trials are not migrated.
+    """
+    from app.deepseek_provider import usage_summary,estimate_usd
+    need(callable(quiescent) and quiescent() is True,"RECOVERY_BUSY")
+    with store.lock:
+        with ledger_lock:
+            need(quiescent() is True,"RECOVERY_BUSY")
+            state=store.read()
+            run=state.get("runs",{}).get(run_id)
+            need(type(run) is dict and run.get("state") in
+                 ("needs_review","interrupted","stopped","budget_reached","completed"),
+                 "RECOVERY_NOT_QUIESCENT")
+            ledger_state,ledger_rows=ledger._rows()
+            assessment=recovery_assessment(state,run,ledger_rows)
+            need(assessment["attempt_count_matches"],"RECOVERY_ATTEMPT_COUNT")
+            item=next((x for x in assessment["reservations"]
+                       if x["reservation_id"]==reservation_id),None)
+            need(item is not None,"RECOVERY_RESERVATION")
+            row=state[ROOT][reservation_id];marker=row.get("recovery",{})
+            need(row["state"]=="SETTLED" and item["capture"]=="RETAINED"
+                 and item["phase"] in ("RESPONSE_CAPTURED","ACCOUNTING_RECORDED","LEDGER_RECORDED"),
+                 "RECOVERY_SETTLEMENT_REQUIRED")
+            response=marker["response"]
+            usage=usage_summary(response)
+            need(type(usage) is dict and usage["input_tokens"]==row.get("actual_input")
+                 and usage["output_tokens"]==row.get("actual_output"),
+                 "RECOVERY_USAGE_MISMATCH")
+            lid=row.get("ledger_id")
+            entry=ledger_rows.get(lid)
+            need(type(entry) is dict and all(entry.get(k)==row.get(k)
+                 for k in ("provider","model")),"RECOVERY_LEDGER_BINDING")
+            cost=estimate_usd(row["model"],usage) if row["provider"]=="DeepSeek" else None
+            cost=[str(x) for x in cost] if cost is not None else None
+            if entry.get("state")=="reported":
+                need(entry.get("usage")==usage and entry.get("cost_usd")==cost,
+                     "RECOVERY_LEDGER_CONFLICT")
+                return "ALREADY_RECONCILED"
+            need(entry.get("state") in ("pending","unknown") and entry.get("usage") is None
+                 and entry.get("cost_usd") is None and "recovery" not in entry,
+                 "RECOVERY_LEDGER_CONFLICT")
+            need(quiescent() is True,"RECOVERY_BUSY")
+            previous=entry["state"]
+            # Preserve existing request identity and date. One vault commit
+            # with provenance, no cross-vault write and no double debit.
+            entry.update(state="reported",usage=usage,cost_usd=cost,
+                recovery=dict(schema=1,previous_state=previous,
+                    reservation_id=reservation_id,response_sha256=marker["response_sha256"]))
+            ledger.vault.save(ledger_state)
+            _,readback=ledger._rows()
+            need(readback.get(lid)==entry,"RECOVERY_LEDGER_READBACK")
+            return "RECONCILED"
+
+
 @strict_provider_egress()
 def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
                             decision_sha256,request_body,authorized,send,
@@ -315,16 +512,25 @@ def _execute_accounted_request(runtime,ledger,ledger_lock,*,provider,model,
             runtime.store.change(link)
             sync_runtime(runtime)
         need(current(),"UNAUTHORIZED")
+        # Persist BEFORE invoking send. Crash between marker and actual
+        # dispatch is intentionally ambiguous; absence of response isn't proof.
+        recovery_boundary(runtime,rid,"PREPARED","DISPATCH_INTENT")
+        need(current(),"UNAUTHORIZED")
         if provider in ("GPT","DeepSeek"):
             with accounted_provider_dispatch(provider,request_body,current):
                 response=send(request_body)
         else:response=send(request_body)
+        recovery_boundary(runtime,rid,"DISPATCH_INTENT","RESPONSE_CAPTURED",
+                          **recovery_response(response))
         usage=response.get("usage") if type(response) is dict else None
         with runtime.store.lock:
             outcome=reservations.settle(rid,usage)
             sync_runtime(runtime)
+        recovery_boundary(runtime,rid,"RESPONSE_CAPTURED","ACCOUNTING_RECORDED",
+                          settlement=outcome)
         with ledger_lock:
             ledger.record(lid,response if type(response) is dict else {})
+        recovery_boundary(runtime,rid,"ACCOUNTING_RECORDED","LEDGER_RECORDED")
         need(outcome=="SETTLED",outcome)
         need(current(),"UNAUTHORIZED_AFTER_RESPONSE")
         return response
@@ -593,6 +799,47 @@ def _saved_journals(state,run):
     return ticks,decisions
 
 
+def common_prefix_proof(*,pairing_id,session_id,contract_sha256,entries):
+    """RCV-01 shared digest, identical to the independent Lab proposal.
+    Not a signature, current authorization, or continuation manifest.
+    """
+    need(_hex(pairing_id,32) and _hex(session_id,32) and _hex(contract_sha256),
+         "RCV_COMMON_IDENTITY")
+    need(type(entries) is list and len(entries)<=40,"RCV_COMMON_ENTRIES")
+    for i,row in enumerate(entries,1):
+        need(type(row) is dict and set(row)=={"seq","request_sha256","result_sha256"}
+             and type(row["seq"]) is int and row["seq"]==i
+             and _hex(row["request_sha256"]) and _hex(row["result_sha256"]),
+             "RCV_COMMON_ENTRY")
+    payload=dict(schema=1,profile_sha256=codec.PROFILE_SHA256,pairing_id=pairing_id,
+        session_id=session_id,contract_sha256=contract_sha256,entries=entries)
+    digest=hashlib.sha256(b"RCV01-COMMITTED-PREFIX-V1\x00"+codec.canonical(payload)).hexdigest()
+    return dict(schema=1,committed=len(entries),common_prefix_sha256=digest)
+
+
+def saved_common_prefix(state,run):
+    """Independent Hub proof from fully checked historical journal, no I/O."""
+    ticks,_=_saved_journals(state,run)
+    need(all(t["result"] is not None for t in ticks),"RCV_PENDING_MUTATION")
+    jb=run["hlt_v2_memory_binding"]["journal"]
+    return common_prefix_proof(pairing_id=jb["pairing_id"],session_id=jb["session_id"],
+        contract_sha256=jb["contract_sha256"],entries=[
+            {k:t[k] for k in ("seq","request_sha256","result_sha256")} for t in ticks])
+
+
+def compare_common_prefix(local,peer):
+    """Exact complete-prefix match only. Caller must independently authenticate
+    peer evidence and verify identity/closure; equality alone grants nothing.
+    """
+    for proof in (local,peer):
+        need(type(proof) is dict and set(proof)=={"schema","committed","common_prefix_sha256"}
+             and type(proof["schema"]) is int and proof["schema"]==1
+             and type(proof["committed"]) is int and 0<=proof["committed"]<=40
+             and _hex(proof["common_prefix_sha256"]),"RCV_COMMON_PROOF")
+    return dict(state="MATCH" if local==peer else "HOLD_REVIEW",
+        authority="NOT_ESTABLISHED",automatic_retry=False)
+
+
 def memory_projection(state,run):
     ticks,decisions=_saved_journals(state,run)
     return old.project_saved_hlt(ticks,decisions,communication_profile=codec.PROFILE_SHA256)
@@ -603,6 +850,129 @@ def verify_analysis(state,run_id,request,claims):
     need(type(run) is dict and run.get("id")==run_id and request["stage"]=="ANALYSIS",
          "MEMORY_V2_SCOPE")
     return old.compare_hlt_analysis_claims(run,request,claims,memory_projection(state,run))
+
+
+def reconstruct_saved_decision(state,run,ledger_rows,decision_sha256):
+    """Local-only candidate reconstruction from verified historical evidence.
+
+    Does not commit a decision, change accounting, restart a run, renew
+    consent, or send a request. The caller must independently verify peer
+    closure and obtain new authority before using this in a child session.
+    """
+    from app.siwc_protocol import text_request
+    from app.siwc_transport import answer_text as gpt_text
+    from app.deepseek_provider import request_body,answer_text as ds_text,usage_summary
+    ticks,decisions=_saved_journals(state,run)
+    need(_hex(decision_sha256),"RCV_DECISION_IDENTITY")
+    need(all(t["result"] is not None for t in ticks),"RCV_PENDING_MUTATION")
+    assessment=recovery_assessment(state,run,ledger_rows,decisions)
+    need(assessment["attempt_count_matches"] and assessment["unbound_decisions"]==0,
+         "RCV_ACCOUNTING_LINEAGE")
+    matches=[x for x in assessment["reservations"] if x["decision_sha256"]==decision_sha256]
+    need(len(matches)==1,"RCV_DECISION_IDENTITY")
+    item=matches[0]
+    need(item["capture"]=="RETAINED" and item["usage_reconciled"]
+         and item["validation"]!="REJECTED","RCV_RESPONSE_NOT_REUSABLE")
+    row=state[ROOT][item["reservation_id"]]
+    marker=row["recovery"]
+    response=marker["response"]
+    need(usage_summary(response)==ledger_rows[row["ledger_id"]]["usage"],
+         "RCV_USAGE_MISMATCH")
+    requests=[t["result"]["request"] for t in ticks if t["result"]["state"]=="NEED_DECISION"
+              and t["result"]["request"]["request_sha256"]==decision_sha256]
+    claims=[d for d in decisions if d["request_sha256"]==decision_sha256]
+    need(len(requests)==len(claims)==1,"RCV_DECISION_CONTEXT")
+    q=requests[0];claim=claims[0]
+    identity={k:q[k] for k in ("cycle","stage","request_sha256")}
+    need(all(claim[k]==v for k,v in identity.items()),"RCV_DECISION_CONTEXT")
+    # Reconstruct the exact original request bytes using the reviewed
+    # builders. Historical catalog stub validates only the saved model,
+    # never proves its current availability or grants dispatch authority.
+    jb=run["hlt_v2_memory_binding"]["journal"];sid=jb["session_id"]
+    consent=state.get(EXECUTION_CONSENTS,{}).get(sid)
+    launch=state.get(EXECUTION_LAUNCHES,{}).get(sid)
+    need(type(consent) is dict and consent.get("policy")==REPORTED_POLICY
+         and type(launch) is dict and launch.get("run_id")==run["id"]
+         and launch.get("consent_sha256")==ExecutionConsent._static(consent),
+         "RCV_CONSENT_LINEAGE")
+    role=consent.get("roles",{}).get(q["stage"])
+    need(role==dict(provider=row["provider"],model=row["model"]),"RCV_PROVIDER_ROLE")
+    template=old.trading_lab_template(q);typed=q["stage"]=="ANALYSIS"
+    prompt=prepare_prompt(q,template,typed_analysis=typed)
+    if row["provider"]=="GPT":
+        body=text_request(row["model"],[dict(role="user",content=prompt)],
+                          [dict(slug=row["model"])])
+        extract=gpt_text
+    elif row["provider"]=="DeepSeek":
+        body=request_body([],prompt,row["model"],effort="none",max_output=4096,stream=True)
+        extract=ds_text
+    else:raise BudgetError("RCV_PROVIDER_ROLE")
+    need(hashlib.sha256(json.dumps(body,ensure_ascii=False).encode("utf-8")).hexdigest()
+         ==row["request_sha256"],"RCV_REQUEST_BYTES_CHANGED")
+    need(response.get("status")=="completed" and type(response.get("output")) is list
+         and all(type(x) is dict and x.get("type") in ("message","reasoning")
+                 for x in response["output"]),"RCV_RESPONSE_INCOMPLETE")
+    raw=extract(response)
+    parsed=parse_model_output(raw)
+    review=verify_analysis(state,run["id"],q,parsed.get("numeric_claims")) if typed else None
+    payload=assemble_payload(parsed,template,q,typed_analysis=typed,
+                             receipt_verifier=lambda *_:review)
+    answer=dict(identity,payload=payload)
+    old.decision(answer)
+    need(len(codec.canonical(payload))<=codec.PAYLOAD_BYTES,"DECISION_CAPACITY")
+    digest=codec.journal_result_digest(answer)
+    if claim["answer"] is not None:
+        need(claim["answer"]==answer and claim["answer_sha256"]==digest,
+             "RCV_SAVED_DECISION_CHANGED")
+    return dict(classification="LOCAL_ONLY_RECONSTRUCTED_CANDIDATE",
+        authority="NOT_ESTABLISHED",automatic_retry=False,
+        reservation_id=item["reservation_id"],response_sha256=marker["response_sha256"],
+        answer=answer,answer_sha256=digest,already_committed=claim["answer"] is not None)
+
+
+
+def saved_provider_checkpoint(state,run,ledger_rows):
+    """Conservative local evidence only; never a child grant or wire schema.
+
+    Require every historical provider attempt to have an independently
+    reconstructed decision and exact settled accounting. A pending decision
+    can be examined separately; this aggregate refuses unresolved effects.
+    """
+    ticks,decisions=_saved_journals(state,run)
+    need(all(t["result"] is not None for t in ticks),"RCV_PENDING_MUTATION")
+    assessment=recovery_assessment(state,run,ledger_rows,decisions)
+    items=assessment["reservations"]
+    need(assessment["attempt_count_matches"] and assessment["unbound_decisions"]==0
+         and len(items)==len(decisions),"RCV_ACCOUNTING_LINEAGE")
+    need(all(x["usage_reconciled"] and x["decision_committed"]
+             and x["validation"]=="VALIDATED" for x in items),
+         "RCV_PROVIDER_CHECKPOINT_HOLD")
+    by_decision={x["decision_sha256"]:x for x in items}
+    ordered=[];total_input=0;total_output=0
+    for claim in decisions:
+        candidate=reconstruct_saved_decision(state,run,ledger_rows,claim["request_sha256"])
+        item=by_decision[claim["request_sha256"]]
+        row=state[ROOT][item["reservation_id"]]
+        total_input+=row["actual_input"];total_output+=row["actual_output"]
+        ordered.append(dict(reservation_id=item["reservation_id"],
+            decision_sha256=claim["request_sha256"],
+            answer_sha256=candidate["answer_sha256"],
+            provider_request_sha256=row["request_sha256"],
+            response_sha256=candidate["response_sha256"],
+            ledger_id=row["ledger_id"],input_tokens=row["actual_input"],
+            output_tokens=row["actual_output"]))
+    need(_int(run.get("requests")) and run["requests"]==len(ordered)
+         and _int(run.get("input_tokens")) and run["input_tokens"]==total_input
+         and _int(run.get("output_tokens")) and run["output_tokens"]==total_output
+         and _int(run.get("usage_missing")) and run["usage_missing"]==0,
+         "RCV_PROVIDER_TOTAL_MISMATCH")
+    evidence=dict(run_id=run["id"],prefix=saved_common_prefix(state,run),
+        attempts=ordered,input_tokens=total_input,output_tokens=total_output)
+    return dict(classification="LOCAL_ONLY_PROVIDER_CHECKPOINT",
+        authority="NOT_ESTABLISHED",automatic_retry=False,requests=len(ordered),
+        input_tokens=total_input,output_tokens=total_output,
+        evidence_sha256=hashlib.sha256(b"RCV01-LOCAL-PROVIDER-EVIDENCE-V1\x00"+
+            codec.canonical(evidence)).hexdigest())
 
 
 def validate_decision_response(request,runtime,response):
@@ -627,6 +997,10 @@ def validate_decision_response(request,runtime,response):
              and state[ROOT][rid]["state"]=="SETTLED"
              and state[ROOT][rid]["decision_sha256"]==request["request_sha256"]
              and attempts[-1]["response_validation"]=="PENDING","DECISION_ATTEMPT_BINDING")
+        marker=state[ROOT][rid].get("recovery")
+        if marker is not None:
+            need(marker.get("phase")=="LEDGER_RECORDED","RECOVERY_PHASE")
+            marker["validation"]="VALIDATED" if valid else "REJECTED"
         attempts[-1].update(cycle=request["cycle"],stage=request["stage"],
             decision_request_sha256=request["request_sha256"],
             provider_response=raw if retained else None,

@@ -1,7 +1,7 @@
 name: CQ02 G3 provider and accounting candidate
 on:
   push:
-    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202']
+    branches: ['chappy-work/communication-audit-20261130', 'chappy-work/cq02-settlement-boundary-20261202', 'chappy-work/rcv01-recovery-20261202']
     paths:
       - 'app/hlt_v2_provider.py'
       - 'app/foundation_runtime.py'

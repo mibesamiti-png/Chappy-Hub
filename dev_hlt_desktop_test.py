@@ -383,6 +383,77 @@ class DesktopIntegrationTests(unittest.TestCase):
                 self.assertEqual(trace.count('peer'),4)
         finally:root.destroy()
 
+    def test_rcv01_actual_mixed_evidence_gui(self):
+        import tkinter as tk
+        import json
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        from app.hlt_desktop import DesktopLink
+        try:root=tk.Tk()
+        except tk.TclError:
+            if os.environ.get('CHAPPY_QA01_TK'):raise
+            self.skipTest('Tk display unavailable')
+        root.withdraw()
+        sid='a'*32;unused='c'*32;rid='b'*32
+        data={'hlt_project_bindings':{'legacy':{'run_id':'old','revoked':True}},
+            'cq02_v2_setup_intents':{sid:{'project':'p'},unused:{'project':'p'}},
+            'hlt_v2_execution_launches':{sid:{'run_id':rid}},
+            'hlt_v2_execution_consents':{sid:{'revoked':True}},
+            'runs':{rid:dict(id=rid,conversation='hlt-v2:'+sid,project='p',
+                state='needs_review',error='Responses transport interrupted',requests=1,
+                usage_missing=1,input_tokens=0,output_tokens=0),'old':{'requests':0}}}
+        owner=NS(root=root,store=NS(read=lambda:deepcopy(data)),scheduler=NS(jobs={}),
+            hlt_v2_saved_journals=lambda *_:([{'seq':1,'result':{'completed_cycles':1}}],[]))
+        link=DesktopLink(owner,h);before=deepcopy(data)
+        try:
+            link.evidence_window();root.update()
+            chooser,view,save,publish=link.evidence_controls
+            self.assertEqual(chooser.get(),'v2:'+sid)
+            self.assertEqual(json.loads(view.get('1.0','end'))['runtime']['usage_missing'],1)
+            self.assertEqual(str(save.cget('state')),'disabled')
+            self.assertEqual(str(publish.cget('state')),'disabled')
+            chooser.current(0);chooser.event_generate('<<ComboboxSelected>>');root.update()
+            self.assertEqual(json.loads(view.get('1.0','end'))['evidence'][0]['session'],'legacy')
+            self.assertEqual(str(save.cget('state')),'normal')
+            chooser.current(2);chooser.event_generate('<<ComboboxSelected>>');root.update()
+            self.assertEqual(json.loads(view.get('1.0','end'))['outcome'],'NOT_STARTED')
+            owner.hlt_v2_saved_journals=lambda *_:(_ for _ in ()).throw(ValueError('bad pin'))
+            chooser.current(1);chooser.event_generate('<<ComboboxSelected>>');root.update()
+            self.assertEqual(view.get('1.0','end').strip(),'')
+            self.assertEqual(str(publish.cget('state')),'disabled')
+            self.assertEqual(data,before)
+        finally:root.destroy()
+
+    def test_rcv01_v2_evidence_read_only_and_status_reason(self):
+        from types import SimpleNamespace as NS
+        from copy import deepcopy
+        from app.hlt_desktop import DesktopLink
+        sid='a'*32;rid='b'*32
+        run=dict(id=rid,conversation='hlt-v2:'+sid,project='p',state='needs_review',
+            error='Responses transport interrupted',requests=1,input_tokens=0,
+            output_tokens=0,usage_missing=1)
+        state={'hlt_project_bindings':{'legacy':{}},'cq02_v2_setup_intents':{sid:{'project':'p'}},
+            'hlt_v2_execution_consents':{sid:{'revoked':True}},'hlt_v2_execution_launches':{sid:{'run_id':rid}},
+            'hlt_v2_stop_observations':{sid:{'state':'STOPPED'}},'runs':{rid:run}}
+        owner=NS(store=NS(read=lambda:deepcopy(state)),scheduler=NS(jobs={}),
+            hlt_v2_saved_journals=lambda s,r:([{'seq':1,'result':{'completed_cycles':1}}],[]))
+        link=DesktopLink(owner,h);before=deepcopy(state)
+        self.assertEqual(link.evidence_ids(state),['legacy','v2:'+sid])
+        view=link.v2_evidence_view(state,'v2:'+sid)
+        self.assertEqual(view['runtime']['usage_missing'],1)
+        self.assertFalse(view['provider_usage']['runtime_ledger_reconciled'])
+        self.assertEqual(view['stop']['state'],'STOPPED')
+        self.assertEqual(view['mutation_receipts'],1)
+        self.assertEqual(state,before)
+        rows=link.snapshot(state);self.assertEqual(rows[-1]['reason'],run['error'])
+        out=[];link.settings_launch_run=rid;link.settings_summary=NS(set=out.append)
+        link.sync_launch_summary(rows)
+        self.assertIn('Responses transport interrupted',out[0])
+        self.assertIsNone(link.settings_launch_run)
+        owner.hlt_v2_saved_journals=lambda *_:(_ for _ in ()).throw(ValueError('bad pin'))
+        with self.assertRaises(ValueError):link.v2_evidence_view(state,'v2:'+sid)
+        self.assertEqual(state,before)
+
     def test_v2_launch_cancel_and_submission_handoff(self):
         from app.hlt_desktop import DesktopLink
         from types import SimpleNamespace as NS

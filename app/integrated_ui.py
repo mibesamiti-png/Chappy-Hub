@@ -104,6 +104,7 @@ class IntegratedApp(FoundationApp):
         self.original_vault=original_vault or history_vault
         self.lab_open=False
         self.integrated_checking=False
+        self.integrated_update_confirming=False
         self.integrated_release=None
         self.integrated_result=None
         self.deepseek_key=None
@@ -1993,7 +1994,8 @@ class IntegratedApp(FoundationApp):
         d.protocol("WM_DELETE_WINDOW",close);render()
 
     def update_idle(self):
-        return (not (self.hlt_link is not None and self.hlt_link.busy()) and
+        return (not self.integrated_update_confirming and not self.integrated_checking and
+                not (self.hlt_link is not None and self.hlt_link.busy()) and
                 not self.busy and not self.scheduler.jobs and not self.lab_open and not self.ctl_active.is_set() and
                 not self.scheduler.updating and not any(isinstance(w,tk.Toplevel) and w.winfo_exists()
                 for w in self.root.winfo_children()))
@@ -2010,7 +2012,7 @@ class IntegratedApp(FoundationApp):
         if not self.scheduler.updating:self.root.after(10000,self.auto_check)
 
     def check_updates(self):
-        if self.integrated_checking or self.scheduler.updating:return
+        if self.integrated_update_confirming or self.integrated_checking or self.scheduler.updating:return
         self.integrated_checking=True
         self.integrated_release=None
         self.status.set("統合版の最新版を確認中…")
@@ -2081,8 +2083,21 @@ class IntegratedApp(FoundationApp):
             self.integrated_release=None
             self.status.set("同じ更新の自動再試行を停止しました")
             return
-        if not automatic and not messagebox.askyesno("統合版更新",m.get("notes","")+
-               "\n固定コミット・SHA256検証・バックアップ後に更新して再起動します。"):return
+        if not automatic:
+            from copy import deepcopy
+            confirmed=deepcopy((old,m))
+            self.integrated_update_confirming=True
+            try:
+                accepted=messagebox.askyesno("統合版更新",m.get("notes","")+
+                    "\n固定コミット・SHA256検証・バックアップ後に更新して再起動します。")
+            finally:
+                self.integrated_update_confirming=False
+            if not accepted:return
+            # Tk confirmation can run nested callbacks. Recheck the entire
+            # candidate and idle gate before recording an intent or spawning.
+            if not self.update_idle() or self.integrated_release!=confirmed:
+                raise ProtocolError("確認中に状態が変化しました。更新条件を再確認してください")
+            old,m=confirmed
         self.scheduler.updating=True
         try:
             self.save_draft()

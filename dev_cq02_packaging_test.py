@@ -135,6 +135,45 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
         assert "HOLD_REVIEW" in app.hlt_link.poll(force=True)
         assert app.store.read()[key]==hold
     assert not app.scheduler.jobs and not app.busy and app.token is None
+    from app.siwc_protocol import ProtocolError
+    import copy
+    manifest=dict(revision=38,notes="fixture",manifest_hash="a"*64)
+    app.integrated_release=(37,manifest)
+    if phase=="clean":
+        def change_while_confirming(*args,**kwargs):
+            assert app.integrated_update_confirming and not app.update_idle()
+            app.check_updates()
+            assert not app.integrated_checking
+            app.auto_check()
+            assert not app.scheduler.updating
+            app.integrated_release[1]["manifest_hash"]="b"*64
+            return True
+        with patch("tkinter.messagebox.askyesno",side_effect=change_while_confirming):
+            try:app.install_update()
+            except ProtocolError:pass
+            else:raise AssertionError("stale manifest accepted")
+        assert not app.integrated_update_confirming and app.update_idle()
+        def busy_while_confirming(*args,**kwargs):
+            app.busy=True
+            return True
+        try:
+            with patch("tkinter.messagebox.askyesno",side_effect=busy_while_confirming):
+                try:app.install_update()
+                except ProtocolError:pass
+                else:raise AssertionError("busy update accepted")
+        finally:app.busy=False
+        with patch("tkinter.messagebox.askyesno",return_value=False):
+            app.install_update()
+        assert app.update_idle()
+        print("H07_UPDATE_MODAL_RECHECK PASS stale candidate busy refusal")
+    else:
+        for automatic in (False,True):
+            try:app.install_update(automatic=automatic)
+            except ProtocolError:pass
+            else:raise AssertionError("held update accepted")
+        print("H07_HELD_UPDATE_REFUSAL PASS",phase)
+    assert not app.store.read().get("integrated_update_intent")
+    assert not app.scheduler.updating
     # Invoke the same registered WM_DELETE_WINDOW command as the real GUI.
     ui.tk.call(ui.protocol("WM_DELETE_WINDOW"))
     try:ui.winfo_exists()
@@ -151,6 +190,8 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
                     cwd=dest,env=env,capture_output=True,text=True,timeout=30)
                 self.assertEqual(run.returncode,0,run.stdout+run.stderr)
                 self.assertIn("RCV01_ISOLATED_INSTALLED_GUI PASS "+phase,run.stdout)
+                self.assertIn("H07_UPDATE_MODAL_RECHECK PASS" if phase=="clean" else
+                    "H07_HELD_UPDATE_REFUSAL PASS "+phase,run.stdout)
                 print(run.stdout.strip())
 
 

@@ -1112,13 +1112,21 @@ finally:
                         spec=importlib.util.spec_from_file_location("lab_rcv_review",
                             Path(LAB)/"scripts/bundle_runner_continuation.py")
                         bundler=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundler)
-                        tree=ast.parse(bundler.unsigned_rcv01_review_source())
+                        tree=ast.parse(bundler.unsigned_product_review_source())
                         nodes=[n for n in tree.body if
                             (isinstance(n,ast.FunctionDef) and n.name=="continuation_modules")
                             or (isinstance(n,ast.Assign) and any(isinstance(x,ast.Name)
                                 and x.id=="CONTINUATION_SOURCES" for x in n.targets))]
                         ns={};exec(compile(ast.Module(body=nodes,type_ignores=[]),"<unsigned-review>","exec"),ns)
+                        # Verify the combined product source, not just a
+                        # changed checkout pin with the old RCV-only generator.
+                        reviewed_sources=ast.literal_eval(next(n.value for n in nodes
+                            if isinstance(n,ast.Assign)))
+                        self.assertIn("LAB_CUTOVER_BASELINE_CHANGED",reviewed_sources["runner_research_store"])
+                        self.assertTrue(any(isinstance(n,ast.FunctionDef)
+                            and n.name=="d3_review_cutover_transport" for n in tree.body))
                         embedded=ns["continuation_modules"](include_v2=True)
+                        print("RCV01_PRODUCT_COMBINED_LAB PASS RCV and D3 source in existing joint fixture",flush=True)
                         er=embedded["runner_rcv01_checkpoint_audit"]
                         ed=embedded["runner_hlt_v2_desktop"]
                         old_link=child_link

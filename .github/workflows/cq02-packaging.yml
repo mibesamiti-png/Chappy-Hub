@@ -94,3 +94,4 @@ jobs:
           python -m pip install pywin32
           python -m unittest -v dev_cq02_packaging_test.Packaging.test_real_v2_dpapi_cross_process
           python -m unittest -v dev_cq02_packaging_test.Packaging.test_rcv01_isolated_installed_gui_lifecycle
+          python -m unittest -v dev_cq02_packaging_test.Packaging.test_h07_automatic_update_helper_relaunch

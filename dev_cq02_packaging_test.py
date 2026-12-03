@@ -195,6 +195,147 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
                 print(run.stdout.strip())
 
 
+    @unittest.skipUnless(sys.platform=="win32","actual Windows GUI/update/DPAPI")
+    def test_h07_automatic_update_helper_relaunch(self):
+        import os
+        if not os.environ.get("CHAPPY_HLT_V2_LAB"):self.skipTest("dedicated Windows DPAPI acceptance step")
+        from scripts.bundle_hlt import NAMES,unsigned_rcv01_review_source
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();dest=root/"installed";archive=root/"baseline.zip"
+            build(archive)
+            with zipfile.ZipFile(archive) as z:z.extractall(dest)
+            for name in NAMES.values():(dest/name).unlink(missing_ok=True)
+            (dest/integrated_update.VERSION).write_bytes(b"37\n")
+            payload=root/"payload";payload.mkdir()
+            files={}
+            for name in integrated_update.UPDATE_FILES:
+                target=payload/name;target.parent.mkdir(parents=True,exist_ok=True)
+                raw=(unsigned_rcv01_review_source().encode("utf-8") if name=="app/integrated_ui.py"
+                    else (dest/name).read_bytes())
+                target.write_bytes(raw);files[name]=hashlib.sha256(raw).hexdigest()
+            self.assertNotEqual((dest/"app/integrated_ui.py").read_bytes(),
+                (payload/"app/integrated_ui.py").read_bytes())
+            manifest=dict(channel=integrated_update.CHANNEL,revision=38,commit="a"*40,
+                notes="isolated fixture only, not a release",files=files)
+            (root/"fixture-manifest.json").write_text(json.dumps(manifest),encoding="utf-8")
+            driver=root/"driver.py"
+            driver.write_text(r"""
+import sys,os,json,hashlib,subprocess
+from pathlib import Path
+root=Path(sys.argv[1]);phase=sys.argv[2];base=root.parent
+sys.path.insert(0,str(root))
+assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(base)
+real_popen=subprocess.Popen
+def audit(event,args):
+    if event in ("socket.connect","socket.getaddrinfo","os.startfile"):
+        raise AssertionError("unexpected network or launch")
+sys.addaudithook(audit)
+from unittest.mock import patch
+from app import integrated_update as u
+from hub_launch import exclusive
+manifest_raw=(base/"fixture-manifest.json").read_bytes()
+expected=hashlib.sha256(manifest_raw).hexdigest()
+def reader(url,limit):
+    if url==u.MANIFEST_URL:return manifest_raw
+    prefix=u.BASE+"a"*40+"/"
+    assert url.startswith(prefix) and url[len(prefix):] in u.UPDATE_FILES
+    raw=(base/"payload"/url[len(prefix):]).read_bytes()
+    assert len(raw)<=limit
+    return raw
+def spawn_phase(name,kwargs):
+    # Real processes, but fixture adapters replace the remote transport and
+    # instrument the exact application/helper entry points.
+    return real_popen([sys.executable,"-I",str(base/"driver.py"),str(root),name],**kwargs)
+if phase=="helper":
+    import integrated_update_helper as helper
+    assert (root/u.VERSION).read_text().strip()=="37"
+    children=[]
+    def relaunch(args,**kwargs):
+        assert args==[sys.executable,str(root/"hub_integrated.py")]
+        assert Path(kwargs["cwd"])==root
+        children.append(spawn_phase("reopen",kwargs))
+        return children[-1]
+    sys.argv=[str(root/"integrated_update_helper.py"),"--manifest-hash",expected]
+    with patch.object(helper,"apply",side_effect=lambda p,h:u.apply(p,h,reader)), \
+            patch.object(helper.subprocess,"Popen",side_effect=relaunch):
+        helper.main()
+    assert len(children)==1 and children[0].wait(timeout=25)==0
+    assert (root/u.VERSION).read_text().strip()=="38"
+    assert (root/u.BACKUP).is_file() and not (root/u.PENDING).exists()
+    print("H07_HELPER_RELAUNCH PASS actual helper apply and child process",flush=True)
+else:
+    import tkinter as tk
+    from dev_siwc_live_probe import WindowsVault
+    from hub_integrated import factory
+    v=WindowsVault();v.path.parent.mkdir(parents=True,exist_ok=True)
+    original=WindowsVault();original.path=v.path.parent/"conversations.dpapi"
+    if phase=="gui":
+        original.save(dict(host_id="fixture-original",session=None))
+        (base/"original.sha").write_text(hashlib.sha256(original.path.read_bytes()).hexdigest())
+    before=hashlib.sha256(original.path.read_bytes()).hexdigest()
+    assert before==(base/"original.sha").read_text()
+    children=[];errors=[]
+    with exclusive(root):
+        ui=tk.Tk();ui.withdraw()
+        ui.report_callback_exception=lambda *a:errors.append(a[0].__name__)
+        with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected GUI error")):
+            app=factory(ui,v,original);ui.update()
+            if phase=="gui":
+                app.store.change(lambda s:s.update(drafts={"fixture":{"id":"draft"}},
+                    usage_daily={"fixture":{"requests":2}},
+                    integrated_update_settings={"automatic":True,"minutes":10,"last_check":0}))
+                app.integrated_release=u.check(root,reader)
+                assert app.update_idle()
+                def launch_helper(args,**kwargs):
+                    assert args==[sys.executable,str(root/"integrated_update_helper.py"),
+                        "--manifest-hash",expected]
+                    assert Path(kwargs["cwd"])==root
+                    intent=app.store.read()["integrated_update_intent"]
+                    assert intent["automatic"] is True and intent["manifest_hash"]==expected
+                    assert app.scheduler.updating
+                    children.append(spawn_phase("helper",kwargs))
+                    return children[-1]
+                with patch("app.integrated_ui.subprocess.Popen",side_effect=launch_helper), \
+                        patch("tkinter.messagebox.askyesno",side_effect=AssertionError("automatic path asked owner")):
+                    app.auto_check()
+                assert len(children)==1
+            else:
+                assert phase=="reopen"
+                state=app.store.read()
+                assert not state.get("integrated_update_intent")
+                receipt=state["integrated_update_receipts"][-1]
+                assert receipt["state"]=="MATCHED_AT_GUI_LAUNCH",receipt
+                assert receipt["files_matched"]==receipt["files_total"]==21
+                assert all(receipt["continuity"].values())
+                assert receipt["automatic_requested"] is True
+                assert receipt["manifest_hash"]==expected
+                assert state["drafts"]=={"fixture":{"id":"draft"}}
+                assert state["usage_daily"]=={"fixture":{"requests":2}}
+                assert not state.get("hlt_v2_execution_consents")
+                assert not app.scheduler.jobs and not app.busy
+                assert receipt["helper_restart_verified"] is False
+                from app.integrated_ui import hlt_v2_modules
+                assert "v2_rcv_manifest" in hlt_v2_modules()
+                ui.tk.call(ui.protocol("WM_DELETE_WINDOW"))
+                print("H07_AUTO_REOPEN PASS 21 files private continuity zero owner prompts",flush=True)
+            try:ui.winfo_exists()
+            except tk.TclError:pass
+            else:raise AssertionError("GUI did not close")
+        assert not errors,errors
+    # Release installation lock before the helper can apply.
+    if phase=="gui":
+        assert children[0].wait(timeout=55)==0
+    assert hashlib.sha256(original.path.read_bytes()).hexdigest()==before
+""",encoding="utf-8")
+            env=dict(os.environ,LOCALAPPDATA=str(root/"private-appdata"))
+            run=subprocess.run([sys.executable,"-I",str(driver),str(dest),"gui"],
+                cwd=dest,env=env,capture_output=True,text=True,timeout=75)
+            self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+            self.assertIn("H07_HELPER_RELAUNCH PASS",run.stdout)
+            self.assertIn("H07_AUTO_REOPEN PASS",run.stdout)
+            print(run.stdout.strip())
+
+
     def test_versioned_setup_is_read_only_and_never_downgrades(self):
         from app import hlt_local as legacy
         from app import hlt_v2_client as v2

@@ -59,7 +59,7 @@ class InstalledOfflinePilot(unittest.TestCase):
             with zipfile.ZipFile(archive) as z:
                 self.assertFalse(any(n.startswith("tests/") for n in z.namelist()))
             script=r"""
-import json,os,sys
+import json,os,re,subprocess,sys
 from pathlib import Path
 root,lab,profile=map(Path,sys.argv[1:4]);phase=sys.argv[4]
 assert Path(os.environ["LOCALAPPDATA"]).resolve()==profile
@@ -69,9 +69,13 @@ def audit(event,args):
         raise AssertionError("network and ambient launch forbidden")
     if event=="subprocess.Popen":
         exe, argv, cwd, env=args
-        assert exe==sys.executable and argv[:3]==[sys.executable,"-I","-B"]
-        assert Path(argv[3]).parent==Path(cwd) and Path(argv[3]).name=="START_GUI.pyw"
-        assert argv[4]=="--offline-lab-json" and argv[5] in {"start","status","tick","pause","resume"}
+        # CPython/Windows audits the quoted command line, not a list.
+        prefix=subprocess.list2cmdline([sys.executable,"-I","-B",str(Path(cwd)/"START_GUI.pyw"),
+                                        "--offline-lab-json"])+" "
+        assert exe==sys.executable and isinstance(argv,str) and argv.startswith(prefix)
+        command=argv[len(prefix):]
+        assert (re.fullmatch(r"start --trial-id [0-9a-f]{32} --max-cycles 5",command)
+                or re.fullmatch(r"(status|tick|pause|resume) --trial-id [0-9a-f]{32}",command))
         assert set(env)<= {"SYSTEMROOT","WINDIR","LOCALAPPDATA","TEMP","TMP"} and Path(env["LOCALAPPDATA"])==profile
 sys.addaudithook(audit)
 import tkinter as tk
@@ -86,14 +90,16 @@ original=WindowsVault();original.path=v.path.parent/"conversations.dpapi"
 if phase=="first":original.save(dict(host_id="installed-offline-fixture",session=None))
 original_before=original.path.read_bytes()
 root_gui=tk.Tk();root_gui.withdraw()
-errors=[];root_gui.report_callback_exception=lambda *args:errors.append(args[0].__name__)
+errors=[];root_gui.report_callback_exception=lambda *args:errors.append((args[0].__name__,str(args[1])))
 def children(w):
     for c in w.winfo_children():
         yield c
         yield from children(c)
 def button(w,text):
     return next(c for c in children(w) if isinstance(c,ttk.Button) and c.cget("text")==text)
-with exclusive(root),patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected GUI error")):
+def unexpected_gui_error(title, message, *args, **kwargs):
+    raise AssertionError("unexpected GUI error: "+str(message))
+with exclusive(root),patch("tkinter.messagebox.showerror",side_effect=unexpected_gui_error):
     app=factory(root_gui,v,original);root_gui.update()
     assert not app.scheduler.jobs and app.token is None
     button(root_gui,"人工サイクル検証").invoke()
@@ -111,7 +117,7 @@ with exclusive(root),patch("tkinter.messagebox.showerror",side_effect=AssertionE
         with patch.object(app,"approve_dialog",side_effect=approve):
             button(dialog,"人工試験を承認して開始").invoke()
         saved=app.store.read()[OFFLINE_PILOT_KEY]
-        assert saved["max_cycles"]==5 and saved["pending"] is None
+        assert saved["max_cycles"]==5 and saved["pending"] is None,(saved["pending"],errors)
         assert saved["result"]["state"]=="PAUSED" and saved["result"]["completed_cycles"]==2
         assert saved["result"]["fixed_computations"]==1
         (profile/"before.json").write_text(json.dumps(saved),encoding="utf-8")

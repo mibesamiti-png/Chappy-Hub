@@ -1388,7 +1388,7 @@ def _offline_lab_pilot_call(path, action, trial_id, *, cap=None):
             if cap is not None:
                 args.extend(("--max-cycles", str(offline_pilot_limit(cap))))
             env.update(TEMP=scratch, TMP=scratch)
-            r = subprocess.run(args, cwd=scratch, env=env, stdin=subprocess.DEVNULL,
+            r = subprocess.run(args, executable=sys.executable, cwd=scratch, env=env, stdin=subprocess.DEVNULL,
                                capture_output=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
         if r.returncode != 0 or len(r.stdout) > 65536:
             raise ValueError("bad local reply")

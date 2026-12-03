@@ -65,6 +65,7 @@ def unsigned_rcv01_review_source():
         return value.replace(old,new,1)
     desktop=replace_once(desktop,'        self.report_cancel=threading.Event()',
         '''        self.report_cancel=threading.Event()
+        self.recovery_confirming=False
         try:
             saved=self.o.store.read()
             self.recovery_hold="rcv01_local_close_hold_review_v1" in saved
@@ -91,7 +92,58 @@ def unsigned_rcv01_review_source():
         except Exception:
             self.recovery_hold=True''')
     desktop=replace_once(desktop,'    def busy(self):\n        return (bool(self.probes)',
-        '''    def attach_recovery_review(self,review,*,approved=False):
+        '''    def confirm_recovery_start(self,review,*,parent=None):
+        # Trusted candidate caller supplies the existing fully constructed
+        # review. Never deserialize arbitrary approval/authority from a file.
+        from tkinter import messagebox
+        if (self.closing or self.busy() or self.active() or self.o.scheduler.jobs
+            or self.o.scheduler.updating or self.o.busy or self.o.lab_open
+            or getattr(self,"recovery_review",None) is not None
+            or review.store is not self.o.store or review.state!="NEW"):
+            return "BLOCKED"
+        c=review.args["candidate"];allow=c["allowances"]
+        generation=self.setup_generation
+        saved=self.o.store.read()
+        self.recovery_confirming=True
+        try:
+            text=("人工試験のみ。実AI送信・市場データ・正式実行権限なし。"
+                +"\\n残り上限: 状態変更 "+str(allow["mutations"])
+                +" / 判断 "+str(allow["judgments"])
+                +" / トークン "+str(allow["tokens"])
+                +"\\n有効時間: "+str(max(0,c["expires"]-review.now()))+"秒"
+                +"\\nこの検証用復帰提案を送りますか？")
+            accepted=messagebox.askyesno("RCV-01 有限復帰検証",text,parent=parent)
+        finally:
+            self.recovery_confirming=False
+        if accepted is not True:return "CANCELED"
+        if (generation!=self.setup_generation or self.closing
+            or self.o.store.read()!=saved or review.now()>=c["expires"]):
+            return "BLOCKED"
+        try:
+            return self.attach_recovery_review(review,approved=True)
+        except Exception:
+            return "HOLD_REVIEW" if review.state=="HOLD_REVIEW" else "BLOCKED"
+
+    def recovery_start_window(self,review):
+        # Actual Tk control for the isolated synthetic review candidate.
+        # No ordinary installed menu or live provider path is enabled here.
+        import tkinter as tk
+        from tkinter import ttk
+        d=tk.Toplevel(self.o.root)
+        d.title("RCV-01 復帰検証（人工試験専用）")
+        status=tk.StringVar(master=d,value="未開始 / 実AI送信なし")
+        ttk.Label(d,textvariable=status,wraplength=420).pack(fill="x",padx=8,pady=8)
+        def start():
+            result=self.confirm_recovery_start(review,parent=d)
+            if d.winfo_exists():
+                status.set(result+" / 検証候補・実行権限なし")
+                if review.state!="NEW":button.configure(state="disabled")
+        button=ttk.Button(d,text="有限復帰検証を開始",command=start)
+        button.pack(padx=8,pady=8)
+        ttk.Button(d,text="閉じる",command=d.destroy).pack(padx=8,pady=8)
+        return d,button,status
+
+    def attach_recovery_review(self,review,*,approved=False):
         # Caller must build a reviewed finite proposal from verified context.
         # No actual owner grant, scheduler submission or real model dispatch.
         self.hlt.require(approved is True and not self.closing and not self.busy()
@@ -113,7 +165,7 @@ def unsigned_rcv01_review_source():
     def close_disposition(self):
         # Owner close is not clearance of an uncertain peer effect.
         # Wait for local work, then persist a restart exclusion before exit.
-        if self.active() or self.probes or self.pending_setup is not None or (
+        if self.recovery_confirming or self.active() or self.probes or self.pending_setup is not None or (
             self.setup_worker is not None and self.setup_worker.is_alive()) or (
             self.report_worker is not None and self.report_worker.is_alive()) or any(
             t.is_alive() for t in self.stop_threads):
@@ -144,7 +196,7 @@ def unsigned_rcv01_review_source():
 
     def busy(self):
         review=getattr(self,"recovery_review",None)
-        return (self.recovery_hold or (review is not None and review.state!="CLOSED_REVIEW") or bool(self.probes)''')
+        return (self.recovery_confirming or self.recovery_hold or (review is not None and review.state!="CLOSED_REVIEW") or bool(self.probes)''')
     desktop=replace_once(desktop,'    def poll(self,*,force=False):\n        h=self.hlt;o=self.o',
         '''    def poll(self,*,force=False):
         review=getattr(self,"recovery_review",None)

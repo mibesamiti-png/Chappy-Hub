@@ -1186,7 +1186,42 @@ finally:
                                 activation_review=manifest.RecoveryActivationReview(dispatch_store,base,command_args,
                                     owner_consent=owner_consent,pairing=child_pair,now=lambda:103,
                                     publish_proposal=subprocess_propose,publish_start=subprocess_publish)
-                                self.assertEqual(review_view.attach_recovery_review(activation_review,approved=True),"WAITING_OWNER")
+                                # Actual owner callback: refusal and a stop during
+                                # the modal cannot publish. Windows uses real Tk.
+                                from tkinter import messagebox
+                                before_start=dispatch_store.read()
+                                with patch.object(messagebox,"askyesno",return_value=False):
+                                    self.assertEqual(review_view.confirm_recovery_start(activation_review),"CANCELED")
+                                self.assertEqual(dispatch_store.read(),before_start)
+                                def stop_during_confirmation(*args,**kwargs):
+                                    self.assertTrue(review_view.busy())
+                                    review_view.cancel_setup()
+                                    return True
+                                with patch.object(messagebox,"askyesno",side_effect=stop_during_confirmation):
+                                    self.assertEqual(review_view.confirm_recovery_start(activation_review),"BLOCKED")
+                                self.assertEqual(dispatch_store.read(),before_start)
+                                self.assertEqual(activation_review.state,"NEW")
+                                self.assertFalse((base/manifest.ACTIVATION_PROPOSAL_REVIEW).exists())
+                                if real_dpapi:
+                                    import tkinter as tk
+                                    root=tk.Tk();root.withdraw()
+                                    review_owner.root=root
+                                    try:
+                                        window,start_button,status=review_view.recovery_start_window(activation_review)
+                                        with patch.object(messagebox,"askyesno",return_value=True) as ask:
+                                            start_button.invoke()
+                                            self.assertEqual(ask.call_count,1)
+                                            self.assertIn("WAITING_OWNER",status.get())
+                                            self.assertTrue(start_button.instate(("disabled",)))
+                                            start_button.invoke()
+                                            self.assertEqual(ask.call_count,1)
+                                        window.destroy()
+                                    finally:root.destroy()
+                                    print("RCV01_HUB_TK_START PASS real button intercepted modal refusal stale and single activation",flush=True)
+                                else:
+                                    with patch.object(messagebox,"askyesno",return_value=True):
+                                        self.assertEqual(review_view.confirm_recovery_start(activation_review),"WAITING_OWNER")
+                                self.assertEqual(activation_review.state,"WAITING_OWNER")
                                 self.assertTrue(review_view.busy())
                                 self.assertIn("WAITING_OWNER",review_view.poll(force=True))
                                 proposal=activation_review.proposal

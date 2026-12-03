@@ -166,6 +166,57 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             app.install_update()
         assert app.update_idle()
         print("H07_UPDATE_MODAL_RECHECK PASS stale candidate busy refusal")
+        # Exercise the normal batch GUI's actual start and stop callbacks,
+        # using the existing fixed plan and no external provider transport.
+        from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,create_development_acceptance_project
+        from tkinter import ttk
+        import time
+        plan=dict(schema="chappy-jobs-v2",id="development-fixture-02",jobs=[
+            dict(id="data",task="fixture",objective_path="sample-data.json",read_files=[],before_sha256=None,
+                objective=dict(kind="json_equals",value=dict(values=[2,3,5],total=10))),
+            dict(id="source",task="fixture",objective_path="sample-code.py",read_files=[],before_sha256=None,
+                objective=dict(kind="python_syntax"))])
+        snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan=plan)
+        pid=create_development_acceptance_project(app.store,root.parent)
+        project=app.store.read()["projects"][pid]
+        app.repo.set(DEVELOPMENT_ACCEPTANCE_TARGET["repository"])
+        app.token="fixture-token";app.enabled.set(True)
+        app.catalog=[dict(slug="fixture-gpt",display_name="Fixture GPT")]
+        app.deepseek_key="fixture-key"
+        with patch("app.github_project_write_tools.fetch_development_acceptance_plan",return_value=snap):
+            app.batch_dialog(acceptance=pid)
+            view=app.batch_window
+            def descendants(w):
+                for child in w.winfo_children():
+                    yield child
+                    yield from descendants(child)
+            def button(label):
+                return next(w for w in descendants(view) if isinstance(w,ttk.Button) and w.cget("text")==label)
+            start=button("承認して連続実行");stop=button("停止")
+            deadline=time.monotonic()+4
+            while start.instate(("disabled",)) and time.monotonic()<deadline:
+                ui.update();time.sleep(.02)
+            assert not start.instate(("disabled",))
+            def cancel_during_approval(*args):
+                stop.invoke();return True
+            with patch.object(app,"approve_dialog",side_effect=cancel_during_approval):
+                start.invoke()
+            assert not app.scheduler.jobs and not app.store.read().get("runs")
+            def revoke_during_approval(*args):
+                app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=False))
+                return True
+            with patch.object(app,"approve_dialog",side_effect=revoke_during_approval), \
+                    patch("tkinter.messagebox.showerror") as error:
+                start.invoke()
+                assert error.call_count==1
+            assert not app.scheduler.jobs and not app.store.read().get("runs")
+            assert not list(Path(project["root"]).iterdir())
+            app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=True))
+            with patch.object(app,"approve_dialog",return_value=False):start.invoke()
+            assert not app.scheduler.jobs and not app.store.read().get("runs")
+            view.tk.call(view.protocol("WM_DELETE_WINDOW"))
+        app.token=None;app.enabled.set(False);app.deepseek_key=None
+        print("H05_BATCH_MODAL_RECHECK PASS stop revoke refusal no runtime")
     else:
         for automatic in (False,True):
             try:app.install_update(automatic=automatic)
@@ -192,6 +243,7 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
                 self.assertIn("RCV01_ISOLATED_INSTALLED_GUI PASS "+phase,run.stdout)
                 self.assertIn("H07_UPDATE_MODAL_RECHECK PASS" if phase=="clean" else
                     "H07_HELD_UPDATE_REFUSAL PASS "+phase,run.stdout)
+                if phase=="clean":self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
                 print(run.stdout.strip())
 
 

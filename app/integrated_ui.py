@@ -1125,7 +1125,7 @@ class IntegratedApp(FoundationApp):
         loaded=[];messages=[];active=threading.Event();control=Control();shown=[{}];records=[]
         watcher={"enabled":False,"remaining":0,"due":0,"path":None,"project":None,"previous":None,
                  "repository":owner+"/"+repo,"branch":branch}
-        loaded_project=[None]
+        loaded_project=[None];confirming=[False]
         def connection_current():
             return (self.enabled.get() and self.repo.get().strip()==owner+"/"+repo and
                     (bool(acceptance) or self.branch.get().strip()==branch) and self.token==token)
@@ -1145,7 +1145,7 @@ class IntegratedApp(FoundationApp):
             if not 0<=idx<len(pids):raise ProtocolError("プロジェクトを選択してください")
             return pids[idx]
         def start_watch():
-            if active.is_set() or self.scheduler.jobs or loaded:raise ProtocolError("実行終了後・未処理指示がない時に開始してください")
+            if confirming[0] or active.is_set() or self.scheduler.jobs or loaded:raise ProtocolError("実行終了後・未処理指示がない時に開始してください")
             if not connection_current():raise ProtocolError("接続設定が変わりました。画面を開き直してください")
             name=path.get().strip();pid=selected_pid()
             if not self.approve_dialog("追加指示の読取予約",{"repository":owner+"/"+repo,"branch":branch,"path":name,
@@ -1184,6 +1184,7 @@ class IntegratedApp(FoundationApp):
                      readable_message(record["output"]),record["participant"])
             progress.configure(value=len(records));update_raw()
         def restore_history():
+            if confirming[0] or active.is_set():return
             stop_watch()
             runs=self.store.read().get("runs",{})
             saved=[(k,v) for k,v in runs.items() if v.get("provider")=="Batch"]
@@ -1262,14 +1263,15 @@ class IntegratedApp(FoundationApp):
                 elif kind=="done":
                     show(data);log_line("実行終了",readable_details(data));status.set("終了："+data.get("state",data.get("status","")));active.clear()
                 else:show({"error":data});status.set("停止");active.clear()
-            fetchbutton.configure(state="disabled" if active.is_set() else "normal")
-            startbutton.configure(state="normal" if loaded and not active.is_set() else "disabled")
-            historybutton.configure(state="disabled" if active.is_set() else "normal")
-            watchbutton.configure(state="disabled" if acceptance or active.is_set() or loaded or watcher["enabled"] else "normal")
+            locked=confirming[0] or active.is_set()
+            fetchbutton.configure(state="disabled" if locked else "normal")
+            startbutton.configure(state="normal" if loaded and not locked else "disabled")
+            historybutton.configure(state="disabled" if locked else "normal")
+            watchbutton.configure(state="disabled" if acceptance or locked or loaded or watcher["enabled"] else "normal")
             watch_tick()
             d.after(150,poll)
         def fetch_plan(preapproved=False):
-            if active.is_set():return
+            if confirming[0] or active.is_set():return
             stop_watch()
             if not connection_current():raise ProtocolError("接続設定が変わりました。画面を開き直してください")
             name=path.get().strip();pid=selected_pid()
@@ -1280,9 +1282,12 @@ class IntegratedApp(FoundationApp):
                 except Exception as e:messages.append(("error",str(e) if isinstance(e,ProtocolError) else "指示書取得エラー"))
             threading.Thread(target=work,daemon=True).start()
         def start_batch():
-            if active.is_set() or self.scheduler.jobs or not loaded:raise ProtocolError("指示書を取得し、全タスクを終了してください")
+            from copy import deepcopy
+            if (confirming[0] or active.is_set() or self.scheduler.jobs or self.scheduler.updating or
+                self.busy or self.lab_open or self.ctl_active.is_set() or not loaded):
+                raise ProtocolError("指示書を取得し、全タスクを終了してください")
             stop_watch()
-            snap=loaded[0];plan=snap["plan"];pid=selected_pid()
+            snap=deepcopy(loaded[0]);plan=snap["plan"];pid=selected_pid()
             if acceptance:
                 from app.ai_collaboration import validate_development_acceptance
                 (validate_docker_acceptance if docker_test else validate_development_acceptance)(snap)
@@ -1329,7 +1334,15 @@ class IntegratedApp(FoundationApp):
                 if len(files)!=1:raise ProtocolError("公式GitHub MCP実行ファイルが必要です")
                 base=self.writebase.get().strip();ProjectWriteTools(owner,repo,branch,base)
                 report_config=(str(files[0].resolve()),owner,repo,branch,base,token)
-            if not self.approve_dialog("固定ジョブ列の実行",{"snapshot":snap,"project":project["root"],
+            # A Tk modal can run other callbacks. Reset only BEFORE asking;
+            # a later stop or boundary request must never be cleared by approval.
+            control.stop.clear();boundary.clear()
+            confirmed_controls=(path.get(),gm.current(),dm.get(),bool(scoped.get()),bool(publish.get()),
+                docker.get(),image.get(),self.write_enabled.get(),self.writebase.get())
+            confirmed_catalog=deepcopy(self.catalog);confirmed_key=self.deepseek_key
+            confirming[0]=True
+            try:
+                accepted=self.approve_dialog("固定ジョブ列の実行",{"snapshot":snap,"project":project["root"],
                 "acceptance_checkpoint":"1件完了後に試験用停止・保存状態を読み直して同一予算で再開（利用者の停止は尊重）" if acceptance and not docker_test and not resume_id else None,
                 "models":[gm_id,dm_id],"max_requests":12*len(plan["jobs"]),"max_seconds":900,
                 "report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
@@ -1337,8 +1350,28 @@ class IntegratedApp(FoundationApp):
                     "v2：指定入力SHA・編集前SHA固定、成果ファイル1件/ジョブの新規作成または変更、固定モデルへの送信、指定された独立測定（Python実行判定は検証済みDocker内のみ）をこの実行限り一括承認。"
                     if v2 else "この実行限り、固定GPT・DeepSeekモデルへの課題・許可済み成果データ送信を一括承認。指定パスへのハッシュ一致の新規書込のみ。範囲外は停止。GitHub報告は別途承認。"
                     if limited else "各API送信・ファイル操作は個別承認。工程開始の重複確認なし。")
-                    +" DeepSeekは有料。最初の不一致で停止。トークン上限は処理中要求分を超える場合があります。"}):return
-            d.grab_set();control.stop.clear();boundary.clear();active.set();loaded.clear();resume_data.clear();records.clear();fill(log,"")
+                    +" DeepSeekは有料。最初の不一致で停止。トークン上限は処理中要求分を超える場合があります。"})
+            finally:confirming[0]=False
+            if not accepted or control.stop.is_set() or boundary.is_set() or not d.winfo_exists():return
+            fresh=self.store.read()
+            if (active.is_set() or self.scheduler.jobs or self.scheduler.updating or self.busy or
+                self.lab_open or self.ctl_active.is_set() or not connection_current() or
+                loaded!=[snap] or loaded_project[0]!=pid or selected_pid()!=pid or
+                resume_data!=([resume_id] if resume_id else []) or
+                fresh.get("projects",{}).get(pid)!=project or self.catalog!=confirmed_catalog or
+                self.deepseek_key!=confirmed_key or confirmed_controls!=(path.get(),gm.current(),dm.get(),
+                    bool(scoped.get()),bool(publish.get()),docker.get(),image.get(),self.write_enabled.get(),self.writebase.get())):
+                raise ProtocolError("承認中に実行条件が変化しました。指示と設定を再確認してください")
+            if resume_id:
+                if fresh.get("runs",{}).get(resume_id)!=old or validate_batch_resume(old,plan,workspace)!=start_index:
+                    raise ProtocolError("承認中に再開記録が変化しました")
+            elif batch_history_status(fresh.get("runs",{}),snap,pid)["status"]!="NEW":
+                raise ProtocolError("承認中に同一指示の実行記録が作成されました")
+            for job in plan["jobs"][start_index:]:
+                if v2:validate_development_inputs(workspace,job)
+                elif batch_objective(workspace,job) or (limited and workspace.path(job["objective_path"]).exists()):
+                    raise ProtocolError("承認中に成果ファイルが変更されました")
+            d.grab_set();active.set();loaded.clear();resume_data.clear();records.clear();fill(log,"")
             progress.configure(maximum=3*len(plan["jobs"]),value=0);tabs.select(1)
             import uuid
             budget=Budget(turns=3*len(plan["jobs"]),requests=12*len(plan["jobs"]),tools=10*len(plan["jobs"]),
@@ -1494,7 +1527,7 @@ class IntegratedApp(FoundationApp):
             except Exception:active.clear();raise
         def close():
             stop_watch()
-            if active.is_set():control.stop.set();return
+            if confirming[0] or active.is_set():control.stop.set();return
             d.destroy()
         def copy():
             self.root.clipboard_clear();self.root.clipboard_append(json.dumps(shown[0],ensure_ascii=False,indent=2))
@@ -1512,7 +1545,7 @@ class IntegratedApp(FoundationApp):
         watchbar=ttk.Frame(d);watchbar.pack(fill="x",pady=3)
         watchbutton=ttk.Button(watchbar,text="追加指示を自動確認（最大10回）",command=lambda:self.safe(start_watch));watchbutton.pack(side="left")
         ttk.Button(watchbar,text="自動確認を停止",command=stop_watch).pack(side="left")
-        ttk.Button(watchbar,text="取得済み指示を閉じる",command=lambda:(loaded.clear(),resume_data.clear(),status.set("未取得")) if not active.is_set() else None).pack(side="left")
+        ttk.Button(watchbar,text="取得済み指示を閉じる",command=lambda:(loaded.clear(),resume_data.clear(),status.set("未取得")) if not (confirming[0] or active.is_set()) else None).pack(side="left")
         d.protocol("WM_DELETE_WINDOW",close);poll()
         if acceptance:fetch_plan(preapproved=True)
 

@@ -166,6 +166,7 @@ class IntegratedApp(FoundationApp):
         self.restore_model()
         modules=hlt_modules()
         self.hlt_link=modules['desktop'].DesktopLink(self,modules['local'])
+        ttk.Button(researchbar,text="人工サイクル検証",command=lambda:self.safe(self.offline_cycle_pilot_dialog)).pack(side="left",padx=4)
         ttk.Button(researchbar,text='Trading Lab連携',command=lambda:self.safe(self.hlt_link.settings)).pack(side='left',padx=4)
         self.hlt_status=tk.StringVar(value='Trading Lab: 未設定')
         ttk.Label(researchbar,textvariable=self.hlt_status).pack(side='left',padx=4)
@@ -658,6 +659,100 @@ class IntegratedApp(FoundationApp):
         self.streams.pop(cid,None)
         self.scheduler.submit(runtime,lambda:runtime.run(prompt,execute,commit,objective),root)
 
+
+    def offline_cycle_pilot_dialog(self):
+        """Explicit installed artificial pilot; no ordinary HLT or provider calls."""
+        from tkinter import filedialog
+        from app.foundation_interfaces import InstalledOfflinePilot, offline_pilot_limit
+        existing=getattr(self,"offline_pilot_window",None)
+        if existing and existing.winfo_exists():
+            existing.lift();return
+        if not self.update_idle():
+            raise ProtocolError("他の作業やウィンドウを閉じてから人工試験を開いてください")
+        d=tk.Toplevel(self.root);self.offline_pilot_window=d
+        d.title("人工サイクル検証（隔離・実AIなし）");d.geometry("840x480")
+        pilot=InstalledOfflinePilot(self.store)
+        setup=ttk.Frame(d,padding=8);setup.pack(fill="x")
+        path=tk.StringVar(master=d);cap=tk.StringVar(master=d,value="2");pause=tk.StringVar(master=d,value="")
+        ttk.Label(setup,text="照合済みLabインストールのSTART_GUI.pyw").grid(row=0,column=0,sticky="w")
+        ttk.Entry(setup,textvariable=path,width=60).grid(row=0,column=1,sticky="ew")
+        def choose():
+            selected=filedialog.askopenfilename(parent=d,title="照合対象のLab起動ファイル",
+                filetypes=[("Lab起動ファイル","START_GUI.pyw")])
+            if selected:path.set(selected)
+        ttk.Button(setup,text="参照",command=choose).grid(row=0,column=2)
+        ttk.Label(setup,text="回数（1～5、既定2）").grid(row=1,column=0,sticky="w")
+        ttk.Entry(setup,textvariable=cap,width=8).grid(row=1,column=1,sticky="w")
+        ttk.Label(setup,text="何回目で保存停止するか（任意）").grid(row=2,column=0,sticky="w")
+        ttk.Entry(setup,textvariable=pause,width=8).grid(row=2,column=1,sticky="w")
+        setup.columnconfigure(1,weight=1)
+        status=tk.StringVar(master=d,value="未開始")
+        ttk.Label(d,textvariable=status,padding=8).pack(anchor="w")
+        report=tk.Text(d,height=12,wrap="word",state="disabled")
+        report.pack(fill="both",expand=True,padx=8)
+        busy=[False]
+
+        def idle():
+            if (not d.winfo_exists() or busy[0] or self.busy or self.scheduler.jobs or self.scheduler.updating
+                    or self.integrated_update_confirming or self.integrated_checking or self.lab_open
+                    or self.ctl_active.is_set() or (self.hlt_link and self.hlt_link.busy())
+                    or any(isinstance(w,tk.Toplevel) and w is not d and w.winfo_exists()
+                           for w in self.root.winfo_children())):
+                raise ProtocolError("人工試験を開始できる待機状態ではありません")
+
+        def show(row):
+            view={}
+            if row:
+                view={k:row[k] for k in ("trial_id","max_cycles","scope","pending","result")}
+                path.set(row["lab_path"]);cap.set(str(row["max_cycles"]))
+                status.set("要確認・自動再試行なし" if row["pending"] else
+                           "保存状態: "+row["result"]["state"]+" / 人工試験のみ")
+            else:
+                status.set("人工試験はまだありません")
+            report.configure(state="normal");report.delete("1.0","end")
+            report.insert("1.0",json.dumps(view,ensure_ascii=False,indent=2));report.configure(state="disabled")
+
+        def execute(operation):
+            idle();busy[0]=True
+            status.set("人工試験を照合中（実AI通信なし）");d.update_idletasks()
+            try:show(operation())
+            except Exception:
+                show(pilot.saved());raise
+            finally:busy[0]=False
+
+        def selection():
+            try:return path.get().strip(),offline_pilot_limit(int(cap.get())),int(pause.get()) if pause.get().strip() else None
+            except ValueError:raise ProtocolError("サイクル数と保存停止点に整数を指定してください") from None
+
+        def start():
+            idle()
+            data=selection();old=pilot.saved()
+            selected, limit, boundary=data
+            if not selected or (boundary is not None and not 0<boundary<limit):
+                raise ProtocolError("Lab起動ファイルと範囲内の保存停止点を確認してください")
+            if not self.approve_dialog("インストール済みの人工サイクル検証",
+                    {"max_cycles":limit,"pause_after":boundary,"scope":"人工データのみ・実AIなし・課金なし"}):
+                return
+            idle()
+            if selection()!=data or pilot.saved()!=old:
+                raise ProtocolError("承認中に人工試験の条件が変わりました")
+            def action():
+                pilot.start(selected,limit,approved=True)
+                return pilot.advance(pause_after=boundary)
+            execute(action)
+
+        def resume():
+            def action():
+                row=pilot.status()
+                return pilot.advance(resume=bool(row and row.get("result") and row["result"]["state"]=="PAUSED"))
+            execute(action)
+
+        bar=ttk.Frame(d,padding=6);bar.pack(fill="x")
+        for label, fn in (("人工試験を承認して開始",start),("保存状態を確認",lambda:execute(pilot.status)),
+                          ("保存済み試験を再開",resume),("人工試験を停止",lambda:execute(pilot.stop))):
+            ttk.Button(bar,text=label,command=lambda f=fn:self.safe(f)).pack(side="left",padx=3)
+        ttk.Button(bar,text="閉じる",command=d.destroy).pack(side="right")
+        show(pilot.saved())
 
     def research_dashboard_dialog(self):
         from app.foundation_interfaces import research_dashboard,parse_external_progress

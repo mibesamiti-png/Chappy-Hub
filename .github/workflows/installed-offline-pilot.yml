@@ -1,0 +1,40 @@
+name: Installed offline pilot acceptance
+on:
+  push:
+    branches: ["dot/installed-offline-pilot-20261203"]
+permissions:
+  contents: read
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Hub
+          ref: "4bd67c6c3d88b7afa8e935c7cd2e47b859e3a63a"
+          path: .rev37
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Trading-Lab
+          ref: "26fe18392ff722186047f7d7915031863e64b2a9"
+          path: .lab-candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install native Windows fixture dependencies
+        run: python -m pip install pywin32 'PyJWT[crypto]>=2.10,<3'
+      - name: Build pinned Lab candidate without publishing
+        working-directory: .lab-candidate
+        run: python scripts/build_installed_offline_lab_candidate.py --out "$env:RUNNER_TEMP\lab-offline-pilot"
+      - name: Verify ordinary installed Hub GUI against exact local Git payload and Lab worker
+        env:
+          CHAPPY_HUB_REV37_CHECKOUT: ${{ github.workspace }}/.rev37
+          CHAPPY_LAB_OFFLINE_PAYLOAD: ${{ runner.temp }}/lab-offline-pilot/runner_dist
+        run: python -m unittest -v dev_installed_offline_pilot_test

@@ -10,3 +10,8 @@
 - Stop adding RCV internals unless a demonstrated defect prevents these gates. Return to existing H01–H12 whole-product acceptance, especially H02/H05/H06/H07/H10/H11. Do not expand v1.0 scope or repeat previously accepted real two-cycle test unnecessarily.
 
 Current candidate uses artificial answers only. The review archives are source evidence, not runnable deliverables. User operations requested: zero.
+
+## 2026-12-03 convergence checkpoint
+- Exact Hub b0c9fd3b / Lab 7f3cfb77: all three workflow families SUCCESS (47035235665, 47035230685, 47035230673), Windows joint job 144009629565 confirms 13 tests, GUI_CONTEXT_RECHECK PASS and source-only archive digest 0aa7eec5b285df9b3863677ca58ad892433bd79acfaf49e37f9e13757ec2181f. Freeze synthetic internals at this baseline unless demonstrated defect.
+- H07/H10 next: existing packaging suite now exercises full integrated app factory from a disposable extracted package with unsigned review overlay, no standalone HLT files, redirected LOCALAPPDATA and actual DPAPI, real Tk close callback and idle/update exclusion, clean launch plus held restart in separate processes, no socket egress or updater launch. CI pending. Hosted isolation is not owner's installed PC or actual start with trusted peer evidence. No release, no new consent.
+- H02/H05/H06/H11 remain product acceptance gates; use existing fixtures and evidence, no repeat live run without separate authority. INTEGRATED_ROADMAP.md remains the original gate definition; this dated checkpoint supersedes stale candidate status for RCV only.

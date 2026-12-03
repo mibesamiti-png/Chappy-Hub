@@ -77,6 +77,83 @@ assert 'app.hlt_v2_codec' not in sys.modules
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
 
+    @unittest.skipUnless(sys.platform=="win32","actual Windows integrated GUI and DPAPI")
+    def test_rcv01_isolated_installed_gui_lifecycle(self):
+        import os
+        if not os.environ.get("CHAPPY_HLT_V2_LAB"):self.skipTest("dedicated Windows DPAPI acceptance step")
+        from scripts.bundle_hlt import NAMES,unsigned_rcv01_review_source
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();archive=root/"baseline.zip";build(archive)
+            dest=root/"isolated-review"
+            with zipfile.ZipFile(archive) as z:z.extractall(dest)
+            # Exercise the complete application, not AST fragments or an
+            # injected DesktopLink. This is a disposable hosted installation.
+            candidate=unsigned_rcv01_review_source()
+            (dest/"app/integrated_ui.py").write_text(candidate,encoding="utf-8")
+            for name in NAMES.values():(dest/name).unlink(missing_ok=True)
+            env=dict(os.environ,LOCALAPPDATA=str(root/"private-appdata"))
+            script=r"""
+import sys,os
+from pathlib import Path
+root=Path(sys.argv[1]);phase=sys.argv[2]
+sys.path.insert(0,str(root))
+assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(root.parent)
+# Fail rather than silently contact any endpoint or launch an updater.
+def audit(event,args):
+    if event in ("socket.connect","socket.getaddrinfo","subprocess.Popen","os.startfile"):
+        raise AssertionError("unexpected egress or child process")
+sys.addaudithook(audit)
+import tkinter as tk
+from unittest.mock import patch
+from dev_siwc_live_probe import WindowsVault
+from hub_integrated import factory
+from app.integrated_ui import hlt_v2_modules
+v=WindowsVault();v.path.parent.mkdir(parents=True,exist_ok=True)
+original=WindowsVault();original.path=v.path.parent/"conversations.dpapi"
+original.save(dict(host_id="fixture-original",session=None))
+target=WindowsVault();target.path=v.path.parent/"integrated-conversations.dpapi"
+key="rcv01_local_close_hold_review_v1"
+hold=dict(schema=1,parent_use_sha256="a"*64,child=dict(session_id="b"*32),
+    state="HOLD_REVIEW",authority="NOT_ESTABLISHED",remote_stop="UNVERIFIED",automatic_retry=False)
+if phase=="seed":
+    state=target.load();state[key]=hold;target.save(state)
+elif phase=="reopen":
+    assert target.load()[key]==hold
+before=original.path.read_bytes()
+ui=tk.Tk();ui.withdraw()
+errors=[]
+ui.report_callback_exception=lambda *a:errors.append(a[0].__name__)
+with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected error dialog")):
+    app=factory(ui,v,original)
+    ui.update()
+    modules=hlt_v2_modules()
+    assert "v2_rcv_manifest" in modules
+    assert not (root/"app/hlt_v2_rcv_manifest.py").exists()
+    assert app.hlt_link.busy()==(phase!="clean")
+    assert app.update_idle()==(phase=="clean")
+    if phase!="clean":
+        assert "HOLD_REVIEW" in app.hlt_link.poll(force=True)
+        assert app.store.read()[key]==hold
+    assert not app.scheduler.jobs and not app.busy and app.token is None
+    # Invoke the same registered WM_DELETE_WINDOW command as the real GUI.
+    ui.tk.call(ui.protocol("WM_DELETE_WINDOW"))
+    try:ui.winfo_exists()
+    except tk.TclError:pass
+    else:raise AssertionError("GUI did not close synchronously")
+assert not errors,errors
+assert original.path.read_bytes()==before
+assert not target.load().get("hlt_v2_execution_consents")
+if phase!="clean":assert target.load()[key]==hold
+print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
+"""
+            for phase in ("clean","seed","reopen"):
+                run=subprocess.run([sys.executable,"-I","-c",script,str(dest),phase],
+                    cwd=dest,env=env,capture_output=True,text=True,timeout=30)
+                self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+                self.assertIn("RCV01_ISOLATED_INSTALLED_GUI PASS "+phase,run.stdout)
+                print(run.stdout.strip())
+
+
     def test_versioned_setup_is_read_only_and_never_downgrades(self):
         from app import hlt_local as legacy
         from app import hlt_v2_client as v2

@@ -663,7 +663,7 @@ class IntegratedApp(FoundationApp):
     def offline_cycle_pilot_dialog(self):
         """Explicit installed artificial pilot; no ordinary HLT or provider calls."""
         from tkinter import filedialog
-        from app.foundation_interfaces import InstalledOfflinePilot, offline_pilot_limit
+        from app.foundation_interfaces import InstalledOfflinePilot, installed_lab_pilot_path, offline_pilot_limit
         existing=getattr(self,"offline_pilot_window",None)
         if existing and existing.winfo_exists():
             existing.lift();return
@@ -752,7 +752,15 @@ class IntegratedApp(FoundationApp):
                           ("保存済み試験を再開",resume),("人工試験を停止",lambda:execute(pilot.stop))):
             ttk.Button(bar,text=label,command=lambda f=fn:self.safe(f)).pack(side="left",padx=3)
         ttk.Button(bar,text="閉じる",command=d.destroy).pack(side="right")
-        show(pilot.saved())
+        saved=pilot.saved()
+        show(saved)
+        if saved is None:
+            detected=installed_lab_pilot_path()
+            if detected is not None:
+                path.set(str(detected))
+                status.set("更新済みLabを検出・照合済み。開始には承認が必要です")
+            else:
+                status.set("対応Labを自動確認できません。更新後に開き直すか「参照」で指定してください")
 
     def research_dashboard_dialog(self):
         from app.foundation_interfaces import research_dashboard,parse_external_progress

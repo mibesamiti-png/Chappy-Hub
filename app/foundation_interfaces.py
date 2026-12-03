@@ -1361,6 +1361,49 @@ def offline_lab_pilot_path(path):
     return _offline_lab_pilot_payload(path)[0]
 
 
+def installed_lab_pilot_path():
+    """Read only the official launcher's selected Lab version, then verify all six files."""
+    import json
+    import os
+    import re
+    import stat
+    from pathlib import Path
+    from app.foundation_projects import reject_link
+
+    appdata = Path(os.environ.get("LOCALAPPDATA", ""))
+    if not appdata.is_absolute():
+        return None
+    root = appdata / "CTL_Runner_v2"
+    pointer = root / "active.json"
+    try:
+        for p in (*reversed(pointer.parents), pointer):
+            reject_link(p)
+        if not stat.S_ISREG(pointer.lstat().st_mode):
+            return None
+        with pointer.open("rb") as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return None
+
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate Lab pointer field")
+            return obj
+
+        row = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        if type(row) is not dict or set(row) != {"version", "folder"}:
+            return None
+        version, folder = row["version"], row["folder"]
+        if (type(version) is not str or re.fullmatch(r"0\.[0-9]+\.[0-9]+", version) is None
+                or type(folder) is not str
+                or re.fullmatch(re.escape(version) + r"-[0-9a-f]{16}", folder) is None):
+            return None
+        return offline_lab_pilot_path(root / "versions" / folder / "START_GUI.pyw")
+    except (OSError, ValueError, RecursionError, ProtocolError):
+        return None
+
+
 def _offline_lab_pilot_call(path, action, trial_id, *, cap=None):
     import json
     import os

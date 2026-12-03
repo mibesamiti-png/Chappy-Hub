@@ -346,6 +346,12 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
     def test_h07_automatic_update_helper_relaunch(self):
         import os
         if not os.environ.get("CHAPPY_HLT_V2_LAB"):self.skipTest("dedicated Windows DPAPI acceptance step")
+        for outcome in ("success","rollback"):
+            with self.subTest(outcome=outcome):
+                self._assert_h07_update_helper_lifecycle(outcome)
+
+    def _assert_h07_update_helper_lifecycle(self,outcome):
+        import os
         from scripts.bundle_hlt import NAMES,unsigned_rcv01_review_source
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve();dest=root/"installed";archive=root/"baseline.zip"
@@ -354,6 +360,8 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
             for name in NAMES.values():(dest/name).unlink(missing_ok=True)
             (dest/integrated_update.VERSION).write_bytes(b"37\n")
             payload=root/"payload";payload.mkdir()
+            original_files={name:hashlib.sha256((dest/name).read_bytes()).hexdigest()
+                for name in integrated_update.UPDATE_FILES}
             files={}
             for name in integrated_update.UPDATE_FILES:
                 target=payload/name;target.parent.mkdir(parents=True,exist_ok=True)
@@ -370,6 +378,7 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
 import sys,os,json,hashlib,subprocess
 from pathlib import Path
 root=Path(sys.argv[1]);phase=sys.argv[2];base=root.parent
+mode=sys.argv[3];rollback=mode=="rollback"
 sys.path.insert(0,str(root))
 assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(base)
 real_popen=subprocess.Popen
@@ -396,25 +405,50 @@ def spawn_phase(name,kwargs):
     # CREATE_NO_WINDOW on Windows does not guarantee inherited stdout.
     # Retain explicit per-process streams without changing the launch flags.
     with (base/(name+".log")).open("xb") as log:
-        return real_popen([sys.executable,"-I",str(base/"driver.py"),str(root),name],
+        return real_popen([sys.executable,"-I",str(base/"driver.py"),str(root),name,mode],
             stdout=log,stderr=subprocess.STDOUT,**kwargs)
 if phase=="helper":
     import integrated_update_helper as helper
     assert (root/u.VERSION).read_text().strip()=="37"
     children=[]
     def relaunch(args,**kwargs):
+        assert not rollback,"helper must not relaunch after rollback"
         assert args==[sys.executable,str(root/"hub_integrated.py")]
         assert Path(kwargs["cwd"])==root
         children.append(spawn_phase("reopen",kwargs))
         return children[-1]
+    calls=[]
+    changed=root/"app/integrated_ui.py";old=changed.read_bytes()
+    def fixture_apply(p,h):
+        def fail_after_replace(path,data):
+            u.atomic_write(path,data)
+            calls.append(path)
+            assert path==changed and path.read_bytes()!=old
+            assert (root/u.PENDING).is_file()
+            raise OSError("fixture replacement failure")
+        return u.apply(p,h,reader,fail_after_replace) if rollback else u.apply(p,h,reader)
+    original_argv=sys.argv
     sys.argv=[str(root/"integrated_update_helper.py"),"--manifest-hash",expected]
-    with patch.object(helper,"apply",side_effect=lambda p,h:u.apply(p,h,reader)), \
+    with patch.object(helper,"apply",side_effect=fixture_apply), \
             patch.object(helper.subprocess,"Popen",side_effect=relaunch):
-        helper.main()
-    assert len(children)==1 and children[0].wait(timeout=25)==0
-    assert (root/u.VERSION).read_text().strip()=="38"
-    assert (root/u.BACKUP).is_file() and not (root/u.PENDING).exists()
-    print("H07_HELPER_RELAUNCH PASS actual helper apply and child process",flush=True)
+        try:
+            helper.main()
+        except OSError as exc:
+            assert rollback and str(exc)=="fixture replacement failure",exc
+        else:
+            assert not rollback,"expected injected post-write failure"
+        finally:
+            sys.argv=original_argv
+    assert not (root/u.PENDING).exists()
+    if rollback:
+        assert calls==[changed] and not children
+        assert (root/u.VERSION).read_text().strip()=="37" and changed.read_bytes()==old
+        assert not (root/u.BACKUP).exists()
+        print("H07_HELPER_ROLLBACK PASS post-write fault restored baseline no helper relaunch",flush=True)
+    else:
+        assert len(children)==1 and children[0].wait(timeout=25)==0
+        assert (root/u.VERSION).read_text().strip()=="38" and (root/u.BACKUP).is_file()
+        print("H07_HELPER_RELAUNCH PASS actual helper apply and child process",flush=True)
 else:
     import tkinter as tk
     from dev_siwc_live_probe import WindowsVault
@@ -456,8 +490,19 @@ else:
                 state=app.store.read()
                 assert not state.get("integrated_update_intent")
                 receipt=state["integrated_update_receipts"][-1]
-                assert receipt["state"]=="MATCHED_AT_GUI_LAUNCH",receipt
-                assert receipt["files_matched"]==receipt["files_total"]==21
+                assert receipt["state"]==("NEEDS_REVIEW" if rollback else "MATCHED_AT_GUI_LAUNCH"),receipt
+                assert receipt["observed_revision"]==(37 if rollback else 38)
+                assert receipt["files_matched"]==(20 if rollback else 21) and receipt["files_total"]==21
+                assert receipt["mismatched_files"]==(["app/integrated_ui.py"] if rollback else [])
+                if rollback:
+                    from app.foundation_interfaces import update_retry_allowed
+                    app.integrated_release=u.check(root,reader)
+                    assert not update_retry_allowed(state,app.integrated_release[1])
+                    with patch("app.integrated_ui.subprocess.Popen",side_effect=AssertionError("automatic replay")), \
+                            patch("tkinter.messagebox.askyesno",side_effect=AssertionError("automatic prompt")):
+                        app.auto_check()
+                    assert app.integrated_release is None and not app.scheduler.updating
+                    assert not app.store.read().get("integrated_update_intent")
                 assert all(receipt["continuity"].values())
                 assert receipt["automatic_requested"] is True
                 assert receipt["manifest_hash"]==expected
@@ -466,10 +511,13 @@ else:
                 assert not state.get("hlt_v2_execution_consents")
                 assert not app.scheduler.jobs and not app.busy
                 assert receipt["helper_restart_verified"] is False
-                from app.integrated_ui import hlt_v2_modules
-                assert "v2_rcv_manifest" in hlt_v2_modules()
+                if not rollback:
+                    from app.integrated_ui import hlt_v2_modules
+                    assert "v2_rcv_manifest" in hlt_v2_modules()
                 ui.tk.call(ui.protocol("WM_DELETE_WINDOW"))
-                print("H07_AUTO_REOPEN PASS 21 files private continuity zero owner prompts",flush=True)
+                marker=("H07_ROLLBACK_REOPEN PASS manual baseline opener private continuity no auto retry"
+                    if rollback else "H07_AUTO_REOPEN PASS 21 files private continuity zero owner prompts")
+                print(marker,flush=True)
             try:ui.winfo_exists()
             except tk.TclError:pass
             else:raise AssertionError("GUI did not close")
@@ -477,21 +525,28 @@ else:
     # Release installation lock before the helper can apply.
     if phase=="gui":
         assert children[0].wait(timeout=55)==0
+        if rollback:
+            # Independent fixture launch after helper exit, not a production relaunch.
+            assert not (base/"reopen.log").exists()
+            assert spawn_phase("reopen",dict(cwd=root)).wait(timeout=25)==0
     assert hashlib.sha256(original.path.read_bytes()).hexdigest()==before
 """,encoding="utf-8")
             env=dict(os.environ,LOCALAPPDATA=str(root/"private-appdata"))
-            run=subprocess.run([sys.executable,"-I",str(driver),str(dest),"gui"],
-                cwd=dest,env=env,capture_output=True,text=True,timeout=75)
+            run=subprocess.run([sys.executable,"-I",str(driver),str(dest),"gui",outcome],
+                cwd=dest,env=env,capture_output=True,text=True,timeout=100)
             logs={name:(root/(name+".log")).read_text(encoding="utf-8",errors="replace")
                 if (root/(name+".log")).is_file() else "<missing>" for name in ("helper","reopen")}
             diagnostic=run.stdout+run.stderr+"\n"+"\n".join(name+": "+log for name,log in logs.items())
             self.assertEqual(run.returncode,0,diagnostic)
-            self.assertIn("H07_HELPER_RELAUNCH PASS",logs["helper"],diagnostic)
-            self.assertIn("H07_AUTO_REOPEN PASS",logs["reopen"],diagnostic)
-            self.assertEqual((dest/integrated_update.VERSION).read_text().strip(),"38")
+            rollback=outcome=="rollback"
+            self.assertIn("H07_HELPER_ROLLBACK PASS" if rollback else "H07_HELPER_RELAUNCH PASS",
+                logs["helper"],diagnostic)
+            self.assertIn("H07_ROLLBACK_REOPEN PASS" if rollback else "H07_AUTO_REOPEN PASS",
+                logs["reopen"],diagnostic)
+            self.assertEqual((dest/integrated_update.VERSION).read_text().strip(),"37" if rollback else "38")
             self.assertFalse((dest/integrated_update.PENDING).exists())
-            self.assertTrue((dest/integrated_update.BACKUP).is_file())
-            for name,sha in files.items():
+            self.assertEqual((dest/integrated_update.BACKUP).is_file(),not rollback)
+            for name,sha in (original_files if rollback else files).items():
                 self.assertEqual(hashlib.sha256((dest/name).read_bytes()).hexdigest(),sha,name)
             print(diagnostic.strip())
 

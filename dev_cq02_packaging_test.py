@@ -192,12 +192,56 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
         assert hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()==DEVELOPMENT_ACCEPTANCE_TARGET["blob_sha"]
         plan=json.loads(raw)
         snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan=plan)
-        pid=create_development_acceptance_project(app.store,root.parent)
-        project=app.store.read()["projects"][pid]
         app.repo.set(DEVELOPMENT_ACCEPTANCE_TARGET["repository"])
         app.token="fixture-token";app.enabled.set(True)
         app.catalog=[dict(slug="fixture-gpt",display_name="Fixture GPT")]
         app.deepseek_key="sk-fixture-only-test"
+        if phase=="clean":
+            from copy import deepcopy
+            before_projects=deepcopy(app.store.read().get("projects",{}))
+            before_files=set(root.parent.iterdir())
+            def picker_changes_model(**kwargs):
+                app.catalog[0]["slug"]="fixture-changed"
+                return str(root.parent)
+            def approval_changes_key(*args):
+                app.deepseek_key="sk-rotated-fixture"
+                return True
+            def approval_starts_update(*args):
+                app.scheduler.updating=True
+                return True
+            def reject_stale():
+                try:app.prepare_development_acceptance()
+                except ProtocolError:pass
+                else:raise AssertionError("stale fixture preparation accepted")
+            with patch.object(app,"batch_dialog") as open_batch:
+                with patch("tkinter.filedialog.askdirectory",side_effect=picker_changes_model), \
+                        patch.object(app,"approve_dialog") as approve:
+                    reject_stale()
+                    approve.assert_not_called()
+                app.catalog[0]["slug"]="fixture-gpt"
+                with patch("tkinter.filedialog.askdirectory",return_value=str(root.parent)), \
+                        patch.object(app,"approve_dialog",side_effect=approval_changes_key):
+                    reject_stale()
+                app.deepseek_key="sk-fixture-only-test"
+                try:
+                    with patch("tkinter.filedialog.askdirectory",return_value=str(root.parent)), \
+                            patch.object(app,"approve_dialog",side_effect=approval_starts_update):
+                        reject_stale()
+                finally:app.scheduler.updating=False
+                open_batch.assert_not_called()
+                assert app.store.read().get("projects",{})==before_projects
+                assert set(root.parent.iterdir())==before_files
+                with patch("tkinter.filedialog.askdirectory",return_value=str(root.parent)), \
+                        patch.object(app,"approve_dialog",return_value=True):
+                    app.prepare_development_acceptance()
+                pid=open_batch.call_args.kwargs["acceptance"]
+                open_batch.assert_called_once_with(acceptance=pid,docker_test=False)
+                assert set(app.store.read()["projects"])==set(before_projects)|{pid}
+                assert not app.store.read().get("runs")
+                print("H05_PREPARATION_RECHECK PASS stale model key busy no orphan project",flush=True)
+        else:
+            pid=create_development_acceptance_project(app.store,root.parent)
+        project=app.store.read()["projects"][pid]
         with patch("app.github_project_write_tools.fetch_development_acceptance_plan",return_value=snap):
             app.batch_dialog(acceptance=pid)
             view=app.batch_window
@@ -380,6 +424,7 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
                 self.assertIn("H07_UPDATE_MODAL_RECHECK PASS" if phase=="clean" else
                     "H07_HELD_UPDATE_REFUSAL PASS "+phase,run.stdout)
                 if phase=="clean":
+                    self.assertIn("H05_PREPARATION_RECHECK PASS",run.stdout)
                     self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
                     self.assertIn("H05_BATCH_GUI_COMPLETE PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)

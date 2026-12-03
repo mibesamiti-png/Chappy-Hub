@@ -1050,13 +1050,30 @@ class IntegratedApp(FoundationApp):
         from tkinter import filedialog
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,create_development_acceptance_project
         target=DOCKER_ACCEPTANCE_TARGET if docker_test else DEVELOPMENT_ACCEPTANCE_TARGET
-        if self.busy or self.scheduler.jobs or self.lab_open or self.ctl_active.is_set() or (self.batch_window and self.batch_window.winfo_exists()):
-            raise ProtocolError("全タスクとジョブ画面を終了してください")
-        if not self.enabled.get() or self.repo.get().strip()!=DEVELOPMENT_ACCEPTANCE_TARGET["repository"] or not self.token or not self.catalog or not self.deepseek_key:
-            raise ProtocolError("HubのGitHub読取認証・GPTモデル・DeepSeekキーが必要です")
+
+        def preparation_state():
+            if (self.busy or self.scheduler.jobs or self.scheduler.updating or self.integrated_update_confirming
+                    or self.lab_open or self.ctl_active.is_set()
+                    or (self.batch_window and self.batch_window.winfo_exists())):
+                raise ProtocolError("全タスク・更新確認・ジョブ画面を終了してください")
+            repo=self.repo.get().strip()
+            if not self.enabled.get() or repo!=target["repository"] or not self.token or not self.catalog or not self.deepseek_key:
+                raise ProtocolError("HubのGitHub読取認証・GPTモデル・DeepSeekキーが必要です")
+            models=tuple((m.get("slug"),m.get("display_name")) for m in self.catalog)
+            # Credentials are held only in this call; never include them in the dialog or a report.
+            return (repo,self.token,models,self.deepseek_key)
+
+        initial=preparation_state()
+        def recheck():
+            if preparation_state()!=initial:
+                raise ProtocolError("準備中に接続またはモデル設定が変わりました。最初からやり直してください")
+
         parent=filedialog.askdirectory(parent=self.root,title="専用人工試験フォルダの親フォルダ")
         if not parent:return
+        recheck()
         if not self.approve_dialog("固定人工連続開発の準備",{"target":target,"note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行は次の一括承認まで行わない。"}):return
+        # Both Tk prompts run an event loop; check again before creating a project or fetching its plan.
+        recheck()
         pid=create_development_acceptance_project(self.store,parent)
         self.batch_dialog(acceptance=pid,docker_test=docker_test)
 

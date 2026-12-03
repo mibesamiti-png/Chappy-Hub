@@ -96,6 +96,9 @@ assert 'app.hlt_v2_codec' not in sys.modules
 import sys,os,hashlib
 from pathlib import Path
 root=Path(sys.argv[1]);phase=sys.argv[2]
+held_phase=phase in ("seed","reopen")
+batch_phase=phase in ("clean","boundary")
+boundary_case=phase=="boundary"
 sys.path.insert(0,str(root))
 assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(root.parent)
 # Permit only asyncio's stdlib Windows self-pipe, not application networking.
@@ -141,9 +144,9 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
     modules=hlt_v2_modules()
     assert "v2_rcv_manifest" in modules
     assert not (root/"app/hlt_v2_rcv_manifest.py").exists()
-    assert app.hlt_link.busy()==(phase!="clean")
-    assert app.update_idle()==(phase=="clean")
-    if phase!="clean":
+    assert app.hlt_link.busy()==held_phase
+    assert app.update_idle()==(not held_phase)
+    if held_phase:
         assert "HOLD_REVIEW" in app.hlt_link.poll(force=True)
         assert app.store.read()[key]==hold
     assert not app.scheduler.jobs and not app.busy and app.token is None
@@ -151,7 +154,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
     import copy
     manifest=dict(revision=38,notes="fixture",manifest_hash="a"*64)
     app.integrated_release=(37,manifest)
-    if phase=="clean":
+    if batch_phase:
         def change_while_confirming(*args,**kwargs):
             assert app.integrated_update_confirming and not app.update_idle()
             app.check_updates()
@@ -183,6 +186,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,create_development_acceptance_project
         from tkinter import ttk
         import time
+        from threading import Event
         import json,hashlib
         raw="{\n  \"schema\": \"chappy-jobs-v2\",\n  \"id\": \"development-fixture-02\",\n  \"jobs\": [\n    {\n      \"id\": \"data\",\n      \"task\": \"人工開発試験。GPTは要件を整理し、DeepSeekは local_write で sample-data.json を新規作成。JSONオブジェクト {\\\"values\\\":[2,3,5],\\\"total\\\":10} と一致するデータを保存し、GPTは読み戻し結果を確認。指定外のファイル操作は禁止。\",\n      \"objective_path\": \"sample-data.json\",\n      \"before_sha256\": null,\n      \"read_files\": [],\n      \"objective\": {\n        \"kind\": \"json_equals\",\n        \"value\": {\n          \"values\": [\n            2,\n            3,\n            5\n          ],\n          \"total\": 10\n        }\n      }\n    },\n    {\n      \"id\": \"source\",\n      \"task\": \"人工開発試験。前ジョブの sample-data.json を local_read で確認して、Pythonの関数 sum_values(values) と短い使用例を含む sample-code.py を新規作成。設計GPT、実装DeepSeek、レビューGPTの役割を守る。実装の正しさは主張せず、今回は構文判定のみ。指定外のファイル操作は禁止。\",\n      \"objective_path\": \"sample-code.py\",\n      \"before_sha256\": null,\n      \"read_files\": [],\n      \"objective\": {\n        \"kind\": \"python_syntax\"\n      }\n    }\n  ]\n}\n".encode("utf-8")
         assert hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()==DEVELOPMENT_ACCEPTANCE_TARGET["blob_sha"]
@@ -230,6 +234,8 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             # GPT/DeepSeek adapters, scoped tools and ledger actually run.
             from app.deepseek_provider import DeepSeekClient,MODELS
             calls=[]
+            final_response_ready=Event()
+            finish_response=Event()
             data_text=json.dumps({"values":[2,3,5],"total":10})
             code_text="def sum_values(values): return sum(values)\nexample=sum_values([2,3,5])\n"
             def respond(provider,req):
@@ -242,6 +248,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                 step=sum(x[:2]==(jid,stage) for x in calls)
                 calls.append((jid,stage,provider))
                 if jid=="source":
+                    assert not boundary_case,"job two started after owner boundary stop"
                     assert run["development_acceptance_checkpoint"]["state"]=="RELOADED"
                     assert run["development_acceptance_checkpoint"]["completed"]==1
                 op=None
@@ -256,6 +263,9 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                 else:
                     assert step==(1 if op else 0)
                     if op:assert any(x.get("type")=="function_call_output" for x in req["input"])
+                    if boundary_case and (jid,stage,step)==("data",2,1):
+                        final_response_ready.set()
+                        assert finish_response.wait(8),"GUI did not release held fixture response"
                     item=dict(type="message",status="completed",role="assistant",content=[dict(type="output_text",text="fixture result")])
                 return dict(status="completed",output=[item],usage=dict(input_tokens=2,output_tokens=3))
             def gpt(session,req,**kw):return respond("GPT",req)
@@ -271,6 +281,15 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                     patch("app.siwc_desktop_core.infer_once",side_effect=gpt), \
                     patch.object(DeepSeekClient,"_call_network",ds):
                 start.invoke()
+                try:
+                    if boundary_case:
+                        deadline=time.monotonic()+5
+                        while not final_response_ready.is_set() and time.monotonic()<deadline:
+                            ui.update();time.sleep(.02)
+                        assert final_response_ready.is_set(),"first job never reached final response"
+                        button("次ジョブ前に停止(v2)").invoke()
+                finally:
+                    finish_response.set()
                 deadline=time.monotonic()+12
                 while time.monotonic()<deadline:
                     ui.update()
@@ -282,15 +301,27 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             assert approvals==["固定ジョブ列の実行"],approvals
             run=next(iter(app.store.read()["runs"].values()))
             receipt=run["development_acceptance"]
-            assert run["state"]=="completed",run.get("batch_summary")
-            assert run["turns"]==6 and run["requests"]==11 and run["tools"]==5 and run["usage_missing"]==0
-            assert receipt["status"]=="PASS_LIMITED" and receipt["checkpoint_reload_verified"] is True,receipt
-            assert receipt["ledger"]["state"]=="LOCAL_LEDGER_MATCHED",receipt
-            assert receipt["ledger"]["provider_requests"]=={"GPT":7,"DeepSeek":4}
-            assert receipt["ledger"]["input_tokens"]==22 and receipt["ledger"]["output_tokens"]==33
-            assert [(j,s) for j,s,_ in calls]==[(j,s) for j,counts in (("data",(1,2,2)),("source",(2,2,2))) for s,n in enumerate(counts) for _ in range(n)]
+            if boundary_case:
+                assert run["state"]=="stopped" and run["phase"]=="checkpoint",run.get("batch_summary")
+                assert (run["turns"],run["requests"],run["tools"],run["usage_missing"])==(3,5,2,0)
+                assert not run.get("development_acceptance_checkpoint"),run
+                assert receipt["status"]=="NOT_VERIFIED" and receipt["checkpoint_reload_verified"] is False,receipt
+                assert run["batch_summary"]["completed"]==1 and run["batch_summary"]["total"]==2
+                assert [(r["id"],r["status"]) for r in run["batch_results"]]==[("data","PASS")]
+                assert [(j,s) for j,s,_ in calls]==[("data",0),("data",1),("data",1),("data",2),("data",2)]
+                assert not (Path(project["root"])/"sample-code.py").exists()
+                assert hashlib.sha256((Path(project["root"])/"sample-data.json").read_bytes()).hexdigest()==run["batch_results"][0]["measured_sha256"]
+                (root.parent/"owner-boundary-run.json").write_text(json.dumps(run),encoding="utf-8")
+            else:
+                assert run["state"]=="completed",run.get("batch_summary")
+                assert run["turns"]==6 and run["requests"]==11 and run["tools"]==5 and run["usage_missing"]==0
+                assert receipt["status"]=="PASS_LIMITED" and receipt["checkpoint_reload_verified"] is True,receipt
+                assert receipt["ledger"]["state"]=="LOCAL_LEDGER_MATCHED",receipt
+                assert receipt["ledger"]["provider_requests"]=={"GPT":7,"DeepSeek":4}
+                assert receipt["ledger"]["input_tokens"]==22 and receipt["ledger"]["output_tokens"]==33
+                assert [(j,s) for j,s,_ in calls]==[(j,s) for j,counts in (("data",(1,2,2)),("source",(2,2,2))) for s,n in enumerate(counts) for _ in range(n)]
             assert (Path(project["root"])/"sample-data.json").read_text()==data_text
-            assert (Path(project["root"])/"sample-code.py").read_text()==code_text
+            if not boundary_case:assert (Path(project["root"])/"sample-code.py").read_text()==code_text
             # Wait for the owner-loop completion event, not only the worker.
             deadline=time.monotonic()+2
             while button("指示書取得").instate(("disabled",)) and time.monotonic()<deadline:
@@ -298,8 +329,21 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             assert not button("指示書取得").instate(("disabled",))
             view.tk.call(view.protocol("WM_DELETE_WINDOW"))
             assert not view.winfo_exists()
-            print("H05_BATCH_GUI_COMPLETE PASS two jobs six stages eleven requests five tools one initial approval",flush=True)
+            if boundary_case:
+                print("H10_BATCH_OWNER_BOUNDARY PASS one job saved five requests second job not started",flush=True)
+            else:
+                print("H05_BATCH_GUI_COMPLETE PASS two jobs six stages eleven requests five tools one initial approval",flush=True)
         app.token=None;app.enabled.set(False);app.deepseek_key=None
+    elif phase=="boundary-reopen":
+        import json
+        rows=app.store.read()["runs"]
+        assert len(rows)==1
+        run=next(iter(rows.values()))
+        assert run==json.loads((root.parent/"owner-boundary-run.json").read_text(encoding="utf-8"))
+        project=Path(run["batch_root"])
+        assert hashlib.sha256((project/"sample-data.json").read_bytes()).hexdigest()==run["batch_results"][0]["measured_sha256"]
+        assert not (project/"sample-code.py").exists()
+        print("H10_BATCH_OWNER_BOUNDARY_REOPEN PASS stopped run preserved no reexecution",flush=True)
     else:
         for automatic in (False,True):
             try:app.install_update(automatic=automatic)
@@ -325,7 +369,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
 assert not errors,errors
 assert original.path.read_bytes()==before
 assert not target.load().get("hlt_v2_execution_consents")
-if phase!="clean":assert target.load()[key]==hold
+if held_phase:assert target.load()[key]==hold
 print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
 """
             for phase in ("clean","seed","reopen"):
@@ -339,6 +383,18 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
                     self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
                     self.assertIn("H05_BATCH_GUI_COMPLETE PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)
+                print(run.stdout.strip())
+
+            # Use a separate DPAPI store: the completed/held proof above must
+            # not be confused with an owner-stopped run.
+            env_boundary=dict(env,LOCALAPPDATA=str(root/"private-appdata-boundary"))
+            for phase,marker in (("boundary","H10_BATCH_OWNER_BOUNDARY PASS"),
+                                 ("boundary-reopen","H10_BATCH_OWNER_BOUNDARY_REOPEN PASS")):
+                run=subprocess.run([sys.executable,"-I","-c",script,str(dest),phase],
+                    cwd=dest,env=env_boundary,capture_output=True,text=True,timeout=30)
+                self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+                self.assertIn("RCV01_ISOLATED_INSTALLED_GUI PASS "+phase,run.stdout)
+                self.assertIn(marker,run.stdout)
                 print(run.stdout.strip())
 
 

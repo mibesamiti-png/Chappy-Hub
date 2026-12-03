@@ -1312,7 +1312,7 @@ from app.siwc_protocol import ProtocolError
 
 OFFLINE_PILOT_KEY = "installed_offline_cycle_pilot_v1"
 OFFLINE_PILOT_SCOPE = "LOCAL_CONFIGURABLE_SYNTHETIC_CYCLES_ONLY"
-# Lab installed-pilot source 26fe18392ff722186047f7d7915031863e64b2a9 (unsigned test build).
+# Signed production Lab v0.8.64, immutable compatibility pin for saved trials.
 OFFLINE_LAB_PILOT_FILES = {
     "START_GUI.pyw": "c64904fe33e40f74440f0c3c48db6ae6ed528cb5f00bb33ea9a8a31b2f6de0e8",
     "api_bridge.py": "9fe3bc27ae45554d5d069a45d9aad5e36c873c290bca0260bc4c388ff98cf7c4",
@@ -1323,6 +1323,17 @@ OFFLINE_LAB_PILOT_FILES = {
 }
 _OFFLINE_LAB_NAMES = frozenset(("START_GUI.pyw", "api_bridge.py", "app_version.py",
                                 "desktop.py", "synthetic_mailbox.py", "vault.py"))
+# A version is an immutable full set, never a per-file fallback. Existing rows
+# without a version predate multiple accepted builds and bind only to 0.8.64.
+_OFFLINE_LAB_LEGACY_VERSION = "0.8.64"
+_OFFLINE_LAB_PILOT_RELEASES = {
+    _OFFLINE_LAB_LEGACY_VERSION: OFFLINE_LAB_PILOT_FILES,
+    # Prospective isolated Lab v0.8.65 candidate 1d4075d67071543568c85c54ce0862e1caaed2da.
+    "0.8.65": dict(OFFLINE_LAB_PILOT_FILES, **{
+        "START_GUI.pyw": "1d4e97f1b7a7ca66a8059f6a15ac50723e8b3ea07d89ac1b024a98f24f55b79a",
+        "app_version.py": "1366edbfde92608a3fdf15f983e7c6c787a599a3b162f124c3f47500f65266c8",
+    }),
+}
 _OFFLINE_PILOT_STATES = frozenset(("READY", "PAUSED", "COMPLETE", "STOPPED"))
 _OFFLINE_PILOT_TERMINAL = frozenset(("COMPLETE", "STOPPED"))
 
@@ -1333,32 +1344,43 @@ def offline_pilot_limit(value):
     return value
 
 
-def _offline_lab_pilot_payload(path):
+def _offline_lab_pilot_payload(path, *, expected_version=None):
     import hashlib
     from pathlib import Path
     from app.foundation_projects import reject_link
-    if set(OFFLINE_LAB_PILOT_FILES) != _OFFLINE_LAB_NAMES:
+    builds = _OFFLINE_LAB_PILOT_RELEASES
+    if (any(set(spec) != _OFFLINE_LAB_NAMES for spec in builds.values())
+            or expected_version is not None and expected_version not in builds):
         raise ProtocolError("対応するLab人工試験ビルドは未登録です")
     selected = Path(path)
     if not selected.is_absolute() or selected.name != "START_GUI.pyw" or selected.resolve() != selected:
         raise ProtocolError("検証済みLabのSTART_GUI.pywを選んでください")
     for p in (selected.parent, *selected.parent.parents):
         reject_link(p)
-    payload = {}
-    for name, expected in OFFLINE_LAB_PILOT_FILES.items():
+    payload, digests = {}, {}
+    for name in sorted(_OFFLINE_LAB_NAMES):
         p = selected.parent / name
         reject_link(p)
         if not p.is_file() or p.stat().st_size > 2 * 1024 * 1024:
             raise ProtocolError("固定Lab人工試験ビルドの照合に失敗しました: " + name)
-        raw = p.read_bytes()
-        if len(raw) > 2 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != expected:
+        with p.open("rb") as stream:
+            raw = stream.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
             raise ProtocolError("固定Lab人工試験ビルドの照合に失敗しました: " + name)
         payload[name] = raw
-    return selected, payload
+        digests[name] = hashlib.sha256(raw).hexdigest()
+    matches = [v for v, expected in builds.items() if expected == digests]
+    if len(matches) != 1 or expected_version is not None and matches[0] != expected_version:
+        raise ProtocolError("固定Lab人工試験ビルドのバージョンまたは照合値が一致しません")
+    return selected, matches[0], payload
 
 
 def offline_lab_pilot_path(path):
     return _offline_lab_pilot_payload(path)[0]
+
+
+def offline_lab_pilot_version(path):
+    return _offline_lab_pilot_payload(path)[1]
 
 
 def installed_lab_pilot_path():
@@ -1399,12 +1421,12 @@ def installed_lab_pilot_path():
                 or type(folder) is not str
                 or re.fullmatch(re.escape(version) + r"-[0-9a-f]{16}", folder) is None):
             return None
-        return offline_lab_pilot_path(root / "versions" / folder / "START_GUI.pyw")
+        return _offline_lab_pilot_payload(root / "versions" / folder / "START_GUI.pyw", expected_version=version)[0]
     except (OSError, ValueError, RecursionError, ProtocolError):
         return None
 
 
-def _offline_lab_pilot_call(path, action, trial_id, *, cap=None):
+def _offline_lab_pilot_call(path, action, trial_id, *, expected_version, cap=None):
     import json
     import os
     import subprocess
@@ -1418,7 +1440,7 @@ def _offline_lab_pilot_call(path, action, trial_id, *, cap=None):
         raise ProtocolError("人工試験の操作が不正です")
     if os.name != "nt" or not os.environ.get("LOCALAPPDATA"):
         raise ProtocolError("今回のインストール受入は隔離Windowsのみです")
-    _, payload = _offline_lab_pilot_payload(path)
+    _, _, payload = _offline_lab_pilot_payload(path, expected_version=expected_version)
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "LOCALAPPDATA") if k in os.environ}
     # Run a private snapshot of the exact reviewed bytes, not a caller-controlled
     # script path that can be replaced after the hash check.
@@ -1480,12 +1502,20 @@ class InstalledOfflinePilot:
             s[OFFLINE_PILOT_KEY] = value
         self.store.change(tx)
 
+    @staticmethod
+    def _bound_version(row):
+        version = row.get("lab_version", _OFFLINE_LAB_LEGACY_VERSION)
+        if type(version) is not str or version not in _OFFLINE_LAB_PILOT_RELEASES:
+            raise ProtocolError("保存済みLab人工試験のバージョンが不明です")
+        return version
+
     def _action(self, row, operation, *, previous=None):
         import copy
+        version = self._bound_version(row)
         pending = copy.deepcopy(row)
         pending["pending"] = operation
         self._replace(previous if operation == "start" else row, pending)
-        result = self.call(row["lab_path"], operation, row["trial_id"],
+        result = self.call(row["lab_path"], operation, row["trial_id"], expected_version=version,
                            **({"cap": row["max_cycles"]} if operation == "start" else {}))
         projection = _offline_pilot_projection(result, row["trial_id"], row["max_cycles"])
         prior = row["result"]
@@ -1502,18 +1532,19 @@ class InstalledOfflinePilot:
         self._replace(pending, finished)
         return finished
 
-    def start(self, path, cap, *, approved=False):
+    def start(self, path, cap, *, approved=False, expected_version=None):
         import uuid
         if approved is not True:
             raise ProtocolError("人工試験の初回承認が必要です")
         cap = offline_pilot_limit(cap)
-        selected = offline_lab_pilot_path(path)
+        selected, version, _ = _offline_lab_pilot_payload(path, expected_version=expected_version)
         prev = self.saved()
         if prev is not None and (prev.get("pending") is not None or
                                     prev.get("result", {}).get("state") not in _OFFLINE_PILOT_TERMINAL):
             raise ProtocolError("保存中または未終了の人工試験を先に確認してください")
         row = {"schema": 1, "scope": OFFLINE_PILOT_SCOPE, "trial_id": uuid.uuid4().hex,
-               "lab_path": str(selected), "max_cycles": cap, "pending": None, "result": None}
+               "lab_path": str(selected), "lab_version": version,
+               "max_cycles": cap, "pending": None, "result": None}
         return self._action(row, "start", previous=prev)
 
     def status(self):
@@ -1523,8 +1554,9 @@ class InstalledOfflinePilot:
         if row.get("pending") is not None:
             return row  # Explicit hold; uncertain state is never replayed.
         cap = offline_pilot_limit(row["max_cycles"])
-        actual = _offline_pilot_projection(self.call(row["lab_path"], "status", row["trial_id"]),
-                                           row["trial_id"], cap)
+        actual = _offline_pilot_projection(
+            self.call(row["lab_path"], "status", row["trial_id"], expected_version=self._bound_version(row)),
+            row["trial_id"], cap)
         if actual != row["result"]:
             raise ProtocolError("LabとHubで保存済みの人工試験証拠が一致しません")
         return row

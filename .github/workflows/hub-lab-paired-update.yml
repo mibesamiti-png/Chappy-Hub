@@ -1,0 +1,41 @@
+name: Hub Lab staggered update acceptance
+on:
+  push:
+    branches: ["dot/hub-lab-paired-update-20261203"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: "da6f6e1faa99c9f2f3c6619862b0f1fc748e731a"
+          path: .rev38
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Trading-Lab
+          ref: "dbee286053f5db26b0af9b4fe13225b33be9425a"
+          path: .lab-old
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mibesamiti-png/Chappy-Trading-Lab
+          ref: "1d4075d67071543568c85c54ce0862e1caaed2da"
+          path: .lab-next
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install pywin32 'PyJWT[crypto]>=2.10,<3'
+      - name: Verify old and new GUI across exact Lab versions
+        env:
+          HUB_OFFLINE_BASE: ${{ github.workspace }}/.rev38
+          LAB_OFFLINE_SIGNED: ${{ github.workspace }}/.lab-old
+          LAB_OFFLINE_CANDIDATE: ${{ github.workspace }}/.lab-next
+        run: python -m unittest -v dev_hub_lab_paired_update_test

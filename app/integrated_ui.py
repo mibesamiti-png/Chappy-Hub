@@ -663,7 +663,8 @@ class IntegratedApp(FoundationApp):
     def offline_cycle_pilot_dialog(self):
         """Explicit installed artificial pilot; no ordinary HLT or provider calls."""
         from tkinter import filedialog
-        from app.foundation_interfaces import InstalledOfflinePilot, installed_lab_pilot_path, offline_pilot_limit
+        from app.foundation_interfaces import (InstalledOfflinePilot, installed_lab_pilot_path,
+                                               offline_lab_pilot_version, offline_pilot_limit)
         existing=getattr(self,"offline_pilot_window",None)
         if existing and existing.winfo_exists():
             existing.lift();return
@@ -704,6 +705,7 @@ class IntegratedApp(FoundationApp):
             view={}
             if row:
                 view={k:row[k] for k in ("trial_id","max_cycles","scope","pending","result")}
+                view["lab_version"]=pilot._bound_version(row)
                 path.set(row["lab_path"]);cap.set(str(row["max_cycles"]))
                 status.set("要確認・自動再試行なし" if row["pending"] else
                            "保存状態: "+row["result"]["state"]+" / 人工試験のみ")
@@ -730,14 +732,16 @@ class IntegratedApp(FoundationApp):
             selected, limit, boundary=data
             if not selected or (boundary is not None and not 0<boundary<limit):
                 raise ProtocolError("Lab起動ファイルと範囲内の保存停止点を確認してください")
+            version=offline_lab_pilot_version(selected)
             if not self.approve_dialog("インストール済みの人工サイクル検証",
-                    {"max_cycles":limit,"pause_after":boundary,"scope":"人工データのみ・実AIなし・課金なし"}):
+                    {"max_cycles":limit,"pause_after":boundary,"lab_version":version,
+                     "scope":"人工データのみ・実AIなし・課金なし"}):
                 return
             idle()
             if selection()!=data or pilot.saved()!=old:
                 raise ProtocolError("承認中に人工試験の条件が変わりました")
             def action():
-                pilot.start(selected,limit,approved=True)
+                pilot.start(selected,limit,approved=True,expected_version=version)
                 return pilot.advance(pause_after=boundary)
             execute(action)
 

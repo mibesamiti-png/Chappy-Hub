@@ -1,10 +1,10 @@
 {
   "channel": "chappy-work/deepseek-collaboration-20261129",
-  "commit": "868920d2f0185364eb7aaeccb8d7e512c5e56f03",
-  "revision": 37,
-  "notes": "CQ02 UX recovery: guided v2 connection, one pairing selection per setup, independent execution approval, actionable diagnostics. Trading Lab v0.8.63 required for canceled-trial recovery. Prior trial history preserved; no automatic AI execution.",
+  "commit": "8fc3c322ab6cb759d3546caebb359216bb865273",
+  "revision": 38,
+  "notes": "Installed artificial cycle pilot. Select one to five fixed offline cycles (default two); view and resume saved synthetic progress. Requires the exact matching Chappy Trading Lab 0.8.64 six-file build. No provider access, market-data access, or change to ordinary HLT.",
   "files": {
-    "app/integrated_ui.py": "cfd0251e7f698887ddf2a8de3cb927582c523b6affa381932c1dd1ed53757eb6",
+    "app/integrated_ui.py": "d1ffcff4a0b014cc97c4728dbad614dfa8d04877ea5d3837d89ac3fb01b604a7",
     "app/deepseek_provider.py": "4f99f948aef83a6ce5b6c1d5744f757c562e33526148b38281a95488f3ef5471",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
     "app/ai_collaboration.py": "e15a19b81ea21265cb40a3cca103fca89575b8339a5374c8165aef4be91413c1",
@@ -21,7 +21,7 @@
     "app/foundation_projects.py": "d93e45d108bcc4dd6485e6a2bcd0134e952dd9f399f6ef694f2c5dc09d733221",
     "app/foundation_python.py": "dcee9516c745788855c484b869c39d12357c5d08015965a402aa1356607e94b8",
     "app/foundation_runtime.py": "ac01a94c3354c16e236358b54eb54c5a8a1d5d11740373b92e272aedd8568e47",
-    "app/foundation_interfaces.py": "bdbea6c9e65f496796bfe8b38ba42286fbfc03d09044635a495ba704e60f32c0",
+    "app/foundation_interfaces.py": "577d182ac832753d322a52559d1e70b03c8ee9c886bdc06d0d62c73247a6fd3d",
     "app/foundation_ui.py": "6e45cc1e5e112e49735f09026f792d50b0016b3d922f6cd924dd9a68008c0caf",
     "dev_siwc_desktop.py": "dbadc9b866e2003d1e4007737d3214a535bcc128f73f09c2b6f94eb268e53e80",
     "dev_ai_collaboration_lab.py": "ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d"

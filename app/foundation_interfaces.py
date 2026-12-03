@@ -1304,3 +1304,216 @@ def development_acceptance_overview(state,ledger_rows):
                      "receipt":receipt,"ledger":usage,"scope_matches":scope_ok})
     return {"schema":"chappy-development-acceptance-overview-v1","records":list(reversed(rows)),
             "note":"私有保存記録の照合。模擬CIは実機記録に加算しない。現在の成果ファイル、プロセス再起動、GitHub書込み、Windows Docker、外部の独立証明は対象外。正式ゲートは変更しない。"}
+
+
+# The installed pilot is a named, artificial-only route. It does not use the
+# ordinary HLT protocol, model adapters, project files, or release credentials.
+from app.siwc_protocol import ProtocolError
+
+OFFLINE_PILOT_KEY = "installed_offline_cycle_pilot_v1"
+OFFLINE_PILOT_SCOPE = "LOCAL_CONFIGURABLE_SYNTHETIC_CYCLES_ONLY"
+# Lab installed-pilot source 26fe18392ff722186047f7d7915031863e64b2a9 (unsigned test build).
+OFFLINE_LAB_PILOT_FILES = {
+    "START_GUI.pyw": "c64904fe33e40f74440f0c3c48db6ae6ed528cb5f00bb33ea9a8a31b2f6de0e8",
+    "api_bridge.py": "9fe3bc27ae45554d5d069a45d9aad5e36c873c290bca0260bc4c388ff98cf7c4",
+    "app_version.py": "30e6d45fb279b0b03afdca7a6fba730501b456831fe5f73d6bca25bbc1a75041",
+    "desktop.py": "76d0c2b0655150f41308ae79e8b3419c97a30ddad2dbc726321ae0a7c828c502",
+    "synthetic_mailbox.py": "637396af2621023165e1533fc9a0cec83f051d6f1419a6c07fa811db9f172e5a",
+    "vault.py": "3a653fbc656016e1a2236107f62d08fbda57631c21dd5185ca86e338e56e2ad2"
+}
+_OFFLINE_LAB_NAMES = frozenset(("START_GUI.pyw", "api_bridge.py", "app_version.py",
+                                "desktop.py", "synthetic_mailbox.py", "vault.py"))
+_OFFLINE_PILOT_STATES = frozenset(("READY", "PAUSED", "COMPLETE", "STOPPED"))
+_OFFLINE_PILOT_TERMINAL = frozenset(("COMPLETE", "STOPPED"))
+
+
+def offline_pilot_limit(value):
+    if type(value) is not int or not 1 <= value <= 5:
+        raise ProtocolError("人工試験のサイクル数は1～5の整数です")
+    return value
+
+
+def _offline_lab_pilot_payload(path):
+    import hashlib
+    from pathlib import Path
+    from app.foundation_projects import reject_link
+    if set(OFFLINE_LAB_PILOT_FILES) != _OFFLINE_LAB_NAMES:
+        raise ProtocolError("対応するLab人工試験ビルドは未登録です")
+    selected = Path(path)
+    if not selected.is_absolute() or selected.name != "START_GUI.pyw" or selected.resolve() != selected:
+        raise ProtocolError("検証済みLabのSTART_GUI.pywを選んでください")
+    for p in (selected.parent, *selected.parent.parents):
+        reject_link(p)
+    payload = {}
+    for name, expected in OFFLINE_LAB_PILOT_FILES.items():
+        p = selected.parent / name
+        reject_link(p)
+        if not p.is_file() or p.stat().st_size > 2 * 1024 * 1024:
+            raise ProtocolError("固定Lab人工試験ビルドの照合に失敗しました: " + name)
+        raw = p.read_bytes()
+        if len(raw) > 2 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != expected:
+            raise ProtocolError("固定Lab人工試験ビルドの照合に失敗しました: " + name)
+        payload[name] = raw
+    return selected, payload
+
+
+def offline_lab_pilot_path(path):
+    return _offline_lab_pilot_payload(path)[0]
+
+
+def _offline_lab_pilot_call(path, action, trial_id, *, cap=None):
+    import json
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    import re
+    from pathlib import Path
+    if (action not in ("start", "status", "tick", "pause", "resume", "revoke")
+            or type(trial_id) is not str or re.fullmatch("[0-9a-f]{32}", trial_id) is None
+            or (action == "start") != (cap is not None)):
+        raise ProtocolError("人工試験の操作が不正です")
+    if os.name != "nt" or not os.environ.get("LOCALAPPDATA"):
+        raise ProtocolError("今回のインストール受入は隔離Windowsのみです")
+    _, payload = _offline_lab_pilot_payload(path)
+    env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "LOCALAPPDATA") if k in os.environ}
+    # Run a private snapshot of the exact reviewed bytes, not a caller-controlled
+    # script path that can be replaced after the hash check.
+    try:
+        with tempfile.TemporaryDirectory(prefix="hub-lab-offline-pilot-") as scratch:
+            for name, raw in payload.items():
+                (Path(scratch) / name).write_bytes(raw)
+            app = Path(scratch) / "START_GUI.pyw"
+            args = [sys.executable, "-I", "-B", str(app), "--offline-lab-json", action, "--trial-id", trial_id]
+            if cap is not None:
+                args.extend(("--max-cycles", str(offline_pilot_limit(cap))))
+            env.update(TEMP=scratch, TMP=scratch)
+            r = subprocess.run(args, executable=sys.executable, cwd=scratch, env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
+        if r.returncode != 0 or len(r.stdout) > 65536:
+            raise ValueError("bad local reply")
+        return json.loads(r.stdout.decode("utf-8"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ProtocolError("Lab人工試験の応答を確認できません。自動再試行しません") from None
+
+
+def _offline_pilot_projection(value, trial_id, cap):
+    import re
+    if (type(value) is not dict or value.get("scope") != OFFLINE_PILOT_SCOPE
+            or value.get("session_id") != trial_id or type(value.get("max_cycles")) is not int
+            or value["max_cycles"] != cap or value.get("research_access") != "LOCKED"
+            or value.get("holdout") != "LOCKED" or value.get("state") not in _OFFLINE_PILOT_STATES):
+        raise ProtocolError("Labが返した人工試験の範囲または上限が一致しません")
+    completed = value.get("completed_cycles")
+    remaining = value.get("remaining_cycles")
+    evidence = value.get("cycle_prefix_sha256")
+    measured = value.get("fixed_computations")
+    summary_digest = value.get("evidence_sha256")
+    if (type(completed) is not int or not 0 <= completed <= cap or type(remaining) is not int
+            or remaining != cap - completed or (value["state"] == "COMPLETE" and completed != cap)
+            or type(evidence) is not list or len(evidence) != completed
+            or any(type(x) is not str or re.fullmatch("[0-9a-f]{64}", x) is None for x in evidence)
+            or type(measured) is not int or measured not in (0, 1) or (completed and measured != 1)
+            or type(summary_digest) is not str or re.fullmatch("[0-9a-f]{64}", summary_digest) is None):
+        raise ProtocolError("Labが返した人工試験の進捗または証拠が不正です")
+    return {"state": value["state"], "completed_cycles": completed, "remaining_cycles": remaining,
+            "cycle_sha256": list(evidence), "fixed_computations": measured, "evidence_sha256": summary_digest}
+
+
+class InstalledOfflinePilot:
+    """One explicit artificial trial per Hub profile, with durable no-replay state."""
+
+    def __init__(self, store, call=_offline_lab_pilot_call):
+        self.store = store
+        self.call = call
+
+    def saved(self):
+        return self.store.read().get(OFFLINE_PILOT_KEY)
+
+    def _replace(self, expected, value):
+        def tx(s):
+            if s.get(OFFLINE_PILOT_KEY) != expected:
+                raise ProtocolError("人工試験の保存状態が変わりました")
+            s[OFFLINE_PILOT_KEY] = value
+        self.store.change(tx)
+
+    def _action(self, row, operation, *, previous=None):
+        import copy
+        pending = copy.deepcopy(row)
+        pending["pending"] = operation
+        self._replace(previous if operation == "start" else row, pending)
+        result = self.call(row["lab_path"], operation, row["trial_id"],
+                           **({"cap": row["max_cycles"]} if operation == "start" else {}))
+        projection = _offline_pilot_projection(result, row["trial_id"], row["max_cycles"])
+        prior = row["result"]
+        old_count = prior["completed_cycles"] if prior else 0
+        expected = old_count + (operation == "tick")
+        states = {"start": ("READY",), "tick": ("READY", "COMPLETE"), "pause": ("PAUSED",),
+                  "resume": ("READY",), "revoke": ("STOPPED",)}
+        if (projection["completed_cycles"] != expected or projection["state"] not in states[operation]
+                or (prior and (projection["cycle_sha256"][:old_count] != prior["cycle_sha256"]
+                    or projection["fixed_computations"] < prior["fixed_computations"]))
+                or (operation == "tick" and expected == row["max_cycles"] and projection["state"] != "COMPLETE")):
+            raise ProtocolError("Labの進捗が人工試験の承認範囲と一致しません。自動再試行しません")
+        finished = dict(row, result=projection, pending=None)
+        self._replace(pending, finished)
+        return finished
+
+    def start(self, path, cap, *, approved=False):
+        import uuid
+        if approved is not True:
+            raise ProtocolError("人工試験の初回承認が必要です")
+        cap = offline_pilot_limit(cap)
+        selected = offline_lab_pilot_path(path)
+        prev = self.saved()
+        if prev is not None and (prev.get("pending") is not None or
+                                    prev.get("result", {}).get("state") not in _OFFLINE_PILOT_TERMINAL):
+            raise ProtocolError("保存中または未終了の人工試験を先に確認してください")
+        row = {"schema": 1, "scope": OFFLINE_PILOT_SCOPE, "trial_id": uuid.uuid4().hex,
+               "lab_path": str(selected), "max_cycles": cap, "pending": None, "result": None}
+        return self._action(row, "start", previous=prev)
+
+    def status(self):
+        row = self.saved()
+        if row is None:
+            return None
+        if row.get("pending") is not None:
+            return row  # Explicit hold; uncertain state is never replayed.
+        cap = offline_pilot_limit(row["max_cycles"])
+        actual = _offline_pilot_projection(self.call(row["lab_path"], "status", row["trial_id"]),
+                                           row["trial_id"], cap)
+        if actual != row["result"]:
+            raise ProtocolError("LabとHubで保存済みの人工試験証拠が一致しません")
+        return row
+
+    def advance(self, *, pause_after=None, resume=False):
+        row = self.status()
+        if not row or row.get("pending") is not None:
+            raise ProtocolError("保留中の人工試験は再実行しません")
+        current, cap = row["result"], row["max_cycles"]
+        if current["state"] in _OFFLINE_PILOT_TERMINAL:
+            return row
+        if pause_after is not None and (type(pause_after) is not int or
+                                            not current["completed_cycles"] < pause_after < cap):
+            raise ProtocolError("保存停止点は残り範囲内の整数で指定してください")
+        if current["state"] == "PAUSED":
+            if resume is not True:
+                raise ProtocolError("保存済み人工試験は再開操作が必要です")
+            row = self._action(row, "resume")
+        elif resume is True:
+            raise ProtocolError("一時停止された人工試験だけを再開できます")
+        while row["result"]["completed_cycles"] < cap:
+            row = self._action(row, "tick")
+            if row["result"]["completed_cycles"] == pause_after:
+                return self._action(row, "pause")
+            if row["result"]["state"] in _OFFLINE_PILOT_TERMINAL:
+                break
+        return row
+
+    def stop(self):
+        row = self.status()
+        if row is None or row.get("pending") is not None:
+            raise ProtocolError("保留中の人工試験を自動再試行しません")
+        if row["result"]["state"] in _OFFLINE_PILOT_TERMINAL:
+            return row
+        return self._action(row, "revoke")

@@ -18,6 +18,6 @@ python dev_hlt_cycle_limit_candidate.py --lab <trusted-lab-candidate> --work-dir
 各コマンドはJSONを標準出力に返します。保存する場合は出力先にリダイレクトしてください。状態を読むだけなら `--status` を使います。
 `hub-offline-cycle-agreement.json` はHubの凍結上限・進捗・途中状態、`lab/` はLabが検証した人工成果を保存します。
 JSONの `saved_evidence` は固定計算、各サイクルの分析、終了記録のSHA-256を示します。未完了の人工結果は実際の市場評価や独立レビューではありません。
-一致するLab実験コミット: `2079a2d9fd1781144f09bb04f0abc35fcd647987`。
+一致するLab実験コミット: `99ee2b9c9a4cced2c7161715e93651826c7c2f12`。
 
 これは未配信のCLIです。既存の製品アップデートには含まれません。

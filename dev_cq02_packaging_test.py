@@ -98,8 +98,20 @@ from pathlib import Path
 root=Path(sys.argv[1]);phase=sys.argv[2]
 sys.path.insert(0,str(root))
 assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(root.parent)
-# Fail rather than silently contact any endpoint or launch an updater.
+# Permit only asyncio's stdlib Windows self-pipe, not application networking.
+import socket
+from asyncio.proactor_events import BaseProactorEventLoop
+socketpair_fallback = getattr(getattr(socket, "_fallback_socketpair", None), "__code__", None)
+proactor_self_pipe = BaseProactorEventLoop._make_self_pipe.__code__
 def audit(event,args):
+    if event == "socket.connect" and socketpair_fallback is not None:
+        frame = sys._getframe(1)
+        sock, addr = args
+        if (frame.f_code is socketpair_fallback and frame.f_back is not None
+                and frame.f_back.f_code is proactor_self_pipe
+                and sock.family in (socket.AF_INET, socket.AF_INET6)
+                and isinstance(addr, tuple) and addr[0] in ("127.0.0.1", "::1")):
+            return
     if event in ("socket.connect","socket.getaddrinfo","subprocess.Popen","os.startfile"):
         raise AssertionError("unexpected egress or child process")
 sys.addaudithook(audit)

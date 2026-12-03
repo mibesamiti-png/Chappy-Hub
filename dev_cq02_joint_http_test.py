@@ -1208,6 +1208,8 @@ finally:
                                 review_view=desktop_ns["DesktopLink"](review_owner,legacy)
                                 activation_review=manifest.RecoveryActivationReview(dispatch_store,base,command_args,
                                     owner_consent=owner_consent,pairing=child_pair,now=lambda:103,
+                                    context_reader=lambda:manifest.rebuild_recovery_context_review(
+                                        hs,ledger,ledger_lock,**context_args),
                                     publish_proposal=subprocess_propose,publish_start=subprocess_publish)
                                 # Actual owner callback: refusal and a stop during
                                 # the modal cannot publish. Windows uses real Tk.
@@ -1225,6 +1227,24 @@ finally:
                                 self.assertEqual(dispatch_store.read(),before_start)
                                 self.assertEqual(activation_review.state,"NEW")
                                 self.assertFalse((base/manifest.ACTIVATION_PROPOSAL_REVIEW).exists())
+                                # A change in the separate parent Store while
+                                # the modal is open must also block publication.
+                                original_stop=hs.read()[provider.EXECUTION_STOPS][p.session_id]
+                                def change_parent_during_confirmation(*args,**kwargs):
+                                    hs.change(lambda state:state[provider.EXECUTION_STOPS][p.session_id].update(
+                                        state="UNKNOWN",reason="STOP_UNCONFIRMED"))
+                                    return True
+                                try:
+                                    with patch.object(messagebox,"askyesno",side_effect=change_parent_during_confirmation):
+                                        self.assertEqual(review_view.confirm_recovery_start(activation_review),"BLOCKED")
+                                    self.assertEqual(dispatch_store.read(),before_start)
+                                    self.assertEqual(activation_review.state,"NEW")
+                                    self.assertIsNone(getattr(review_view,"recovery_review",None))
+                                    self.assertFalse((base/manifest.ACTIVATION_PROPOSAL_REVIEW).exists())
+                                finally:
+                                    hs.change(lambda state:state[provider.EXECUTION_STOPS].__setitem__(
+                                        p.session_id,original_stop))
+                                print("RCV01_GUI_CONTEXT_RECHECK PASS changed parent during modal no proposal",flush=True)
                                 if real_dpapi:
                                     import tkinter as tk
                                     root=tk.Tk();root.withdraw()

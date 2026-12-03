@@ -855,6 +855,8 @@ def rebuild_recovery_context_review(store,ledger,ledger_lock,*,parent_run_id,
             consumed_parent_ids=frozenset(state.get(FIXTURE_CLAIMS,{})))
         need(store.read()==state and ledger._rows()[1]==ledger_rows,"RCV_CONTEXT_STALE")
         return deepcopy(dict(parent_run_id=parent_run_id,evidence=evidence,child=child,
+            parent_consent_sha256=provider.ExecutionConsent._static(consent),
+            prior_parent_sha256=digest("RCV01-PRIOR-PARENT-REVIEW",prior_parent),
             issued=issued,expires=expires,allowances=allowances,
             authority="NOT_ESTABLISHED",automatic_retry=False))
 
@@ -1489,12 +1491,13 @@ class RecoveryActivationReview:
     START write. No retry after failure, no automatic restart or provider grant.
     """
     def __init__(self,store,base,args,*,owner_consent,pairing,now,
-                 publish_proposal=publish_activation_proposal_file,
+                 context_reader=None,publish_proposal=publish_activation_proposal_file,
                  publish_start=publish_activation_command_file):
         from copy import deepcopy
         import threading
         self.store=store;self.base=base;self.args=deepcopy(args)
         self.consent=deepcopy(owner_consent);self.pairing=pairing;self.now=now
+        self.context_reader=context_reader
         self.publish_proposal=publish_proposal;self.publish_start=publish_start
         self.parent=self.args["evidence"]["parent_use_sha256"]
         self.thread=threading.get_ident();self.state="NEW";self.error=None
@@ -1507,9 +1510,28 @@ class RecoveryActivationReview:
     def _options(self):
         return dict(owner_consent=self.consent,pairing=self.pairing,now=self.now,approved=True)
 
+    def validate_context(self):
+        """Rebuild from the trusted source immediately before each write.
+        A confirmation or a previously constructed candidate is not freshness.
+        """
+        self._owner()
+        need(callable(self.context_reader),"RCV_CONTEXT_READER_REQUIRED")
+        fresh=self.context_reader()
+        c=self.args["candidate"]
+        need(fresh.get("evidence")==self.args["evidence"]
+            and fresh.get("child")==c["child"]
+            and fresh.get("issued")==c["issued"] and fresh.get("expires")==c["expires"]
+            and fresh.get("allowances")==c["allowances"]
+            and fresh.get("parent_consent_sha256")==self.consent["body"]["parent_consent_sha256"]
+            and fresh.get("prior_parent_sha256")==digest("RCV01-PRIOR-PARENT-REVIEW",self.args["prior_parent"])
+            and fresh.get("authority")=="NOT_ESTABLISHED"
+            and fresh.get("automatic_retry") is False,"RCV_CONTEXT_CHANGED")
+        return True
+
     def begin(self,*,approved=False):
         self._owner()
         need(approved is True and self.state=="NEW","RCV_ACTIVATION_APPROVAL")
+        self.validate_context()
         self.state="HOLD_REVIEW"
         try:
             self.proposal=dispatch_proposal_review(self.store,self.base,self.args,
@@ -1535,6 +1557,7 @@ class RecoveryActivationReview:
             if self.state=="WAITING_OWNER":
                 if not proposal_approval_hint(self.store,self.base,self.args,now=self.now()):
                     return self.state
+                self.validate_context()
                 self.command=dispatch_activation_review(self.store,self.base,self.args,
                     publish=self.publish_start,**self._options())
                 self.state="WAITING_ACK"

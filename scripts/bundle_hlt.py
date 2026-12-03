@@ -101,6 +101,8 @@ def unsigned_rcv01_review_source():
             or getattr(self,"recovery_review",None) is not None
             or review.store is not self.o.store or review.state!="NEW"):
             return "BLOCKED"
+        try:review.validate_context()
+        except Exception:return "BLOCKED"
         c=review.args["candidate"];allow=c["allowances"]
         generation=self.setup_generation
         saved=self.o.store.read()
@@ -152,7 +154,11 @@ def unsigned_rcv01_review_source():
             and getattr(self,"recovery_review",None) is None and review.store is self.o.store,
             "RCV_DESKTOP_REVIEW_BUSY")
         self.recovery_review=review
-        return review.begin(approved=True)
+        try:return review.begin(approved=True)
+        except Exception:
+            # No proposal was attempted if context validation failed in NEW.
+            if review.state=="NEW":self.recovery_review=None
+            raise
 
     def submit_recovery_fixture(self,controller,*,approved=False,**fixture):
         review=getattr(self,"recovery_review",None)

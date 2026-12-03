@@ -712,8 +712,31 @@ finally:
                     with self.assertRaisesRegex(provider.BudgetError,"RCV_OWNER_CONSENT_APPROVAL"):
                         manifest.recovery_consent_fixture(child_hub_state,saved,e,child,
                             issued=opts["issued"],expires=opts["expires"],allowances=opts["allowances"])
-                    owner_consent=manifest.recovery_consent_fixture(child_hub_state,saved,e,child,
-                        issued=opts["issued"],expires=opts["expires"],allowances=opts["allowances"],approved=True)
+                    # Reconstruct from the real protected Store/ledger and
+                    # freshly authenticated setup pin, not assembled GUI fields.
+                    context_args=dict(parent_run_id=rid,prior_parent=local,child_pairing=child_pair,
+                        kernel_sha256="4"*64,issued=opts["issued"],expires=opts["expires"],
+                        allowances=opts["allowances"],now=103)
+                    context=manifest.rebuild_recovery_context_review(hs,ledger,ledger_lock,**context_args)
+                    self.assertEqual(context["evidence"],e)
+                    self.assertEqual(context["child"],child)
+                    self.assertEqual(context["authority"],"NOT_ESTABLISHED")
+                    self.assertFalse(context["automatic_retry"])
+                    self.assertEqual(hs.read(),child_hub_state)
+                    with self.assertRaisesRegex(provider.BudgetError,"RCV_CONTEXT_PARENT_EXPIRY"):
+                        manifest.rebuild_recovery_context_review(hs,ledger,ledger_lock,
+                            **dict(context_args,prior_parent=dict(local,lab_expires=0)))
+                    with self.assertRaisesRegex(provider.BudgetError,"RCV_MANIFEST_EXPIRED_OR_CONSENT"):
+                        manifest.rebuild_recovery_context_review(hs,ledger,ledger_lock,
+                            **dict(context_args,now=opts["expires"]))
+                    with self.assertRaisesRegex(provider.BudgetError,"RCV_MANIFEST_EXHAUSTED_OR_EXPANDED"):
+                        manifest.rebuild_recovery_context_review(hs,ledger,ledger_lock,
+                            **dict(context_args,allowances=dict(opts["allowances"],tokens=30001)))
+                    self.assertEqual(hs.read(),child_hub_state)
+                    print("RCV01_CONTEXT_REBUILD PASS protected history exact child pin bounds and no writes",flush=True)
+                    owner_consent=manifest.recovery_consent_fixture(child_hub_state,saved,context["evidence"],
+                        context["child"],issued=context["issued"],expires=context["expires"],
+                        allowances=context["allowances"],approved=True)
                     opts=dict(opts,consent_sha256=owner_consent["sha256"])
                     auth=manifest.child_authorization(e,child,**opts)
                     peer_auth=lab_manifest.child_authorization(e,child,**opts)

@@ -809,6 +809,56 @@ def child_accounting_fixture(state,parent,run,evidence,candidate,parent_ledger_r
     return dict(committed_judgments=len(answers),pending_request=pending,
         cumulative_tokens=b["tokens_used"]+total_i+total_o,authority="NOT_ESTABLISHED")
 
+def rebuild_recovery_context_review(store,ledger,ledger_lock,*,parent_run_id,
+        prior_parent,child_pairing,kernel_sha256,issued,expires,allowances,now):
+    """Read-only reconstruction from protected local history and a trusted
+    caller's independently audited Lab checkpoint. Synthetic scope only.
+    No peer authentication is inferred from the descriptor, no approval or
+    dispatch. The existing fresh proof and owner gates still apply.
+    """
+    from app import hlt_v2_provider as provider,hlt_v2_client as client
+    from copy import deepcopy
+    with ledger_lock:
+        state=store.read()
+        ledger_rows=ledger._rows()[1]
+        parent=state["runs"][parent_run_id]
+        jb=parent["hlt_v2_memory_binding"]["journal"]
+        sid=jb["session_id"]
+        consent=state[provider.EXECUTION_CONSENTS][sid]
+        stop=state.get(provider.EXECUTION_STOPS,{}).get(sid)
+        need(stop==dict(consent_sha256=provider.ExecutionConsent._static(consent),
+            state="STOPPED",reason="REVOKED"),"RCV_CONTEXT_PARENT_STOP")
+        need(prior_parent.get("state")=="CLOSED_PARENT_LOCAL_ONLY"
+            and prior_parent.get("authority")=="NOT_ESTABLISHED"
+            and prior_parent.get("storage_live_verification")=="NOT_BOUND"
+            and prior_parent.get("storage_binding_sha256") is None,
+            "RCV_CONTEXT_PEER_CHECKPOINT")
+        cp=prior_parent["checkpoint"]
+        need(all(cp.get(k)==jb.get(k) for k in IDENTITY),"RCV_CONTEXT_PARENT_IDENTITY")
+        quota=local_budget_checkpoint(state,parent,ledger_rows)
+        budget=dict(quota["budget"],reservations_limit=quota["reservations_limit"],
+            reservations_used=quota["reservations_used"])
+        need(prior_parent["lab_expires"]==budget["expires"],"RCV_CONTEXT_PARENT_EXPIRY")
+        evidence=checkpoint_evidence(cp,common=provider.saved_common_prefix(state,parent),
+            provider_lineage_sha256=quota["provider_lineage_sha256"],
+            kernel_sha256=kernel_sha256,storage_binding_sha256=None,budget=budget,schema=2)
+        b=provider.ExecutionConsent._binding(state,child_pairing,parent["project"])
+        child=identity({k:b[k] for k in IDENTITY})
+        csid=child["session_id"]
+        need(all(csid not in state.get(k,{}) for k in (
+            provider.EXECUTION_CONSENTS,provider.EXECUTION_LAUNCHES,provider.EXECUTION_STOPS,
+            client.NAMESPACE)),"RCV_CONTEXT_CHILD_NOT_FRESH")
+        # Validate the requested finite bounds without constructing an owner
+        # consent. The zero digest is only a temporary validation input.
+        child_authorization(evidence,child,consent_sha256="0"*64,
+            issued=issued,expires=expires,allowances=allowances,now=now,
+            consumed_parent_ids=frozenset(state.get(FIXTURE_CLAIMS,{})))
+        need(store.read()==state and ledger._rows()[1]==ledger_rows,"RCV_CONTEXT_STALE")
+        return deepcopy(dict(parent_run_id=parent_run_id,evidence=evidence,child=child,
+            issued=issued,expires=expires,allowances=allowances,
+            authority="NOT_ESTABLISHED",automatic_retry=False))
+
+
 def recovery_consent_fixture(state,parent,evidence,child,*,issued,expires,allowances,approved=False):
     """Exact finite consent proposal bound to the original provider identity.
     Stored in the existing local Store by the controller. Test approval is

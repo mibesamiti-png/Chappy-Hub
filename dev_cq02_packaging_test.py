@@ -93,7 +93,7 @@ assert 'app.hlt_v2_codec' not in sys.modules
             for name in NAMES.values():(dest/name).unlink(missing_ok=True)
             env=dict(os.environ,LOCALAPPDATA=str(root/"private-appdata"))
             script=r"""
-import sys,os
+import sys,os,hashlib
 from pathlib import Path
 root=Path(sys.argv[1]);phase=sys.argv[2]
 sys.path.insert(0,str(root))
@@ -171,18 +171,17 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,create_development_acceptance_project
         from tkinter import ttk
         import time
-        plan=dict(schema="chappy-jobs-v2",id="development-fixture-02",jobs=[
-            dict(id="data",task="fixture",objective_path="sample-data.json",read_files=[],before_sha256=None,
-                objective=dict(kind="json_equals",value=dict(values=[2,3,5],total=10))),
-            dict(id="source",task="fixture",objective_path="sample-code.py",read_files=[],before_sha256=None,
-                objective=dict(kind="python_syntax"))])
+        import json,hashlib
+        raw="{\n  \"schema\": \"chappy-jobs-v2\",\n  \"id\": \"development-fixture-02\",\n  \"jobs\": [\n    {\n      \"id\": \"data\",\n      \"task\": \"人工開発試験。GPTは要件を整理し、DeepSeekは local_write で sample-data.json を新規作成。JSONオブジェクト {\\\"values\\\":[2,3,5],\\\"total\\\":10} と一致するデータを保存し、GPTは読み戻し結果を確認。指定外のファイル操作は禁止。\",\n      \"objective_path\": \"sample-data.json\",\n      \"before_sha256\": null,\n      \"read_files\": [],\n      \"objective\": {\n        \"kind\": \"json_equals\",\n        \"value\": {\n          \"values\": [\n            2,\n            3,\n            5\n          ],\n          \"total\": 10\n        }\n      }\n    },\n    {\n      \"id\": \"source\",\n      \"task\": \"人工開発試験。前ジョブの sample-data.json を local_read で確認して、Pythonの関数 sum_values(values) と短い使用例を含む sample-code.py を新規作成。設計GPT、実装DeepSeek、レビューGPTの役割を守る。実装の正しさは主張せず、今回は構文判定のみ。指定外のファイル操作は禁止。\",\n      \"objective_path\": \"sample-code.py\",\n      \"before_sha256\": null,\n      \"read_files\": [],\n      \"objective\": {\n        \"kind\": \"python_syntax\"\n      }\n    }\n  ]\n}\n".encode("utf-8")
+        assert hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()==DEVELOPMENT_ACCEPTANCE_TARGET["blob_sha"]
+        plan=json.loads(raw)
         snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan=plan)
         pid=create_development_acceptance_project(app.store,root.parent)
         project=app.store.read()["projects"][pid]
         app.repo.set(DEVELOPMENT_ACCEPTANCE_TARGET["repository"])
         app.token="fixture-token";app.enabled.set(True)
         app.catalog=[dict(slug="fixture-gpt",display_name="Fixture GPT")]
-        app.deepseek_key="fixture-key"
+        app.deepseek_key="sk-fixture-only-test"
         with patch("app.github_project_write_tools.fetch_development_acceptance_plan",return_value=snap):
             app.batch_dialog(acceptance=pid)
             view=app.batch_window
@@ -214,15 +213,96 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=True))
             with patch.object(app,"approve_dialog",return_value=False):start.invoke()
             assert not app.scheduler.jobs and not app.store.read().get("runs")
+            print("H05_BATCH_MODAL_RECHECK PASS stop revoke refusal no runtime")
+            # Only the provider network boundary is simulated; the existing
+            # GPT/DeepSeek adapters, scoped tools and ledger actually run.
+            from app.deepseek_provider import DeepSeekClient,MODELS
+            calls=[]
+            data_text=json.dumps({"values":[2,3,5],"total":10})
+            code_text="def sum_values(values): return sum(values)\nexample=sum_values([2,3,5])\n"
+            def respond(provider,req):
+                runs=app.store.read()["runs"]
+                assert len(runs)==1
+                run=next(iter(runs.values()))
+                jid,stage=run["batch_job"],run["batch_stage"]
+                assert provider==("DeepSeek" if stage==1 else "GPT")
+                assert req["model"]==(MODELS[0] if provider=="DeepSeek" else "fixture-gpt")
+                step=sum(x[:2]==(jid,stage) for x in calls)
+                calls.append((jid,stage,provider))
+                if jid=="source":
+                    assert run["development_acceptance_checkpoint"]["state"]=="RELOADED"
+                    assert run["development_acceptance_checkpoint"]["completed"]==1
+                op=None
+                if stage==1:op=("local_write",dict(path="sample-data.json" if jid=="data" else "sample-code.py",
+                    content=data_text if jid=="data" else code_text))
+                elif stage==2:op=("local_read",dict(path="sample-data.json" if jid=="data" else "sample-code.py"))
+                elif jid=="source":op=("local_read",dict(path="sample-data.json"))
+                if op and step==0:
+                    item=dict(type="function_call",status="completed",name=op[0],call_id="fixture-"+jid+str(stage),
+                        arguments=json.dumps(op[1]))
+                    if provider=="GPT":item["namespace"]="local"
+                else:
+                    assert step==(1 if op else 0)
+                    if op:assert any(x.get("type")=="function_call_output" for x in req["input"])
+                    item=dict(type="message",status="completed",role="assistant",content=[dict(type="output_text",text="fixture result")])
+                return dict(status="completed",output=[item],usage=dict(input_tokens=2,output_tokens=3))
+            def gpt(session,req,**kw):return respond("GPT",req)
+            def ds(client,path,body,**kw):
+                assert path=="/responses";return respond("DeepSeek",body)
+            approvals=[]
+            def one_approval(name,args):
+                approvals.append(name)
+                assert name=="固定ジョブ列の実行"
+                return True
+            with patch.object(app,"approve_dialog",side_effect=one_approval), \
+                    patch("app.siwc_desktop_core.ensure_session",return_value=object()), \
+                    patch("app.siwc_desktop_core.infer_once",side_effect=gpt), \
+                    patch.object(DeepSeekClient,"_call_network",ds):
+                start.invoke()
+                deadline=time.monotonic()+12
+                while time.monotonic()<deadline:
+                    ui.update()
+                    rows=app.store.read().get("runs",{})
+                    if rows and next(iter(rows.values())).get("batch_summary") and not app.scheduler.jobs:
+                        ui.update();break
+                    time.sleep(.02)
+                else:raise AssertionError("batch did not finish")
+            assert approvals==["固定ジョブ列の実行"],approvals
+            run=next(iter(app.store.read()["runs"].values()))
+            receipt=run["development_acceptance"]
+            assert run["state"]=="completed",run.get("batch_summary")
+            assert run["turns"]==6 and run["requests"]==11 and run["tools"]==5 and run["usage_missing"]==0
+            assert receipt["status"]=="PASS_LIMITED" and receipt["checkpoint_reload_verified"] is True,receipt
+            assert receipt["ledger"]["state"]=="LOCAL_LEDGER_MATCHED",receipt
+            assert receipt["ledger"]["provider_requests"]=={"GPT":7,"DeepSeek":4}
+            assert receipt["ledger"]["input_tokens"]==22 and receipt["ledger"]["output_tokens"]==33
+            assert [(j,s) for j,s,_ in calls]==[(j,s) for j,counts in (("data",(1,2,2)),("source",(2,2,2))) for s,n in enumerate(counts) for _ in range(n)]
+            assert (Path(project["root"])/"sample-data.json").read_text()==data_text
+            assert (Path(project["root"])/"sample-code.py").read_text()==code_text
+            # Wait for the owner-loop completion event, not only the worker.
+            deadline=time.monotonic()+2
+            while button("指示書取得").instate(("disabled",)) and time.monotonic()<deadline:
+                ui.update();time.sleep(.02)
+            assert not button("指示書取得").instate(("disabled",))
             view.tk.call(view.protocol("WM_DELETE_WINDOW"))
+            assert not view.winfo_exists()
+            print("H05_BATCH_GUI_COMPLETE PASS two jobs six stages eleven requests five tools one initial approval",flush=True)
         app.token=None;app.enabled.set(False);app.deepseek_key=None
-        print("H05_BATCH_MODAL_RECHECK PASS stop revoke refusal no runtime")
     else:
         for automatic in (False,True):
             try:app.install_update(automatic=automatic)
             except ProtocolError:pass
             else:raise AssertionError("held update accepted")
         print("H07_HELD_UPDATE_REFUSAL PASS",phase)
+        from app.ai_collaboration import development_usage_evidence
+        rows=app.store.read()["runs"]
+        assert len(rows)==1
+        run=next(iter(rows.values()))
+        assert run["state"]=="completed" and run["development_acceptance"]["checkpoint_reload_verified"] is True
+        assert development_usage_evidence(run,app.usagevault.load()["requests"])==run["development_acceptance"]["ledger"]
+        for result in run["batch_results"]:
+            assert hashlib.sha256((Path(run["batch_root"])/result["objective_path"]).read_bytes()).hexdigest()==result["measured_sha256"]
+        print("H05_BATCH_REOPEN PASS saved run ledger outputs",phase)
     assert not app.store.read().get("integrated_update_intent")
     assert not app.scheduler.updating
     # Invoke the same registered WM_DELETE_WINDOW command as the real GUI.
@@ -243,7 +323,10 @@ print("RCV01_ISOLATED_INSTALLED_GUI PASS",phase)
                 self.assertIn("RCV01_ISOLATED_INSTALLED_GUI PASS "+phase,run.stdout)
                 self.assertIn("H07_UPDATE_MODAL_RECHECK PASS" if phase=="clean" else
                     "H07_HELD_UPDATE_REFUSAL PASS "+phase,run.stdout)
-                if phase=="clean":self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
+                if phase=="clean":
+                    self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
+                    self.assertIn("H05_BATCH_GUI_COMPLETE PASS",run.stdout)
+                else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)
                 print(run.stdout.strip())
 
 

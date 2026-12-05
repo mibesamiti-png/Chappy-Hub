@@ -2342,6 +2342,7 @@ class IntegratedApp(FoundationApp):
                 for w in self.root.winfo_children()))
 
     def auto_check(self):
+        if getattr(self,"acceptance_profile",False):return
         cfg=self.store.read().get("integrated_update_settings",{})
         interval=max(1,int(cfg.get("minutes",10)))*60
         if cfg.get("automatic",False) and not self.update_launch_check_failed and self.update_idle() and not self.integrated_checking:
@@ -2353,6 +2354,7 @@ class IntegratedApp(FoundationApp):
         if not self.scheduler.updating:self.root.after(10000,self.auto_check)
 
     def check_updates(self):
+        if getattr(self,"acceptance_profile",False):raise ProtocolError("独立受入候補では更新を行いません")
         if self.integrated_update_confirming or self.integrated_checking or self.scheduler.updating:return
         self.integrated_checking=True
         self.integrated_release=None
@@ -2377,6 +2379,7 @@ class IntegratedApp(FoundationApp):
         self.integrated_update_info.set(label)
 
     def updates_dialog(self):
+        if getattr(self,"acceptance_profile",False):raise ProtocolError("独立受入候補では更新を行いません")
         view=getattr(self,"integrated_update_view",None)
         if view and view.winfo_exists():view.lift();return
         d=tk.Toplevel(self.root);d.title("統合版専用の更新");d.geometry("660x370")
@@ -2413,6 +2416,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="更新して再起動",command=lambda:self.safe(install)).pack(side="left",padx=6)
 
     def install_update(self,automatic=False):
+        if getattr(self,"acceptance_profile",False):raise ProtocolError("独立受入候補では更新を行いません")
         if not self.update_idle():raise ProtocolError("全タスク終了・設定画面を閉じてから更新してください")
         if not self.integrated_release:raise ProtocolError("先に最新版を確認してください")
         old,m=self.integrated_release

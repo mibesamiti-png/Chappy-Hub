@@ -169,9 +169,27 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             p=Path(d)/"candidate.zip";build(p)
             with ZipFile(p) as z:
                 self.assertIn("hub_integrated.py",z.namelist())
+                self.assertIn("run_acceptance_candidate.cmd",z.namelist())
                 self.assertIn("app/integrated_ui.py",z.namelist())
                 self.assertFalse(any(n.endswith(".dpapi") for n in z.namelist()))
 
+
+    def test_isolated_acceptance_profile_does_not_copy_normal_state(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from hub_integrated import prepare_acceptance_profile
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as d:
+            base=Path(d).resolve();local=base/"local";local.mkdir()
+            old=local/"ChappyHub";old.mkdir();secret=old/"state.dpapi";secret.write_bytes(b"existing")
+            a=base/"candidate-a";a.mkdir();b=base/"candidate-b";b.mkdir()
+            first=prepare_acceptance_profile(local,a)
+            self.assertTrue(first.is_relative_to(local/"ChappyHubAcceptance"))
+            self.assertEqual(list(first.iterdir()),[])
+            self.assertEqual(prepare_acceptance_profile(local,a),first)
+            self.assertNotEqual(prepare_acceptance_profile(local,b),first)
+            self.assertEqual(secret.read_bytes(),b"existing")
+            with self.assertRaises(ProtocolError):prepare_acceptance_profile(local,local)
 
     def test_integrated_initial_copy_preserves_old_store(self):
         from copy import deepcopy

@@ -1318,10 +1318,10 @@ def development_acceptance_overview(state,ledger_rows):
 
 def local_acceptance_summary(state,ledger_rows):
     """Allowlisted historical local evidence, never a release or live attestation."""
-    from app.ai_collaboration import development_usage_evidence,validate_docker_acceptance
+    from app.ai_collaboration import development_usage_evidence,validate_docker_acceptance,project_batch_evidence
     from app.siwc_protocol import ProtocolError
     routes={name:{"recorded":0,"not_verified":0} for name in
-            ("fixed_development","windows_docker","other_docker","windows_debug","other_debug")}
+            ("fixed_development","windows_docker","other_docker","windows_debug","other_debug","general_project")}
     from app.foundation_python import debug_acceptance_receipt
     projects=state.get("projects",{})
     for rid,run in state.get("runs",{}).items():
@@ -1337,6 +1337,16 @@ def local_acceptance_summary(state,ledger_rows):
             except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError):pass
             routes[route]["recorded" if ok else "not_verified"]+=1
         if run.get("provider")!="Batch":continue
+        if "project_batch_evidence" in run:
+            ok=False
+            try:
+                receipt=project_batch_evidence(run,ledger_rows)
+                project=projects.get(run.get("project"),{})
+                ok=(receipt==run["project_batch_evidence"] and receipt.get("state")=="LOCAL_PROJECT_EVIDENCE_MATCHED" and
+                    isinstance(project,dict) and bool(project.get("root")) and project["root"]==run.get("batch_root") and
+                    not project.get("acceptance_fixture") and not any(k in run for k in ("development_acceptance","docker_acceptance")))
+            except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError):pass
+            routes["general_project"]["recorded" if ok else "not_verified"]+=1
         if "development_acceptance" in run:
             ok=False
             try:
@@ -1378,7 +1388,7 @@ def local_acceptance_summary(state,ledger_rows):
     return {"schema":"chappy-local-acceptance-summary-v1","routes":routes,
             "current_installation_acceptance":"NOT_VERIFIED",
             "other_gates":"NOT_ASSESSED",
-            "note":"保存済みの限定人工受入記録と利用量の照合件数。現在版・実AI・独立証明・正式完成の判定ではない。外部報告は加算しない。未保存の実行は未測定。公開送信なし。"}
+            "note":"保存済みの限定人工受入・一般プロジェクトの測定記録と利用量の照合件数。現在のファイル状態・実AI・独立証明・正式完成の判定ではない。外部報告は加算しない。未保存の実行は未測定。公開送信なし。"}
 
 
 # The installed pilot is a named, artificial-only route. It does not use the

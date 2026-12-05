@@ -2037,6 +2037,22 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             self.assertEqual(project_batch_evidence(bad,ledger)["state"],"NOT_VERIFIED")
         self.assertEqual(project_batch_evidence(run,{})["state"],"NOT_VERIFIED")
         self.assertNotIn("result.py",str(project_batch_evidence(run,ledger)))
+        from app.foundation_interfaces import local_acceptance_summary
+        run.update(project="p",batch_root="PRIVATE_ROOT")
+        run["project_batch_evidence"]=project_batch_evidence(run,ledger)
+        state={"runs":{"PRIVATE_RUN":run},"projects":{"p":{"root":"PRIVATE_ROOT"}}}
+        summary=local_acceptance_summary(state,ledger)
+        self.assertEqual(summary["routes"]["general_project"]["recorded"],1)
+        for private in ("PRIVATE_ROOT","PRIVATE_RUN","result.py","project-example"):
+            self.assertNotIn(private,str(summary))
+        state["projects"]["p"]["acceptance_fixture"]=True
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["general_project"]["not_verified"],1)
+        state["projects"]["p"].pop("acceptance_fixture")
+        self.assertEqual(local_acceptance_summary(state,{})["routes"]["general_project"]["not_verified"],1)
+        run["project_batch_evidence"]["jobs_reviewed"]=0
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["general_project"]["not_verified"],1)
+        run.pop("project_batch_evidence")
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["general_project"]["recorded"],0)
     def test_external_progress_cannot_be_accepted_as_local_run(self):
         from app.foundation_interfaces import development_acceptance_overview
         state={"runs":{"x":{"provider":"GPT","development_acceptance":{"status":"PASS_LIMITED"}}},

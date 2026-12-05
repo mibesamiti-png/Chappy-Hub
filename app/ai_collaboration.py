@@ -286,7 +286,15 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
         prior=[x for x in records if x["job"]==job["id"]]
         task=job["task"]+"\n完了条件: "+job["objective_path"]+" / "+(json.dumps(job["objective"],ensure_ascii=False) if v2 else "生バイトSHA256 "+job["objective_sha256"])
         if v2:
-            task+="\n許可された入力ファイル："+json.dumps([x["path"] for x in job["read_files"]]+[x["objective_path"] for x in results],ensure_ascii=False)+"。実装担当は指定成果ファイルだけを変更。構文・内容・実行の判定はホスト側が行います。"
+            inputs=[x["path"] for x in job["read_files"]]+[x["objective_path"] for x in results if x.get("status")=="PASS"]
+            task+="\n許可された入力ファイル："+json.dumps(inputs,ensure_ascii=False)+"。実装担当は指定成果ファイルだけを変更。構文・内容・実行の判定はホスト側が行います。"
+            if stage==0:
+                task+=("\n設計工程では指定入力のみ読取可。成果ファイルの存在確認・読取・書込は禁止。" if inputs else
+                       "\n設計工程には読取可能な入力ファイルがありません。ツールは使用せず、課題文だけから設計を回答してください。成果ファイルはまだ作成されていません。")
+            elif stage==1:
+                task+="\n実装工程は許可入力を読み、指定成果ファイルを一度だけ書き込んでください。新規成果の書込前読取は禁止。書込の読戻しと完了判定はHubが行います。"
+            else:
+                task+="\nレビュー工程は許可入力と今回の書込済み成果だけを読取可能。実際に成果ファイルを読み、変更やコード実行をせずレビューしてください。"
         role,prompt=collaboration_prompt(task,prior,agent,stage,3,"development",{})
         if len(prompt)>30000:raise ProtocolError("ジョブのコンテキスト上限です")
         r.check()
@@ -467,6 +475,9 @@ class DevelopmentBatchTools:
         self.names={"local_read"}|({"local_write"} if stage==1 else set())
         self.reads={x["path"]:x["sha256"] for x in job["read_files"]}
         self.reads.update({x["objective_path"]:x["measured_sha256"] for x in results if x.get("status")=="PASS"})
+        # A text-only design with no granted input must not advertise a read
+        # tool that would reject every possible call. Keep runtime checks intact.
+        if stage==0 and not self.reads:self.names.discard("local_read")
     def definition(self):
         d=self.local.definition();d["tools"]=[x for x in d["tools"] if x["name"] in self.names];return d
     def execute(self,call,approve):

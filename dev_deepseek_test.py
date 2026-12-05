@@ -1056,6 +1056,24 @@ class ReadableDetailsTests(unittest.TestCase):
 
 
 class DevelopmentBatchTests(unittest.TestCase):
+    def test_v2_design_without_inputs_exposes_no_tools(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.ai_collaboration import DevelopmentBatchTools
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            ws=Workspace(Path(tmp).resolve(),Store(Vault()),"p")
+            job={"id":"data","objective_path":"sample-data.json","read_files":[],"before_sha256":None}
+            events=[];tools=DevelopmentBatchTools(LocalTools(ws,{"send_files":True,"write":False}),job,0,[],lambda:None,events)
+            self.assertEqual(tools.names,set())
+            self.assertEqual(tools.definition()["tools"],[])
+            with self.assertRaises(ProtocolError):
+                tools.execute({"name":"local_read","arguments":json.dumps({"path":"sample-data.json"})},lambda *_:True)
+            self.assertEqual(events,[])
+            self.assertFalse(ws.path("sample-data.json").exists())
     def test_v2_edit_and_independent_objective(self):
         import hashlib
         from tempfile import TemporaryDirectory

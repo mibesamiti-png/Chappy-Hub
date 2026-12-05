@@ -1254,8 +1254,11 @@ class IntegratedApp(FoundationApp):
 
                 raise ProtocolError("全タスク・更新確認・ジョブ画面を終了してください")
             repo=self.repo.get().strip()
-            if not self.enabled.get() or repo!=target["repository"] or not self.token or not self.catalog or not self.deepseek_key:
-                raise ProtocolError("HubのGitHub読取認証・GPTモデル・DeepSeekキーが必要です")
+            missing=[label for label,value in (("GitHub連携の「有効」チェック",self.enabled.get()),
+                ("リポジトリ："+target["repository"],repo==target["repository"]),
+                ("GitHubトークン入力",self.token),("GPT認証・モデル取得",self.catalog),
+                ("DeepSeek APIキー入力",self.deepseek_key)) if not value]
+            if missing:raise ProtocolError("不足している設定：\n"+"\n".join(missing)+"\n入力済みでも実通信の成功を保証するものではありません。")
             models=tuple((m.get("slug"),m.get("display_name")) for m in self.catalog)
             # Credentials are held only in this call; never include them in the dialog or a report.
             return (repo,self.token,models,self.deepseek_key,saved_docker())
@@ -1720,6 +1723,7 @@ class IntegratedApp(FoundationApp):
                     if v2:
                         job=next(j for j in plan["jobs"] if j["id"]==runtime.data["batch_job"])
                         local=DevelopmentBatchTools(local,job,runtime.data["batch_stage"],runtime.data.get("batch_results",[]),check_scope,scoped_events)
+                        if not local.names:local=None
                     elif limited:
                         local=ScopedBatchTools(local,plan,runtime.data["batch_job"],runtime.data["batch_stage"],check_scope,scoped_events)
                     try:

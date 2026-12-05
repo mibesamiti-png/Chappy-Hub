@@ -301,6 +301,9 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                 assert req["model"]==(MODELS[0] if provider=="DeepSeek" else "fixture-gpt")
                 step=sum(x[:2]==(jid,stage) for x in calls)
                 calls.append((jid,stage,provider))
+                if (jid,stage)==("data",0):
+                    assert not req.get("tools"),"input-free design advertised tools"
+                    assert "ツールは使用せず" in json.dumps(req["input"],ensure_ascii=False)
                 if jid=="source":
                     assert not boundary_case,"job two started after owner boundary stop"
                     assert run["development_acceptance_checkpoint"]["state"]=="RELOADED"

@@ -1857,7 +1857,7 @@ class IntegratedApp(FoundationApp):
                     runtime.before_request()
                     messages.append(("counts",(runtime.data["turns"],budget.turns,runtime.data["requests"])))
                     with self.ledger_lock:rid=self.ledger.begin(name,model)
-                    if acceptance:
+                    if v2:
                         runtime.data.setdefault("development_request_ids",[]).append(rid)
                         runtime.save()
                 def report(response):
@@ -1979,6 +1979,11 @@ class IntegratedApp(FoundationApp):
                     runtime.data["docker_acceptance" if docker_test else "development_acceptance"]=result["acceptance"]
                     from app.ai_collaboration import fixed_acceptance_diagnostic
                     runtime.data["fixed_acceptance_diagnostic"]=fixed_acceptance_diagnostic(snap,result,runtime.data)
+                if v2 and not acceptance:
+                    from app.ai_collaboration import project_batch_evidence
+                    with self.ledger_lock:
+                        result["project_evidence"]=project_batch_evidence(runtime.data,self.usagevault.load().get("requests",{}))
+                    runtime.data["project_batch_evidence"]=result["project_evidence"]
                 runtime.data["batch_summary"]=result;runtime.save()
                 if fixed_report_config and not control.stop.is_set() and not boundary.is_set():
                     from app.github_project_write_tools import publish_fixed_acceptance_diagnostic

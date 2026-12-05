@@ -719,7 +719,7 @@ def development_usage_evidence(run,ledger_rows,*,jobs=2):
     ids=run.get("development_request_ids",[])
     models=run.get("batch_models",[])
     missing={"state":"NOT_VERIFIED","requests_matched":0,"provider_requests":{}}
-    if type(jobs)is not int or jobs not in (1,2):return missing
+    if type(jobs)is not int or not 1<=jobs<=5:return missing
     if type(ids)is not list or not ids or len(ids)>12*jobs or len(ids)!=run.get("requests") or len(models)!=2 or run.get("usage_missing")!=0:
         return missing
     if any(not isinstance(x,str) or not re.fullmatch(r"[0-9a-f]{32}",x) for x in ids) or len(set(ids))!=len(ids):
@@ -739,6 +739,45 @@ def development_usage_evidence(run,ledger_rows,*,jobs=2):
     if counts["GPT"]<2*jobs or counts["DeepSeek"]<jobs or tokens!=[run.get("input_tokens"),run.get("output_tokens")]:return missing
     return {"state":"LOCAL_LEDGER_MATCHED","requests_matched":len(ids),"provider_requests":dict(counts),
             "input_tokens":tokens[0],"output_tokens":tokens[1]}
+
+
+def project_batch_evidence(run,ledger_rows):
+    """Local historical v2 result, not a fixed acceptance or current file attestation."""
+    from app.siwc_protocol import ProtocolError
+    result={"schema":"chappy-project-batch-evidence-v1","state":"NOT_VERIFIED",
+            "jobs_total":0,"jobs_measured":0,"jobs_reviewed":0,
+            "ledger_state":"NOT_VERIFIED","requests_matched":0}
+    try:
+        if run.get("provider")!="Batch" or run.get("batch_limited_auto") is not True:return result
+        plan=validate_batch_plan(json.dumps(run["batch_plan"],ensure_ascii=False))
+        if plan["schema"]!="chappy-jobs-v2" or run["batch_snapshot"]["plan"]!=plan:return result
+        jobs=plan["jobs"];result["jobs_total"]=len(jobs)
+        rows=run.get("batch_results",[]);records=run.get("batch_records",[]);ops=run.get("batch_operations",[])
+        if not all(isinstance(x,list) for x in (rows,records,ops)) or len(rows)>len(jobs):return result
+        import re
+        for job,row in zip(jobs,rows):
+            digest=row.get("measured_sha256")
+            evidence=row.get("evidence",{})
+            if (row.get("id")!=job["id"] or row.get("objective_path")!=job["objective_path"] or
+                row.get("status")!="PASS" or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest) or
+                evidence.get("sha256")!=digest or evidence.get("kind")!=job["objective"]["kind"] or
+                evidence.get("passed") is not True or evidence.get("observed_write") is not True):continue
+            writes=[o for o in ops if o.get("job")==job["id"] and o.get("tool")=="local_write"]
+            if len(writes)!=1 or writes[0].get("stage")!=1 or writes[0].get("path")!=job["objective_path"] or writes[0].get("sha256")!=digest:continue
+            if job["objective"]["kind"]=="python_stdout" and (evidence.get("code_executed") is not True or evidence.get("exit_code")!=0 or evidence.get("reason")!="exit"):continue
+            result["jobs_measured"]+=1
+            if any(o.get("job")==job["id"] and o.get("stage")==2 and o.get("tool")=="local_read" and o.get("path")==job["objective_path"] for o in ops):
+                result["jobs_reviewed"]+=1
+        ledger=development_usage_evidence(run,ledger_rows,jobs=len(jobs))
+        result.update(ledger_state=ledger["state"],requests_matched=ledger["requests_matched"])
+        expected=[(j["id"],stage,provider) for j in jobs for stage,provider in enumerate(("GPT","DeepSeek","GPT"))]
+        stages=[(r.get("job"),r.get("stage"),r.get("participant")) for r in records]
+        if (run.get("state")=="completed" and run.get("turns")==len(expected) and stages==expected and
+            result["jobs_measured"]==result["jobs_reviewed"]==len(jobs) and
+            run.get("batch_integrity")=={"state":"MATCHED","jobs":len(jobs)} and ledger["state"]=="LOCAL_LEDGER_MATCHED"):
+            result["state"]="LOCAL_PROJECT_EVIDENCE_MATCHED"
+    except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError):pass
+    return result
 
 
 DOCKER_ACCEPTANCE_TARGET=dict(DEVELOPMENT_ACCEPTANCE_TARGET,path="chappy-jobs-docker.json",

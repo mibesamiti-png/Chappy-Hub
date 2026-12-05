@@ -2008,6 +2008,35 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             self.assertEqual(development_usage_evidence(bad,rows)["state"],"NOT_VERIFIED")
         rows[ids[0]]["state"]="unknown"
         self.assertEqual(development_usage_evidence(run,rows)["state"],"NOT_VERIFIED")
+    def test_general_project_evidence_reuses_ledger_and_requires_review(self):
+        from app.ai_collaboration import project_batch_evidence
+        import copy
+        digest="a"*64
+        job={"id":"edit","task":"bounded example","objective_path":"result.py","before_sha256":None,
+             "read_files":[],"objective":{"kind":"python_stdout","stdout":"10\\n"}}
+        plan={"schema":"chappy-jobs-v2","id":"project-example","jobs":[job]}
+        ids=["%032x"%i for i in range(3)]
+        providers=("GPT","DeepSeek","GPT")
+        ledger={rid:{"provider":p,"model":"g" if p=="GPT" else "d","state":"reported",
+                    "usage":{"input_tokens":2,"output_tokens":3}} for rid,p in zip(ids,providers)}
+        run={"provider":"Batch","state":"completed","batch_limited_auto":True,"batch_plan":plan,
+            "batch_snapshot":{"plan":plan},"batch_models":["g","d"],"turns":3,"requests":3,
+            "usage_missing":0,"input_tokens":6,"output_tokens":9,"development_request_ids":ids,
+            "batch_integrity":{"state":"MATCHED","jobs":1},
+            "batch_records":[{"job":"edit","stage":i,"participant":p} for i,p in enumerate(providers)],
+            "batch_results":[{"id":"edit","status":"PASS","objective_path":"result.py","measured_sha256":digest,
+              "evidence":{"kind":"python_stdout","passed":True,"observed_write":True,"sha256":digest,
+                          "code_executed":True,"exit_code":0,"reason":"exit"}}],
+            "batch_operations":[{"job":"edit","stage":1,"tool":"local_write","path":"result.py","sha256":digest},
+                                {"job":"edit","stage":2,"tool":"local_read","path":"result.py"}]}
+        self.assertEqual(project_batch_evidence(run,ledger)["state"],"LOCAL_PROJECT_EVIDENCE_MATCHED")
+        for mutate in (lambda r:r["batch_operations"].pop(),lambda r:r["batch_results"][0]["evidence"].update(code_executed=False),
+                       lambda r:r.update(development_request_ids=ids[:2]),lambda r:r.update(state="stopped"),
+                       lambda r:r["batch_records"][2].update(participant="DeepSeek")):
+            bad=copy.deepcopy(run);mutate(bad)
+            self.assertEqual(project_batch_evidence(bad,ledger)["state"],"NOT_VERIFIED")
+        self.assertEqual(project_batch_evidence(run,{})["state"],"NOT_VERIFIED")
+        self.assertNotIn("result.py",str(project_batch_evidence(run,ledger)))
     def test_external_progress_cannot_be_accepted_as_local_run(self):
         from app.foundation_interfaces import development_acceptance_overview
         state={"runs":{"x":{"provider":"GPT","development_acceptance":{"status":"PASS_LIMITED"}}},

@@ -34,6 +34,35 @@ def validate_root(root):
     if not root.is_dir() or root == Path(root.anchor): raise ProtocolError('プロジェクトフォルダを指定してください')
     return root
 
+def file_bytes(path):
+    """Exact bounded bytes; do not silently normalize newlines."""
+    reject_link(path)
+    if not path.exists():return None
+    if not path.is_file() or path.stat().st_size>MAX_FILE:
+        raise ProtocolError('ファイル形式または容量が不正です')
+    with path.open('rb') as stream:data=stream.read(MAX_FILE+1)
+    if len(data)>MAX_FILE:raise ProtocolError('ファイルが大きすぎます')
+    return data
+
+def write_verified_bytes(path,data,mode):
+    with path.open(mode) as stream:
+        if stream.write(data)!=len(data):raise ProtocolError('書き込み量が一致しません')
+        stream.flush();os.fsync(stream.fileno())
+    if file_bytes(path)!=data:raise ProtocolError('書き込み結果が一致しません。バックアップを確認してください')
+
+def validated_backup_bytes(backup):
+    try:
+        encoded=backup['before'];expected=backup['before_hash']
+        if encoded is None:
+            if expected is not None:raise ValueError()
+            return None
+        if not isinstance(encoded,str) or len(encoded)>4*((MAX_FILE+2)//3):raise ValueError()
+        raw=base64.b64decode(encoded,validate=True)
+        if len(raw)>MAX_FILE or hashlib.sha256(raw).hexdigest()!=expected:raise ValueError()
+        return raw
+    except (KeyError,TypeError,ValueError):
+        raise ProtocolError('バックアップの整合性を確認できません') from None
+
 class Workspace:
     def __init__(self, root, store, project_id):
         self.root = validate_root(root)
@@ -88,20 +117,23 @@ class Workspace:
         with self.lock:
             p=self.path(name)
             if not p.parent.is_dir():raise ProtocolError('先にフォルダを作成してください')
-            before=p.read_bytes() if p.exists() and p.stat().st_size<=MAX_FILE else None
-            if p.exists() and before is None:raise ProtocolError('既存ファイルが大きすぎます')
+            before=file_bytes(p)
             digest=hashlib.sha256(before).hexdigest() if before is not None else None
             if not approve('LOCAL WRITE',{'path':name,'content':content,'diff':self.diff(name,content)}):raise ProtocolError('変更は承認されませんでした')
             self.path(name)
-            now=p.read_bytes() if p.exists() else None
-            if now!=before:raise ProtocolError('承認中にファイルが変更されました')
+            if file_bytes(p)!=before:raise ProtocolError('承認中にファイルが変更されました')
             bid=uuid.uuid4().hex
             backup={'project':self.project_id,'path':name,'before':base64.b64encode(before).decode() if before is not None else None,
                     'after':hashlib.sha256(content.encode()).hexdigest(),'before_hash':digest}
             self.store.change(lambda s:s.setdefault('file_backups',{}).__setitem__(bid,backup))
-            # Exclusive create or truncate an already verified regular file. External writers must be stopped.
-            with p.open('wb' if before is not None else 'xb') as f:
-                f.write(content.encode());f.flush();os.fsync(f.fileno())
+            # Preserve exact backup bytes and verify persistence before mutation.
+            if self.store.read().get('file_backups',{}).get(bid)!=backup:
+                raise ProtocolError('バックアップの保存を確認できません')
+            self.path(name)
+            if file_bytes(p)!=before:raise ProtocolError('保存中にファイルが変更されました')
+            # Exclusive create or truncate a verified regular file. External writers
+            # must be stopped. No automatic rollback of an uncertain partial write.
+            write_verified_bytes(p,content.encode('utf-8'),'wb' if before is not None else 'xb')
             return bid
 
     def mkdir(self, name, approve):
@@ -114,14 +146,24 @@ class Workspace:
         with self.lock:
             backup=self.store.read().get('file_backups',{}).get(bid)
             if not backup or backup['project']!=self.project_id or backup.get('undone'):raise ProtocolError('バックアップがありません')
-            p=self.path(backup['path'])
-            if not p.exists() or hashlib.sha256(p.read_bytes()).hexdigest()!=backup['after']:raise ProtocolError('ファイルが変更されています。自動復元を拒否しました')
+            before=validated_backup_bytes(backup)
+            p=self.path(backup['path']);current=file_bytes(p)
+            if current is None or hashlib.sha256(current).hexdigest()!=backup['after']:raise ProtocolError('ファイルが変更されています。自動復元を拒否しました')
             if not approve('LOCAL UNDO',{'path':backup['path'],'backup':bid}):raise ProtocolError('承認されませんでした')
             self.path(backup['path'])
-            if hashlib.sha256(p.read_bytes()).hexdigest()!=backup['after']:raise ProtocolError('承認中に変更されました')
-            if backup['before'] is None:p.unlink()
-            else:p.write_bytes(base64.b64decode(backup['before']))
-            self.store.change(lambda s:s['file_backups'][bid].__setitem__('undone',True))
+            if self.store.read().get('file_backups',{}).get(bid)!=backup:
+                raise ProtocolError('承認中にバックアップが変更されました')
+            if file_bytes(p)!=current:raise ProtocolError('承認中に変更されました')
+            if before is None:
+                p.unlink()
+                if file_bytes(p) is not None:raise ProtocolError('削除結果が一致しません')
+            else:write_verified_bytes(p,before,'wb')
+            def finish(s):
+                if s['file_backups'].get(bid)!=backup:raise ProtocolError('バックアップが変更されました')
+                s['file_backups'][bid]['undone']=True
+            self.store.change(finish)
+            if self.store.read().get('file_backups',{}).get(bid)!=dict(backup,undone=True):
+                raise ProtocolError('復元記録の保存を確認できません')
 
 def register_project(store, root, name, create=False):
     root=Path(os.path.abspath(root))

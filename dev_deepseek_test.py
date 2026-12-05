@@ -1798,6 +1798,18 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
         state["runs"]["x"]["provider"]="Batch"
         self.assertEqual(development_acceptance_overview(state,{})["records"][0]["state"],"NOT_VERIFIED")
 
+    def test_summary_does_not_export_private_values_or_promote_external_records(self):
+        from app.foundation_interfaces import local_acceptance_summary
+        state={"runs":{"private-id":{"provider":"Batch","development_acceptance":{"status":"PASS_LIMITED","secret":"PRIVATE_SECRET"}}},
+               "projects":{"private-project":{"root":"PRIVATE_PATH"}},
+               "external":{"docker_acceptance":{"status":"PASS_LIMITED"}}}
+        summary=local_acceptance_summary(state,{})
+        self.assertEqual(summary["routes"]["fixed_development"]["not_verified"],1)
+        self.assertEqual(summary["routes"]["windows_docker"]["state"],"NOT_VERIFIED")
+        self.assertEqual(summary["current_installation_acceptance"],"NOT_VERIFIED")
+        for value in ("PRIVATE_SECRET","PRIVATE_PATH","private-id","private-project"):
+            self.assertNotIn(value,str(summary))
+
 
 class DockerAcceptanceFixtureTests(unittest.TestCase):
     def test_fixed_docker_target_and_measurement_receipt(self):
@@ -1826,6 +1838,23 @@ class DockerAcceptanceFixtureTests(unittest.TestCase):
             result={"state":"completed","results":[{"status":"PASS","measured_sha256":digest,"evidence":{"sha256":digest,
                 "code_executed":True,"observed_write":True,"passed":True,"exit_code":0,"reason":"exit"}}]}
             self.assertEqual(docker_acceptance_receipt(snap,result,runtime,ws,events)["status"],"PASS_LIMITED")
+            from app.foundation_interfaces import local_acceptance_summary
+            ids=["%032x"%i for i in range(3)]
+            ledger={rid:{"provider":p,"model":"g" if p=="GPT" else "d","state":"reported",
+                "usage":{"input_tokens":2,"output_tokens":3}} for rid,p in zip(ids,("GPT","DeepSeek","GPT"))}
+            runtime.update(provider="Batch",state="completed",project="p",batch_root=str(root),
+                batch_snapshot=snap,batch_isolation_host_os="nt",development_request_ids=ids,
+                batch_models=["g","d"],requests=3,input_tokens=6,output_tokens=9)
+            runtime["docker_acceptance"]=docker_acceptance_receipt(snap,result,runtime,ws,events)
+            state={"runs":{"r":runtime},"projects":{"p":{"root":str(root),"acceptance_fixture":True}}}
+            report=local_acceptance_summary(state,ledger)
+            self.assertEqual(report["routes"]["windows_docker"]["recorded"],1)
+            self.assertEqual(report["current_installation_acceptance"],"NOT_VERIFIED")
+            runtime["docker_acceptance"]["host_os"]="posix"
+            self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["windows_docker"]["recorded"],0)
+            runtime["docker_acceptance"]["host_os"]="nt"
+            ledger[ids[0]]["state"]="unknown"
+            self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["windows_docker"]["recorded"],0)
             result["results"][0]["evidence"]["code_executed"]=False
             self.assertEqual(docker_acceptance_receipt(snap,result,runtime,ws,events)["status"],"NOT_VERIFIED")
 

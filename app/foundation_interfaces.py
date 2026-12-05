@@ -1313,6 +1313,59 @@ def development_acceptance_overview(state,ledger_rows):
             "note":"私有保存記録の照合。模擬CIは実機記録に加算しない。現在の成果ファイル、プロセス再起動、GitHub書込み、Windows Docker、外部の独立証明は対象外。正式ゲートは変更しない。"}
 
 
+def local_acceptance_summary(state,ledger_rows):
+    """Allowlisted historical local evidence, never a release or live attestation."""
+    from app.ai_collaboration import development_usage_evidence,validate_docker_acceptance
+    from app.siwc_protocol import ProtocolError
+    routes={name:{"recorded":0,"not_verified":0} for name in
+            ("fixed_development","windows_docker","other_docker")}
+    projects=state.get("projects",{})
+    for rid,run in state.get("runs",{}).items():
+        if not isinstance(run,dict) or run.get("provider")!="Batch":continue
+        if "development_acceptance" in run:
+            ok=False
+            try:
+                rows=development_acceptance_overview({"runs":{rid:run},"projects":projects},ledger_rows)["records"]
+                ok=len(rows)==1 and rows[0]["state"]=="LOCAL_ACCEPTANCE_RECORDED"
+                receipt=run["development_acceptance"]
+                snap=run["batch_snapshot"]
+                ok=ok and receipt.get("source_commit")==snap["commit"] and receipt.get("source_blob")==snap["blob_sha"]
+            except (ProtocolError,ValueError,KeyError,TypeError,AttributeError):ok=False
+            routes["fixed_development"]["recorded" if ok else "not_verified"]+=1
+        if "docker_acceptance" in run:
+            receipt=run.get("docker_acceptance")
+            receipt=receipt if isinstance(receipt,dict) else {}
+            host=run.get("batch_isolation_host_os")
+            route="windows_docker" if host=="nt" else "other_docker"
+            ok=False
+            try:
+                snap=run["batch_snapshot"];validate_docker_acceptance(snap)
+                project=projects.get(run.get("project"),{})
+                q=receipt.get("qualification",{});checks=q.get("checks",[])
+                usage=development_usage_evidence(run,ledger_rows,jobs=1)
+                ok=(host in ("nt","posix") and receipt.get("host_os")==host and
+                    project.get("acceptance_fixture") is True and bool(project.get("root")) and
+                    project.get("root")==run.get("batch_root") and run.get("state")=="completed" and
+                    receipt.get("schema")=="chappy-docker-acceptance-v1" and receipt.get("status")=="PASS_LIMITED" and
+                    receipt.get("source_commit")==snap["commit"] and receipt.get("source_blob")==snap["blob_sha"] and
+                    q==run.get("batch_isolation_qualification") and q.get("qualified") is True and
+                    q.get("backend")=="docker-linux" and
+                    [x.get("check") for x in checks]==["uid/root/network","exception","timeout"] and
+                    all(x.get("passed") is True for x in checks) and receipt.get("measured_output_match") is True and
+                    receipt.get("review_read") is True and receipt.get("stages")==3 and
+                    receipt.get("requests")==run.get("requests") and receipt.get("usage_missing")==0 and
+                    run.get("batch_integrity")=={"state":"MATCHED","jobs":1} and
+                    usage["state"]=="LOCAL_LEDGER_MATCHED")
+            except (ProtocolError,ValueError,KeyError,TypeError,AttributeError):ok=False
+            routes[route]["recorded" if ok else "not_verified"]+=1
+    for row in routes.values():
+        row["state"]="HISTORICAL_LOCAL_RECORDS" if row["recorded"] else "NOT_VERIFIED"
+    return {"schema":"chappy-local-acceptance-summary-v1","routes":routes,
+            "current_installation_acceptance":"NOT_VERIFIED",
+            "other_gates":"NOT_ASSESSED",
+            "note":"保存済みの限定人工受入記録と利用量の照合件数。現在版・実AI・独立証明・正式完成の判定ではない。外部報告は加算しない。未保存の実行は未測定。公開送信なし。"}
+
+
 # The installed pilot is a named, artificial-only route. It does not use the
 # ordinary HLT protocol, model adapters, project files, or release credentials.
 from app.siwc_protocol import ProtocolError

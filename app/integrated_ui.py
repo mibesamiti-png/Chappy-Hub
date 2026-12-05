@@ -938,6 +938,11 @@ class IntegratedApp(FoundationApp):
             with self.ledger_lock:rows=self.usagevault.load().get("requests",{})
             show_report(development_acceptance_overview(self.store.read(),rows),"連続開発受入・利用量照合")
         ttk.Button(overview,text="連続開発受入の保存証拠・利用量照合",command=lambda:self.safe(acceptance_reports)).pack(anchor="w",padx=8,pady=4)
+        def acceptance_summary():
+            from app.foundation_interfaces import local_acceptance_summary
+            with self.ledger_lock:rows=self.usagevault.load().get("requests",{})
+            show_report(local_acceptance_summary(self.store.read(),rows),"受入検証の集約（保存記録のみ）")
+        ttk.Button(overview,text="受入検証の集約",command=lambda:self.safe(acceptance_summary)).pack(anchor="w",padx=8,pady=4)
         def saved_cycles():
             from app.foundation_interfaces import ctl_saved_cycle_reports
             show_report(ctl_saved_cycle_reports(self.store.read(),running=self.ctl_active.is_set()),"Hubの自律試験記録")

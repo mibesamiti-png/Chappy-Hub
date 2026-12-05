@@ -61,10 +61,11 @@ jobs:
         run: |
           docker pull python:3.13-slim
           CHAPPY_DOCKER_TEST_IMAGE="$(docker image inspect --format '{{.Id}}' python:3.13-slim)" python -m unittest -v dev_deepseek_test.IsolatedPythonTests.test_real_isolation
-      - run: python build_integrated_package.py Chappy-Hub-Integrated-candidate.zip --acceptance-updates
+      # Unpublished CI source is a preview, not a numbered distribution.
+      - run: python build_integrated_package.py Chappy-Hub-Integrated-preview.zip
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: Chappy-Hub-Integrated-candidate
-          path: Chappy-Hub-Integrated-candidate.zip
+          name: Chappy-Hub-Integrated-preview
+          path: Chappy-Hub-Integrated-preview.zip
       - run: python -m compileall -q app/deepseek_provider.py app/ai_collaboration.py dev_deepseek_probe.py app/gpt_collaboration_provider.py app/collaboration_ledger.py app/collaboration_chats.py dev_ai_collaboration_lab.py app/integrated_ui.py hub_integrated.py

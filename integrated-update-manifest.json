@@ -1,8 +1,8 @@
 {
   "channel": "chappy-work/acceptance-candidates",
-  "commit": "ed730a91adbc470fa365b6ef7af6e9a0a434ec12",
-  "revision": 39,
-  "notes": "Acceptance-only Rev.39: visible approval controls, persisted qualified Docker settings, isolated update and restart continuity. CI verified fixed fixtures; not a formal production release.",
+  "commit": "8792051199c6304364f1096a9a95893b985dae1a",
+  "revision": 40,
+  "notes": "Acceptance-only Rev.40: include saved fixed Python repair receipts in local acceptance summary, rechecked against the usage ledger. No new AI execution, permission or external report. Packaging validation improved in source; no bootstrap replacement needed.",
   "files": {
     "app/integrated_ui.py": "3fe6c061a10137dab81de2ffdea090cf6aa0f5ae1d4cfe7eebefb452b72b8c26",
     "app/deepseek_provider.py": "4454776a457d470b0c3879b26c32fec2e4c6357de49f4e692986f64a347a5e2d",
@@ -21,7 +21,7 @@
     "app/foundation_projects.py": "cb1cbf302409a07bafe6c8e2f6b9304a7afcb990bbea2acb9e07223c42692ba1",
     "app/foundation_python.py": "dcee9516c745788855c484b869c39d12357c5d08015965a402aa1356607e94b8",
     "app/foundation_runtime.py": "ac01a94c3354c16e236358b54eb54c5a8a1d5d11740373b92e272aedd8568e47",
-    "app/foundation_interfaces.py": "6659c0fd2445918ff6822504ba635bab20366ae2fc895af5fed9346b6a6ad2f8",
+    "app/foundation_interfaces.py": "0fe53a536d59c2c68b98aad9c832b31eeba95be09fd17583c72cf37a0e98adb0",
     "app/foundation_ui.py": "b9f79a5fa671d48e4b815e4a2b6eefc9c8ac5d3108f9fb9ae56153a75a16f04f",
     "dev_siwc_desktop.py": "cac994f4c196fceb76679acc3a690d5e2387eec97136338bea7cae90152d1664",
     "dev_ai_collaboration_lab.py": "ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d"

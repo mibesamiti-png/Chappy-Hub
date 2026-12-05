@@ -667,9 +667,19 @@ class IntegratedUpdateTests(unittest.TestCase):
             self.assertNotIn("foundation_update_helper.py",z.namelist())
             self.assertNotIn("foundation-update-manifest.json",z.namelist())
             self.assertNotIn(self.update.ACCEPTANCE_MARKER,z.namelist())
-        build(p,acceptance_updates=True)
+        from build_integrated_package import ROOT
+        import hashlib
+        u=self.update
+        m=dict(self.manifest,channel=u.ACCEPTANCE_CHANNEL,revision=39,
+            files={n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in u.UPDATE_FILES})
+        with self.assertRaises(ValueError):build(p,acceptance_updates=True)
+        bad=dict(m,files=dict(m["files"]));bad["files"][u.UPDATE_FILES[0]]="0"*64
+        with self.assertRaises(ValueError):build(p,acceptance_updates=True,acceptance_manifest=bad)
+        build(p,acceptance_updates=True,acceptance_manifest=m)
         with ZipFile(p) as z:
-            self.assertEqual(z.read(self.update.ACCEPTANCE_MARKER),self.update.ACCEPTANCE_MARKER_BYTES)
+            self.assertEqual(z.read(u.ACCEPTANCE_MARKER),u.ACCEPTANCE_MARKER_BYTES)
+            self.assertEqual(z.read(u.VERSION),b"39\n")
+            self.assertTrue(all(hashlib.sha256(z.read(n)).hexdigest()==m["files"][n] for n in u.UPDATE_FILES))
 
 
 class IsolatedPythonTests(unittest.TestCase):
@@ -906,6 +916,17 @@ class DebugLoopTests(unittest.TestCase):
             debug_expected="10\n",debug_task=DEBUG_ACCEPTANCE_TASK,tools=2,turns=2)
         ledger={rid:{"provider":"GPT","model":"g","state":"reported","usage":{"input_tokens":2,"output_tokens":3}}}
         self.assertEqual(debug_acceptance_receipt(run,ledger)["status"],"PASS_LIMITED")
+        from app.foundation_interfaces import local_acceptance_summary
+        fixed=dict(run,provider="Debug",debug_acceptance_host_os="nt",
+            fixed_debug_approved_actions=["隔離実行","AI修正送信","隔離実行"])
+        fixed["debug_acceptance"]=debug_acceptance_receipt(fixed,ledger)
+        state={"runs":{"private-run":fixed}}
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["windows_debug"]["recorded"],1)
+        self.assertNotIn("private-run",str(local_acceptance_summary(state,ledger)))
+        fixed["debug_acceptance"]["automatic_actions"]=2
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["windows_debug"]["not_verified"],1)
+        fixed["debug_acceptance"]=debug_acceptance_receipt(fixed,ledger)
+        self.assertEqual(local_acceptance_summary(state,{})["routes"]["windows_debug"]["not_verified"],1)
         self.assertEqual(debug_acceptance_receipt(run,{})["status"],"NOT_VERIFIED")
         run["debug_records"][1]["stdout"]="9\n"
         self.assertEqual(debug_acceptance_receipt(run,ledger)["status"],"NOT_VERIFIED")

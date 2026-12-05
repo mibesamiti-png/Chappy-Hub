@@ -1321,10 +1321,22 @@ def local_acceptance_summary(state,ledger_rows):
     from app.ai_collaboration import development_usage_evidence,validate_docker_acceptance
     from app.siwc_protocol import ProtocolError
     routes={name:{"recorded":0,"not_verified":0} for name in
-            ("fixed_development","windows_docker","other_docker")}
+            ("fixed_development","windows_docker","other_docker","windows_debug","other_debug")}
+    from app.foundation_python import debug_acceptance_receipt
     projects=state.get("projects",{})
     for rid,run in state.get("runs",{}).items():
-        if not isinstance(run,dict) or run.get("provider")!="Batch":continue
+        if not isinstance(run,dict):continue
+        if run.get("provider")=="Debug" and "debug_acceptance" in run:
+            host=run.get("debug_acceptance_host_os")
+            route="windows_debug" if host=="nt" else "other_debug"
+            ok=False
+            try:
+                receipt=debug_acceptance_receipt(run,ledger_rows)
+                ok=(host in ("nt","posix") and receipt==run["debug_acceptance"] and
+                    receipt.get("status")=="PASS_LIMITED" and receipt.get("automatic_actions")==3)
+            except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError):pass
+            routes[route]["recorded" if ok else "not_verified"]+=1
+        if run.get("provider")!="Batch":continue
         if "development_acceptance" in run:
             ok=False
             try:

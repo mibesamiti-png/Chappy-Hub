@@ -254,3 +254,159 @@ class ProjectWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(review()["state"],"HOLD_RETAINED")
         store.change(lambda s:s[WRITE_HOLDS][b.scope].update(schema=1))
         self.assertEqual(review()["state"],"MANUAL_REVIEW_REQUIRED")
+
+
+class InstalledWriteHoldTests(unittest.TestCase):
+    def test_windows_dpapi_gui_recovery(self):
+        import os,sys,tempfile,subprocess,zipfile
+        from pathlib import Path
+        if sys.platform!="win32" or os.environ.get("CHAPPY_H02_WINDOWS")!="1":
+            self.skipTest("dedicated native Windows acceptance")
+        from build_integrated_package import build
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve();archive=base/"candidate.zip";dest=base/"installed"
+            build(archive)
+            with zipfile.ZipFile(archive) as z:z.extractall(dest)
+            env=dict(os.environ,LOCALAPPDATA=str(base/"private-appdata"))
+            script=r"""
+import os,sys,asyncio,base64,time,json
+from pathlib import Path
+root=Path(sys.argv[1]);phase=sys.argv[2]
+sys.path.insert(0,str(root))
+assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(root.parent)
+def audit(event,args):
+    if event=="socket.connect":
+        address=args[1]
+        # Windows asyncio self-pipe only; no external endpoint or DNS.
+        if isinstance(address,tuple) and address[0] in ("127.0.0.1","::1"):return
+        raise AssertionError("unexpected socket destination")
+    if event in ("socket.getaddrinfo","subprocess.Popen","os.startfile"):
+        raise AssertionError("unexpected external operation")
+sys.addaudithook(audit)
+import tkinter as tk
+from tkinter import ttk
+from unittest.mock import patch
+from app.foundation_store import Store
+from app.github_project_write_tools import ProjectWriteTools,WRITE_HOLDS,WRITE_REVIEWS,blob_sha,review_write_hold
+from app.siwc_protocol import ProtocolError
+from dev_siwc_live_probe import WindowsVault
+from hub_integrated import factory
+from hub_launch import exclusive
+v=WindowsVault();original=WindowsVault();original.path=v.path.parent/"conversations.dpapi"
+target=WindowsVault();target.path=v.path.parent/"integrated-conversations.dpapi"
+scope="owner/repo:chappy-work/test"
+content="H02_fixture_private_body_only"
+if phase=="seed":
+    original.save({"host_id":"original","session":None})
+    target.save({"host_id":"isolated","session":None})
+    store=Store(target)
+    bridge=ProjectWriteTools("owner","repo","chappy-work/test",store=store);bridge.bound=True
+    async def invoke(name,args):
+        if name=="read_before":return None
+        assert name=="create_or_update_file"
+        assert store.read()[WRITE_HOLDS][scope]["state"]=="OUTCOME_UNVERIFIED"
+        raise OSError("fixture reply lost after dispatch")
+    call={"type":"function_call","namespace":"github","status":"completed","call_id":"seed",
+        "name":"write_project_file","arguments":json.dumps({"path":"sample.txt","content":content,"message":"fixture"})}
+    try:asyncio.run(bridge.execute(call,invoke,lambda *_:True))
+    except OSError:pass
+    else:raise AssertionError("lost reply was accepted")
+    assert scope in store.read()[WRITE_HOLDS]
+    assert scope.encode() not in target.path.read_bytes()
+    assert content.encode() not in target.path.read_bytes()
+    print("H02_DPAPI_HOLD_SEED PASS",flush=True)
+else:
+    before=original.path.read_bytes()
+    errors=[]
+    with exclusive(root):
+        ui=tk.Tk();ui.withdraw();ui.report_callback_exception=lambda *args:errors.append(args[0].__name__)
+        with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected error dialog")):
+            app=factory(ui,v,original);ui.update()
+            app.repo.set("owner/repo");app.branch.set("chappy-work/test");app.token="fixture-token"
+            assert not app.scheduler.jobs and not app.busy
+            def descendants(w):
+                for c in w.winfo_children():
+                    yield c
+                    yield from descendants(c)
+            def button(w,label):
+                return next(c for c in descendants(w) if isinstance(c,ttk.Button) and c.cget("text")==label)
+            if phase=="review":
+                held=app.store.read()[WRITE_HOLDS][scope]
+                assert held["schema"]==2
+                b=ProjectWriteTools("OWNER","REPO","chappy-work/test",store=app.store)
+                try:b._assert_clear()
+                except ProtocolError:pass
+                else:raise AssertionError("reopened hold not enforced")
+                current=["different"];head=["a"*40];reads=[]
+                def reader(token,url,missing=False):
+                    assert token=="fixture-token"
+                    reads.append(url)
+                    if "/branches/" in url:return {"name":"chappy-work/test","commit":{"sha":head[0]}}
+                    assert "/contents/sample.txt?" in url and "ref="+head[0] in url
+                    raw=current[0].encode()
+                    return {"type":"file","path":"sample.txt","encoding":"base64","size":len(raw),
+                        "sha":blob_sha(current[0]),"content":base64.b64encode(raw).decode()}
+                def inspect(store,owner,repo,branch,token):
+                    return review_write_hold(store,owner,repo,branch,token,reader=reader)
+                with patch("app.github_project_write_tools.review_write_hold",side_effect=inspect):
+                    button(ui,"GitHub書込保留").invoke();ui.update()
+                    dialog=next(w for w in ui.winfo_children() if isinstance(w,tk.Toplevel) and w.title()=="GitHub書込保留の照合")
+                    check=button(dialog,"GitHub読取照合");unlock=button(dialog,"再照合して保留解除")
+                    output=next(w for w in descendants(dialog) if isinstance(w,tk.Text))
+                    def wait():
+                        end=time.monotonic()+5
+                        while check.instate(("disabled",)) and time.monotonic()<end:
+                            ui.update();time.sleep(.02)
+                        assert not check.instate(("disabled",))
+                        return json.loads(output.get("1.0","end-1c"))
+                    check.invoke();assert wait()["state"]=="HOLD_RETAINED"
+                    assert unlock.instate(("disabled",))
+                    current[0]=content
+                    check.invoke();assert wait()["state"]=="CURRENT_RESULT_MATCHED"
+                    assert not unlock.instate(("disabled",))
+                    count=len(reads)
+                    with patch("tkinter.messagebox.askyesno",return_value=False):
+                        unlock.invoke()
+                    assert len(reads)==count and app.store.read()[WRITE_HOLDS][scope]==held
+                    def change_head(*args,**kwargs):
+                        head[0]="b"*40;return True
+                    with patch("tkinter.messagebox.askyesno",side_effect=change_head):
+                        unlock.invoke();assert wait()["state"]=="HOLD_RETAINED"
+                    assert app.store.read()[WRITE_HOLDS][scope]==held
+                    check.invoke();assert wait()["state"]=="CURRENT_RESULT_MATCHED"
+                    with patch("tkinter.messagebox.askyesno",return_value=True):
+                        unlock.invoke();receipt=wait()
+                    assert receipt["state"]=="CURRENT_RESULT_MATCHED_OWNER_RELEASED"
+                    assert receipt["intent_id"]==held["id"]
+                    assert receipt["original_dispatch_verified"] is False and receipt["automatic_retry"] is False
+                    assert not app.store.read()[WRITE_HOLDS]
+                    assert app.store.read()[WRITE_REVIEWS][-1]==receipt
+                    assert len(reads)==10,reads
+                    dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+                print("H02_GUI_RECOVERY PASS mismatch refusal changed head exact release no remote write",flush=True)
+            else:
+                assert phase=="reopen"
+                state=app.store.read()
+                assert not state[WRITE_HOLDS]
+                receipt=state[WRITE_REVIEWS][-1]
+                assert receipt["scope"]==scope and receipt["state"]=="CURRENT_RESULT_MATCHED_OWNER_RELEASED"
+                assert receipt["original_dispatch_verified"] is False and receipt["automatic_retry"] is False
+                assert not app.enabled.get() and not app.write_enabled.get()
+                assert not app.scheduler.jobs
+                ProjectWriteTools("owner","repo","chappy-work/test",store=app.store)._assert_clear()
+                print("H02_DPAPI_REOPEN PASS receipt preserved no authority or replay",flush=True)
+            app.token=None
+            ui.tk.call(ui.protocol("WM_DELETE_WINDOW"))
+            try:ui.winfo_exists()
+            except tk.TclError:pass
+            else:raise AssertionError("GUI did not close")
+        assert not errors,errors
+    assert original.path.read_bytes()==before
+"""
+            markers={"seed":"H02_DPAPI_HOLD_SEED PASS","review":"H02_GUI_RECOVERY PASS","reopen":"H02_DPAPI_REOPEN PASS"}
+            for phase,marker in markers.items():
+                result=subprocess.run([sys.executable,"-I","-c",script,str(dest),phase],cwd=dest,env=env,
+                    capture_output=True,text=True,timeout=30)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertIn(marker,result.stdout)
+                print(result.stdout.strip())

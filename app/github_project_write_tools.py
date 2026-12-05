@@ -492,3 +492,80 @@ def fetch_docker_acceptance_plan(token,*,reader=rest_json):
     snap=fetch_batch_plan(token,owner,repo,target["branch"],target["path"],reader=reader)
     validate_docker_acceptance(snap)
     return snap
+
+
+# Fixed host-only route; never advertised as an AI tool. The dedicated work
+# branch must be provisioned separately, and the caller must have a separate
+# explicit report grant. No saved grant or automatic retry is accepted.
+FIXED_DIAGNOSTIC_REPOSITORY="mibesamiti-png/Chappy-Hub"
+FIXED_DIAGNOSTIC_BRANCH="chappy-work/fixed-acceptance-diagnostics"
+FIXED_DIAGNOSTIC_DELIVERY="fixed_diagnostic_delivery_v1"
+
+async def publish_fixed_acceptance_diagnostic(store,run_id,token,executable,*,approved,stopped=lambda:False,opener=None):
+    from app.ai_collaboration import fixed_acceptance_diagnostic
+    from copy import deepcopy
+    if approved is not True or stopped() or not valid_github_token(token):
+        raise ProtocolError("fixed diagnostic delivery not approved")
+    if type(run_id) is not str or not re.fullmatch(r"[0-9a-f]{32}",run_id):
+        raise ProtocolError("invalid diagnostic run")
+    opener=opener or open_project_write_tools
+    def packet(state):
+        run=state.get("runs",{}).get(run_id)
+        if type(run) is not dict:raise ProtocolError("diagnostic run missing")
+        project=state.get("projects",{}).get(run.get("project"),{})
+        if project.get("acceptance_fixture") is not True:raise ProtocolError("not a fixed acceptance project")
+        report=fixed_acceptance_diagnostic(run.get("batch_snapshot"),run.get("batch_summary"),run)
+        if report.get("state")=="UNAVAILABLE" or report!=run.get("fixed_acceptance_diagnostic"):
+            raise ProtocolError("fixed diagnostic evidence mismatch")
+        return deepcopy(report)
+    initial=store.read();report=packet(initial)
+    content=json.dumps(report,ensure_ascii=True,sort_keys=True,indent=2)
+    # No original run identifier appears in the published file or filename.
+    path="chappy-reports/fixed-diagnostics/"+hashlib.sha256((run_id+content).encode("ascii")).hexdigest()+".json"
+    reservation={"state":"IN_FLIGHT","path":path,"blob_sha":blob_sha(content)}
+    def reserve(state):
+        if stopped() or packet(state)!=report:raise ProtocolError("diagnostic changed before delivery")
+        rows=state.setdefault(FIXED_DIAGNOSTIC_DELIVERY,{})
+        if not isinstance(rows,dict) or run_id in rows:raise ProtocolError("diagnostic delivery already recorded; no retry")
+        rows[run_id]=reservation
+    store.change(reserve)
+    def current():
+        state=store.read()
+        return (not stopped() and packet(state)==report and
+            state.get(FIXED_DIAGNOSTIC_DELIVERY,{}).get(run_id)==reservation)
+    owner,repo=FIXED_DIAGNOSTIC_REPOSITORY.split("/")
+    actual={"owner":owner,"repo":repo,"branch":FIXED_DIAGNOSTIC_BRANCH,
+            "path":path,"content":content,"message":"Chappy Hub fixed acceptance diagnostic"}
+    final=dict(reservation,state="NOT_VERIFIED")
+    try:
+        if not current():raise ProtocolError("diagnostic delivery stopped")
+        async with opener(executable,owner,repo,FIXED_DIAGNOSTIC_BRANCH,"main",token,store=store) as (bridge,invoke):
+            if not current():raise ProtocolError("diagnostic delivery stopped")
+            if (bridge.owner,bridge.repo,bridge.branch)!=(owner,repo,FIXED_DIAGNOSTIC_BRANCH):
+                raise ProtocolError("diagnostic destination mismatch")
+            # Reuse the existing write-intent, no-overwrite, and readback guard.
+            # Check scope once more immediately before actual remote dispatch.
+            async def guarded_invoke(name,args):
+                if name=="create_or_update_file" and (args!=actual or not current()):
+                    raise ProtocolError("diagnostic delivery scope changed")
+                if name not in ("read_before","create_or_update_file"):
+                    raise ProtocolError("diagnostic operation not permitted")
+                return await invoke(name,args)
+            call={"type":"function_call","namespace":"github","name":"write_project_file",
+                  "status":"completed","call_id":"fixed_diagnostic",
+                  "arguments":json.dumps({k:actual[k] for k in ("path","content","message")})}
+            out=await bridge.execute(call,guarded_invoke,lambda name,args:name=="WRITE FILE" and args==actual and current())
+            receipt=json.loads(out["output"])
+            if receipt!={"verified":True,"path":path,"blob_sha":reservation["blob_sha"]}:
+                raise ProtocolError("diagnostic delivery readback mismatch")
+            final=dict(reservation,state="VERIFIED")
+    except Exception:
+        # Unknown remote outcome remains visible; neither this helper nor a
+        # restart will replay it. No exception text is included in the receipt.
+        pass
+    def settle(state):
+        rows=state.get(FIXED_DIAGNOSTIC_DELIVERY,{})
+        if rows.get(run_id)!=reservation:raise ProtocolError("diagnostic reservation changed")
+        rows[run_id]=final
+    store.change(settle)
+    return final

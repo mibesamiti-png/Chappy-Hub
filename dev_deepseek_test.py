@@ -1171,6 +1171,64 @@ class DevelopmentBatchTests(unittest.TestCase):
             with self.assertRaises(ProtocolError):validate_batch_resume(old.data,plan,ws)
 
 
+class FixedDiagnosticDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fixed_delivery_is_one_shot_scoped_and_no_overwrite(self):
+        from contextlib import asynccontextmanager
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,fixed_acceptance_diagnostic
+        from app.github_project_write_tools import (publish_fixed_acceptance_diagnostic,
+            FIXED_DIAGNOSTIC_BRANCH,FIXED_DIAGNOSTIC_DELIVERY,ProjectWriteTools,blob_sha,WRITE_HOLDS)
+        from app.siwc_protocol import ProtocolError
+        store=Store(Vault());secret="PRIVATE-FIXTURE"
+        snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan={"schema":"chappy-jobs-v2","id":"development-fixture-02","jobs":[
+            {"id":"data","task":"fixture","objective_path":"sample-data.json","read_files":[],"before_sha256":None,
+             "objective":{"kind":"json_equals","value":{"values":[2,3,5],"total":10}}},
+            {"id":"source","task":"fixture","objective_path":"sample-code.py","read_files":[],"before_sha256":None,
+             "objective":{"kind":"python_syntax"}}]})
+        result={"state":"needs_review","report_status":"NOT_REQUESTED","error":secret}
+        run={"project":"p","provider":"Batch","batch_snapshot":snap,"batch_summary":result,
+             "state":"needs_review","batch_job":"data","batch_stage":0,"turns":0,"requests":1,
+             "tools":1,"usage_missing":0,"batch_root":secret}
+        run["fixed_acceptance_diagnostic"]=fixed_acceptance_diagnostic(snap,result,run)
+        ids=["a"*32,"b"*32,"c"*32,"d"*32]
+        store.change(lambda s:s.update(projects={"p":{"acceptance_fixture":True}},runs={k:run for k in ids}))
+        writes=[];opens=[];remote={};mode=["success"]
+        @asynccontextmanager
+        async def opener(exe,owner,repo,branch,base,token,*,store):
+            self.assertEqual((owner,repo,branch,base),("mibesamiti-png","Chappy-Hub",FIXED_DIAGNOSTIC_BRANCH,"main"))
+            opens.append(branch)
+            bridge=ProjectWriteTools(owner,repo,branch,base,store=store);bridge.bound=True
+            async def invoke(name,args):
+                if name=="read_before":
+                    if mode[0]=="occupied":return {"sha":blob_sha("existing"),"content":"existing"}
+                    return remote.get(args["path"])
+                self.assertEqual(name,"create_or_update_file")
+                self.assertNotIn("sha",args);self.assertTrue(args["path"].startswith("chappy-reports/fixed-diagnostics/"))
+                self.assertNotIn(secret,args["content"]);self.assertNotIn("a"*32,args["path"])
+                writes.append(args)
+                if mode[0]=="failure":raise OSError("private")
+                remote[args["path"]]={"sha":blob_sha(args["content"]),"content":args["content"]}
+                return {}
+            yield bridge,invoke
+        async def send(rid,approved=True,stopped=lambda:False):
+            return await publish_fixed_acceptance_diagnostic(store,rid,"fixture-token","unused",
+                approved=approved,stopped=stopped,opener=opener)
+        with self.assertRaises(ProtocolError):await send(ids[0],False)
+        with self.assertRaises(ProtocolError):await send(ids[0],stopped=lambda:True)
+        self.assertEqual(opens,[])
+        receipt=await send(ids[0]);self.assertEqual(receipt["state"],"VERIFIED")
+        self.assertEqual(len(writes),1);self.assertEqual(len(opens),1)
+        with self.assertRaises(ProtocolError):await send(ids[0])
+        mode[0]="occupied";self.assertEqual((await send(ids[1]))["state"],"NOT_VERIFIED")
+        self.assertEqual(len(writes),1)
+        mode[0]="failure";self.assertEqual((await send(ids[2]))["state"],"NOT_VERIFIED")
+        self.assertEqual(len(writes),2);self.assertTrue(store.read()[WRITE_HOLDS])
+        with self.assertRaises(ProtocolError):await send(ids[2])
+        self.assertEqual((await send(ids[3]))["state"],"NOT_VERIFIED")
+        self.assertEqual(len(writes),2)
+        self.assertEqual(len(store.read()[FIXED_DIAGNOSTIC_DELIVERY]),4)
+
 class BatchWriteEvidenceTests(unittest.TestCase):
     def test_model_claim_or_external_write_is_not_evidence(self):
         from tempfile import TemporaryDirectory

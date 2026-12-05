@@ -36,7 +36,8 @@ class InstalledOfflinePilot(unittest.TestCase):
         self.assertEqual({name for name in hashes if hashes[name]!=historic["files"][name]},
                          {"app/integrated_ui.py","app/foundation_interfaces.py",
                           "app/github_project_write_tools.py","app/deepseek_provider.py",
-                          "dev_siwc_desktop.py","app/foundation_ui.py","app/siwc_desktop_core.py"})
+                          "dev_siwc_desktop.py","app/foundation_ui.py","app/siwc_desktop_core.py",
+                          "app/foundation_projects.py","app/ai_collaboration.py"})
         manifest = json.dumps(dict(channel=updater.CHANNEL,commit=ref,revision=38,files=hashes,
                                    notes="isolated test only; not a release")).encode()
         prefix = updater.BASE + ref + "/"

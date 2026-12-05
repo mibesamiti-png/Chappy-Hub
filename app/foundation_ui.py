@@ -277,7 +277,7 @@ class FoundationApp(BaseApp):
         if pid and not project:raise ProtocolError('プロジェクトが見つかりません')
         local=None;root=None
         if project:
-            root=project['root'];local=LocalTools(Workspace(root,self.store,pid),project['permissions'])
+            root=project['root'];local=LocalTools(Workspace(root,self.store,pid),project['permissions'],registered=True)
         github=None;write_base=None
         if self.enabled.get():
             parts=self.repo.get().strip().split('/');files=list((ROOT/'.github-mcp-probe').rglob('github-mcp-server.exe'))
@@ -307,8 +307,11 @@ class FoundationApp(BaseApp):
         def execute(current,r):
             context=book.context(cid)
             if project and project.get('instructions'):context=[{'role':'developer','content':project['instructions']}]+context
+            def before_request():
+                if local:local.assert_current()
+                r.before_request()
             return asyncio.run(live_turn(self.vault,context,current,model,catalog,github,approve,control.stop.is_set,write_base,
-                local_tools=local,before_request=r.before_request,on_response=r.on_response,
+                local_tools=local,before_request=before_request,on_response=r.on_response,
                 on_delta=lambda delta:self.events.put(('delta',(cid,delta))),on_tool=r.on_tool,write_store=self.store))
         def commit(current,answer):book.commit(cid,current,answer);self.events.put(('history',cid))
         objective=None

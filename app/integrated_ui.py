@@ -632,7 +632,7 @@ class IntegratedApp(FoundationApp):
         local=None;root=None
         if project:
             if not project["permissions"].get("send_files"):raise ProtocolError("プロジェクトの外部送信権限を確認してください")
-            root=project["root"];local=LocalTools(Workspace(root,self.store,pid),project["permissions"])
+            root=project["root"];local=LocalTools(Workspace(root,self.store,pid),project["permissions"],registered=True)
         github=None;write_base=None
         if self.write_enabled.get() and not self.enabled.get():
             raise ProtocolError("GitHub書き込みにはGitHub連携を有効にしてください")
@@ -689,6 +689,7 @@ class IntegratedApp(FoundationApp):
             def send(body):
                 r.check()
                 if not approve("API送信（有料）",body):raise ProtocolError("送信を停止しました")
+                if local:local.assert_current()
                 r.before_request()
                 rid=None
                 try:
@@ -1644,7 +1645,7 @@ class IntegratedApp(FoundationApp):
                     before();response=client._call("/responses",req,stopped=control.stop.is_set);report(response);return response
                 async def complete(history,prompt,model,**kwargs):
                     nonlocal rid
-                    local=LocalTools(workspace,{"send_files":True,"write":runtime.data["batch_stage"]==1})
+                    local=LocalTools(workspace,{"send_files":True,"write":runtime.data["batch_stage"]==1},registered=True)
                     if v2:
                         job=next(j for j in plan["jobs"] if j["id"]==runtime.data["batch_job"])
                         local=DevelopmentBatchTools(local,job,runtime.data["batch_stage"],runtime.data.get("batch_results",[]),check_scope,scoped_events)
@@ -1918,6 +1919,9 @@ class IntegratedApp(FoundationApp):
             rid=None
             def before():
                 nonlocal rid
+                if workspace:
+                    from app.foundation_projects import assert_project_scope
+                    assert_project_scope(workspace,permissions)
                 runtime.before_request()
                 with self.ledger_lock:rid=self.ledger.begin(name,model)
             def report(response):
@@ -1946,7 +1950,7 @@ class IntegratedApp(FoundationApp):
                 rid=None
                 try:
                     if mode=="development":
-                        local,base=stage_tools(runtime,workspace,permissions,write_base)
+                        local,base=stage_tools(runtime,workspace,permissions,write_base,registered=True)
                         if fixture:local=LiveFixtureTools(local,runtime.data["turns"],marker,fixture_events)
                         if name=="GPT":
                             return await live_turn(self.vault,history,prompt,model,catalog,github,approve_operation,

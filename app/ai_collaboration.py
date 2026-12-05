@@ -102,7 +102,7 @@ def run_shared_review(runtime,task,participants,*,approve,commit,mode="review",r
     runtime.run(task,execute,save,objective=lambda:len(records)==limit)
 
 
-def stage_tools(runtime,workspace,permissions,write_base):
+def stage_tools(runtime,workspace,permissions,write_base,*,registered=False):
     """Derive capabilities from the engine's stage, not from model text."""
     from app.foundation_projects import LocalTools
     from app.siwc_protocol import ProtocolError
@@ -111,7 +111,7 @@ def stage_tools(runtime,workspace,permissions,write_base):
         raise ProtocolError("共同開発の工程が不正です")
     writable=index==1
     local=LocalTools(workspace,{"send_files":bool(permissions.get("send_files")),
-                               "write":writable and bool(permissions.get("write"))}) if workspace else None
+                               "write":writable and bool(permissions.get("write"))},registered=registered) if workspace else None
     return local,write_base if writable else None
 
 

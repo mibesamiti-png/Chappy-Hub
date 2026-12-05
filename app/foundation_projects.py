@@ -140,10 +140,24 @@ def register_project(store, root, name, create=False):
         return pid
     return store.change(action)
 
+def assert_project_scope(workspace, permissions):
+    """A saved grant may narrow a captured capability, never widen it."""
+    project=workspace.store.read().get('projects',{}).get(workspace.project_id)
+    if (not isinstance(project,dict) or project.get('root')!=str(workspace.root)
+            or not isinstance(project.get('permissions'),dict)
+            or any(permissions.get(k) and project['permissions'].get(k) is not True
+                   for k in ('send_files','write'))):
+        raise ProtocolError('プロジェクトの承認範囲が変更されました')
+    validate_root(workspace.root)
+
 class LocalTools:
     names={'local_list','local_read','local_write','local_mkdir'}
-    def __init__(self, workspace, permissions):
-        self.workspace=workspace;self.permissions=permissions
+    def __init__(self, workspace, permissions, *, registered=False):
+        self.workspace=workspace;self.permissions=dict(permissions)
+        self.registered=registered
+
+    def assert_current(self):
+        if self.registered:assert_project_scope(self.workspace,self.permissions)
 
     def definition(self):
         specs=[('local_list',{'query':{'type':'string'}}),('local_read',{'path':{'type':'string'}}),
@@ -158,12 +172,19 @@ class LocalTools:
         if name not in expected or not isinstance(args,dict) or set(args)!=expected[name] or not all(isinstance(v,str) for v in args.values()):raise ProtocolError('不正なローカルツール呼び出し')
         if not self.permissions.get('send_files'):raise ProtocolError('外部送信が許可されていません')
         w=self.workspace
+        self.assert_current()
+        def checked_approval(action,detail):
+            self.assert_current()
+            accepted=approve(action,detail)
+            if accepted:self.assert_current()
+            return accepted
         if name in ('local_list','local_read'):
-            if not approve('LOCAL READ / SEND TO AI',args):raise ProtocolError('ファイル送信は承認されませんでした')
+            if not checked_approval('LOCAL READ / SEND TO AI',args):raise ProtocolError('ファイル送信は承認されませんでした')
             result=w.listing(args['query']) if name=='local_list' else w.read(args['path'])
         else:
             if not self.permissions.get('write'):raise ProtocolError('書き込み権限がありません')
-            result=w.write(args['path'],args['content'],approve) if name=='local_write' else w.mkdir(args['path'],approve)
+            result=w.write(args['path'],args['content'],checked_approval) if name=='local_write' else w.mkdir(args['path'],checked_approval)
+        self.assert_current()
         output=json.dumps({'untrusted_local_data':result},ensure_ascii=False)
         if len(output)>60000:raise ProtocolError('ツール結果が大きすぎます')
         return {'type':'function_call_output','call_id':call['call_id'],'output':output}

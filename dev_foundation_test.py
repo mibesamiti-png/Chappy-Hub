@@ -1172,6 +1172,35 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(result,'saved [DONE]');self.assertEqual(self.w.read('answer.py'),'print(6)\n')
         self.assertEqual(len(requests),2)
 
+    def test_registered_project_revocation_during_tool_approval(self):
+        from app.foundation_projects import assert_project_scope
+        path=self.root/"private.txt";path.write_text("private fixture",encoding="utf-8")
+        for name,args,permission in (
+            ("local_read",{"path":"private.txt"},"send_files"),
+            ("local_list",{"query":""},"send_files"),
+            ("local_write",{"path":"private.txt","content":"modified"},"write"),
+            ("local_mkdir",{"path":"newdir"},"write")):
+            with self.subTest(name=name):
+                self.store.change(lambda s:s["projects"][self.pid]["permissions"].update(send_files=True,write=True))
+                local=LocalTools(self.w,{"send_files":True,"write":True},registered=True)
+                def revoke(*_):
+                    self.store.change(lambda s:s["projects"][self.pid]["permissions"].__setitem__(permission,False))
+                    return True
+                with self.assertRaisesRegex(ProtocolError,"承認範囲"):
+                    local.execute({"name":name,"arguments":json.dumps(args),"call_id":"fixture"},revoke)
+                self.assertEqual(path.read_text(encoding="utf-8"),"private fixture")
+                self.assertFalse((self.root/"newdir").exists())
+                self.assertFalse(self.store.read().get("file_backups"))
+                with self.assertRaises(ProtocolError):local.assert_current()
+        self.store.change(lambda s:s["projects"][self.pid]["permissions"].update(send_files=True,write=True))
+        local=LocalTools(self.w,{"send_files":True,"write":False},registered=True)
+        out=local.execute({"name":"local_read","arguments":json.dumps({"path":"private.txt"}),"call_id":"fixture"},lambda *_:True)
+        self.assertEqual(json.loads(out["output"])["untrusted_local_data"],"private fixture")
+        with self.assertRaises(ProtocolError):
+            local.execute({"name":"local_write","arguments":json.dumps({"path":"private.txt","content":"new"}),"call_id":"fixture"},lambda *_:True)
+        self.store.change(lambda s:s["projects"][self.pid].update(root=str(self.root/"other")))
+        with self.assertRaises(ProtocolError):assert_project_scope(self.w,{"send_files":True})
+
     def test_local_send_permission_denied(self):
         t=LocalTools(self.w,{'send_files':False,'write':True})
         with self.assertRaises(ProtocolError):t.execute({'name':'local_read','call_id':'x','arguments':'{"path":"a"}'},lambda *_:True)

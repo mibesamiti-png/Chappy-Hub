@@ -158,7 +158,9 @@ class PairedUpdateTests(unittest.TestCase):
         hashes={n:digest(raw) for n,raw in files.items()}
         self.assertEqual(set(hashes),set(official["files"]))
         self.assertEqual({n for n in hashes if hashes[n]!=official["files"][n]},
-                         {"app/foundation_interfaces.py","app/integrated_ui.py"})
+                         {"app/integrated_ui.py","app/foundation_interfaces.py",
+                          "app/github_project_write_tools.py","app/deepseek_provider.py",
+                          "dev_siwc_desktop.py","app/foundation_ui.py","app/siwc_desktop_core.py"})
         manifest=json.dumps(dict(channel=updater.CHANNEL,revision=39,commit=ref,files=hashes,
                                  notes="isolated paired acceptance only")).encode()
         prefix=updater.BASE+ref+"/"

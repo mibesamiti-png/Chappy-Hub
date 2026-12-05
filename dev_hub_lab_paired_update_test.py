@@ -17,8 +17,8 @@ HUB = "da6f6e1faa99c9f2f3c6619862b0f1fc748e731a"
 LAB = {
     "0.8.64": ("LAB_OFFLINE_SIGNED", "dbee286053f5db26b0af9b4fe13225b33be9425a",
                "1af8d6177a0884da5ffc49163e07bd216eb87589fb39b53761a233dad9801e1a"),
-    "0.8.65": ("LAB_OFFLINE_CANDIDATE", "39bd9e4dc659c807c9ede3b4ad3ed8dcb83a3254",
-               "8c4cd0ca809bf1bc3fbbc0fcc5a1e3cf8a04497e309aa7ea1f72bfc2e8b71254"),
+    "0.8.65": ("LAB_OFFLINE_CANDIDATE", "7bf2c17032b7cca11cb31cf1af2b151aa9349bdb",
+               "21836c599260bc677ebe33a72e86b17696371b11dd25de960e2aa77dc77b60f4"),
 }
 
 def git(root, *args):

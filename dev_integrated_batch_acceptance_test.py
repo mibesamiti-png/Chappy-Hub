@@ -265,7 +265,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             start=button("承認して連続実行");stop=button("停止")
             # Reproduce a short desktop viewport; measure actual mapped Tk controls.
             if phase=="clean":
-                view.geometry("940x600+0+0");ui.update()
+                ui.deiconify();view.deiconify();view.geometry("940x600+0+0");ui.update()
                 for w in (start,stop,button("閉じる")):
                     assert w.winfo_viewable() and w.winfo_height()>1
                     assert w.winfo_rooty()+w.winfo_height()<=view.winfo_rooty()+view.winfo_height()
@@ -516,8 +516,11 @@ assert original.path.read_bytes()==before
 assert not target.load().get("hlt_v2_execution_consents")
 print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
 """
+            # Avoid Windows CreateProcess command-line limits; fixture remains outside installed package.
+            driver=root/"batch_fixture_driver.py"
+            driver.write_text(script,encoding="utf-8")
             for phase in ("clean","reopen"):
-                run=subprocess.run([sys.executable,"-I","-c",script,str(dest),phase],
+                run=subprocess.run([sys.executable,"-I",str(driver),str(dest),phase],
                     cwd=dest,env=env,capture_output=True,text=True,timeout=30)
                 self.assertEqual(run.returncode,0,run.stdout+run.stderr)
                 self.assertIn("INTEGRATED_BATCH_LIFECYCLE PASS "+phase,run.stdout)
@@ -533,6 +536,8 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                     self.assertIn("H12_ACCEPTANCE_SETUP PASS clean",run.stdout)
                     self.assertIn("H12_SAFE_DIAGNOSTIC PASS clean",run.stdout)
                     self.assertIn("H12_AUTO_DOCKER_PREPARATION PASS",run.stdout)
+                    self.assertIn("H06_QUALIFIED_SETTINGS_PERSISTENCE PASS",run.stdout)
+                    self.assertIn("H10_SHORT_BATCH_CONTROLS PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)
                 print(run.stdout.strip())
 
@@ -541,7 +546,7 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
             env_boundary=dict(env,LOCALAPPDATA=str(root/"private-appdata-boundary"))
             for phase,marker in (("boundary","H10_BATCH_OWNER_BOUNDARY PASS"),
                                  ("boundary-reopen","H10_BATCH_OWNER_BOUNDARY_REOPEN PASS")):
-                run=subprocess.run([sys.executable,"-I","-c",script,str(dest),phase],
+                run=subprocess.run([sys.executable,"-I",str(driver),str(dest),phase],
                     cwd=dest,env=env_boundary,capture_output=True,text=True,timeout=30)
                 self.assertEqual(run.returncode,0,run.stdout+run.stderr)
                 self.assertIn("INTEGRATED_BATCH_LIFECYCLE PASS "+phase,run.stdout)
@@ -556,7 +561,7 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
             env_auto=dict(env,LOCALAPPDATA=str(root/"private-appdata-automatic"))
             for phase,marker in (("automatic","H12_AUTOMATIC_ACCEPTANCE PASS"),
                                  ("automatic-reopen","H05_BATCH_REOPEN PASS")):
-                run=subprocess.run([sys.executable,"-I","-c",script,str(dest),phase],
+                run=subprocess.run([sys.executable,"-I",str(driver),str(dest),phase],
                     cwd=dest,env=env_auto,capture_output=True,text=True,timeout=30)
                 self.assertEqual(run.returncode,0,run.stdout+run.stderr)
                 self.assertIn("INTEGRATED_BATCH_LIFECYCLE PASS "+phase,run.stdout)

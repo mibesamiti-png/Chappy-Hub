@@ -161,10 +161,21 @@ class IntegratedApp(FoundationApp):
         ttk.Button(researchbar,text="連続開発の自動受入",command=lambda:self.safe(lambda:self.prepare_development_acceptance(automatic=True))).pack(side="left",padx=4)
         ttk.Button(researchbar,text="隔離Python実機受入",command=lambda:self.safe(self.prepare_docker_acceptance)).pack(side="left",padx=4)
         ttk.Button(researchbar,text="GitHub書込保留",command=lambda:self.safe(self.github_write_hold_dialog)).pack(side="left",padx=4)
+        setup=ttk.LabelFrame(root,text="自動受入の接続設定・使用モデル（通常会話とは別）",padding=(6,2));setup.pack(fill="x",before=left.master)
+        self.acceptance_setup_label=tk.StringVar(value="")
+        ttk.Label(setup,textvariable=self.acceptance_setup_label,wraplength=1100).pack(anchor="w")
+        selectors=ttk.Frame(setup);selectors.pack(fill="x")
+        ttk.Label(selectors,text="GPT：").pack(side="left")
+        self.acceptance_gpt=ttk.Combobox(selectors,state="readonly",width=25);self.acceptance_gpt.pack(side="left")
+        ttk.Label(selectors,text="DeepSeek：").pack(side="left",padx=(8,0))
+        self.acceptance_ds=ttk.Combobox(selectors,values=MODELS,state="readonly",width=22);self.acceptance_ds.pack(side="left");self.acceptance_ds.current(0)
+        ttk.Label(selectors,text="初期値は一覧の先頭。実行前に再確認・承認。").pack(side="left",padx=6)
+        self.acceptance_catalog=()
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
         self.restore_model()
+        self.refresh_acceptance_setup()
         modules=hlt_modules()
         self.hlt_link=modules['desktop'].DesktopLink(self,modules['local'])
         ttk.Button(researchbar,text="人工サイクル検証",command=lambda:self.safe(self.offline_cycle_pilot_dialog)).pack(side="left",padx=4)
@@ -173,6 +184,34 @@ class IntegratedApp(FoundationApp):
         ttk.Label(researchbar,textvariable=self.hlt_status).pack(side='left',padx=4)
         self.update_launch_check_failed=False
         root.after_idle(self.record_launch_evidence)
+
+    def refresh_acceptance_setup(self):
+        """Local readiness only; never send a probe, expose keys, or infer authentication."""
+        if not hasattr(self,"acceptance_setup_label"):return
+        catalog=tuple((m["slug"],m["display_name"]) for m in self.catalog)
+        if catalog!=self.acceptance_catalog:
+            index=self.acceptance_gpt.current()
+            previous=self.acceptance_catalog[index][0] if 0<=index<len(self.acceptance_catalog) else None
+            self.acceptance_catalog=catalog
+            self.acceptance_gpt.configure(values=[m[1] for m in catalog])
+            if catalog:self.acceptance_gpt.current(next((i for i,m in enumerate(catalog) if m[0]==previous),0))
+            else:self.acceptance_gpt.set("")
+        repo_ok=self.repo.get().strip()=="mibesamiti-png/Chappy-Hub"
+        text=("GPTモデル："+(str(len(catalog))+"件取得済み" if catalog else "未取得")
+            +"　｜　DeepSeekキー："+("入力済み" if self.deepseek_key else "未入力")
+            +"　｜　GitHub："+("有効" if self.enabled.get() else "無効")
+            +" / トークン"+("入力済み" if self.token else "未入力")
+            +" / 対象"+("一致" if repo_ok else "不一致")
+            +"　（キー入力は通信成功を保証しません）")
+        if self.acceptance_setup_label.get()!=text:self.acceptance_setup_label.set(text)
+
+    def acceptance_models(self):
+        from app.siwc_protocol import ProtocolError
+        self.refresh_acceptance_setup()
+        index=self.acceptance_gpt.current();ds=self.acceptance_ds.get()
+        if not 0<=index<len(self.acceptance_catalog) or ds not in MODELS:
+            raise ProtocolError("受入用モデルを確認してください")
+        return (self.acceptance_catalog[index][0],ds)
 
     def hlt_v2_saved_journals(self,state,run):
         return hlt_v2_modules()["v2_provider"]._saved_journals(state,run)
@@ -583,6 +622,7 @@ class IntegratedApp(FoundationApp):
     def poll(self):
         was_busy=self.busy
         super().poll()
+        self.refresh_acceptance_setup()
         if was_busy!=self.busy:self._sync_model_controls()
         if self.hlt_link is not None:
             try:value='Trading Lab: '+self.hlt_link.poll()
@@ -1261,7 +1301,7 @@ class IntegratedApp(FoundationApp):
             if missing:raise ProtocolError("不足している設定：\n"+"\n".join(missing)+"\n入力済みでも実通信の成功を保証するものではありません。")
             models=tuple((m.get("slug"),m.get("display_name")) for m in self.catalog)
             # Credentials are held only in this call; never include them in the dialog or a report.
-            return (repo,self.token,models,self.deepseek_key,saved_docker())
+            return (repo,self.token,models,self.deepseek_key,self.acceptance_models() if automatic else None,saved_docker())
 
         initial=preparation_state()
         def recheck():
@@ -1278,6 +1318,7 @@ class IntegratedApp(FoundationApp):
             recheck()
             self.acceptance_preparing=True
             approved=self.approve_dialog("固定人工連続開発の準備",{"target":target,"parent":parent,
+                "models":list(initial[-2]) if automatic else None,
                 "saved_isolation":dict(zip(("docker","image"),initial[-1])) if automatic_docker else None,
                 "note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行・Docker検証は次の一括承認まで行わない。"})
         finally:self.acceptance_preparing=False
@@ -1317,8 +1358,13 @@ class IntegratedApp(FoundationApp):
         path=tk.StringVar(value=acceptance_target["path"] if acceptance else "chappy-jobs.json");pathentry=ttk.Entry(d,textvariable=path);pathentry.pack(fill="x")
         pids=list(allowed);pidvar=ttk.Combobox(d,values=[allowed[k]["name"]+" / "+k for k in pids],state="readonly");pidvar.pack(fill="x");pidvar.current(0)
         modelbar=ttk.Frame(d);modelbar.pack(fill="x")
-        gm=ttk.Combobox(modelbar,values=[m["display_name"] for m in self.catalog],state="readonly");gm.pack(side="left");gm.current(0)
+        opening_catalog=tuple((m["slug"],m["display_name"]) for m in self.catalog)
+        ttk.Label(modelbar,text="GPT：").pack(side="left")
+        gm=ttk.Combobox(modelbar,values=[m[1] for m in opening_catalog],state="readonly");gm.pack(side="left");gm.current(0)
+        ttk.Label(modelbar,text="DeepSeek：").pack(side="left",padx=(8,0))
         dm=ttk.Combobox(modelbar,values=MODELS,state="readonly");dm.pack(side="left");dm.current(0)
+        if automatic:
+            g,dmodel=self.acceptance_models();gm.current([m[0] for m in opening_catalog].index(g));dm.set(dmodel)
         scoped=tk.BooleanVar(value=False)
         scoped_check=ttk.Checkbutton(d,text="限定自動実行：指示書で指定したファイル操作とAPI送信を一括承認",variable=scoped);scoped_check.pack(anchor="w")
         if acceptance:
@@ -1348,6 +1394,8 @@ class IntegratedApp(FoundationApp):
         overview=ttk.LabelFrame(d,text="現在の実行状況");overview.pack(fill="x",padx=4,pady=4)
         status=tk.StringVar(value="未取得")
         ttk.Label(overview,textvariable=status,wraplength=880).pack(anchor="w",padx=4)
+        running_models=tk.StringVar(value="実行モデル：未承認")
+        ttk.Label(overview,textvariable=running_models,wraplength=880).pack(anchor="w",padx=4)
         counts=tk.StringVar(value="完了工程：0 / 未確定　｜　API要求：0")
         ttk.Label(overview,textvariable=counts).pack(anchor="w",padx=4)
         advice=tk.StringVar(value="")
@@ -1465,6 +1513,7 @@ class IntegratedApp(FoundationApp):
                 records.clear();fill(log,"");progress.configure(maximum=max(1,run.get("budget",{}).get("turns",len(run.get("batch_records",[])))),value=0)
                 for record in run.get("batch_records",[]):log_record(record)
                 show_counts(run.get("turns",0),run.get("budget",{}).get("turns",0),run.get("requests",0));advice.set("")
+                running_models.set("保存済み実行モデル："+ " / ".join(run.get("batch_models",[])))
                 show(run.get("batch_summary") or {"run_id":rid,"state":run.get("state"),"results":run.get("batch_results",[])})
                 stop_watch()
                 loaded.clear();loaded_project[0]=None;resume_data.clear();status.set("保存済み履歴（読み取り専用）");tabs.select(1);chooser.destroy()
@@ -1549,6 +1598,7 @@ class IntegratedApp(FoundationApp):
                     show_acceptance_summary(data)
                 else:auto_pending[0]=False;show({"error":data});status.set("指示書取得停止：実行していません");advice.set("接続設定と取得エラーを確認してください。自動再試行は行いません。");active.clear()
             locked=confirming[0] or active.is_set()
+            for widget in (gm,dm):widget.configure(state="disabled" if locked else "readonly")
             fetchbutton.configure(state="disabled" if locked else "normal")
             startbutton.configure(state="normal" if loaded and not locked else "disabled")
             historybutton.configure(state="disabled" if locked else "normal")
@@ -1563,6 +1613,7 @@ class IntegratedApp(FoundationApp):
             if not preapproved and not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name,"project":allowed[pid]["root"]}):return
             if summaryview is not None:fill(summaryview,"")
             d.grab_set();loaded.clear();loaded_project[0]=None;control.stop.clear();active.set();status.set("固定コミット取得中")
+            running_models.set("実行モデル：未承認")
             advice.set("");counts.set("完了工程：0 / 未確定　｜　API要求：0");progress.configure(maximum=1,value=0)
             def work():
                 try:messages.append(("plan",((fetch_docker_acceptance_plan(token) if docker_test else fetch_development_acceptance_plan(token) if acceptance else fetch_batch_plan(token,owner,repo,branch,name)),pid,name)))
@@ -1590,7 +1641,9 @@ class IntegratedApp(FoundationApp):
             resume_id=resume_data[0] if resume_data else None
             old=self.store.read().get("runs",{}).get(resume_id) if resume_id else None
             if v2 and not limited:raise ProtocolError("v2は明示的な限定自動実行の承認が必要です")
-            gm_id=self.catalog[gm.current()]["slug"];dm_id=dm.get();catalog=list(self.catalog)
+            if tuple((m["slug"],m["display_name"]) for m in self.catalog)!=opening_catalog or not 0<=gm.current()<len(opening_catalog) or dm.get() not in MODELS:
+                raise ProtocolError("モデル一覧・選択が変化しました。画面を開き直してください")
+            gm_id=opening_catalog[gm.current()][0];dm_id=dm.get();catalog=list(self.catalog)
             start_index=0
             if not resume_id:
                 history_check=batch_history_status(self.store.read().get("runs",{}),snap,pid)
@@ -1689,6 +1742,7 @@ class IntegratedApp(FoundationApp):
             except Exception:active.clear();raise
             loaded.clear();resume_data.clear();records.clear();fill(log,"")
             show_counts(runtime.data["turns"],3*len(plan["jobs"]),runtime.data["requests"]);advice.set("")
+            running_models.set("承認済み実行モデル：GPT "+gm_id+" / DeepSeek "+dm_id)
             status.set("実行準備完了：承認済み範囲で開始");tabs.select(1)
             budget=runtime.budget
             runtime.github_write=bool(report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited,

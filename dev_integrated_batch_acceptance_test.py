@@ -119,6 +119,11 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
         app.token="fixture-token";app.enabled.set(True)
         app.catalog=[dict(slug="fixture-gpt",display_name="Fixture GPT")]
         app.deepseek_key="sk-fixture-only-test"
+        app.refresh_acceptance_setup()
+        setup=app.acceptance_setup_label.get()
+        assert "1件取得済み" in setup and "DeepSeekキー：入力済み" in setup and "GitHub：有効" in setup and "対象一致" in setup
+        assert "fixture-token" not in setup and "sk-fixture" not in setup
+        assert "通信成功を保証しません" in setup
         if phase=="clean":
             from copy import deepcopy
             before_projects=deepcopy(app.store.read().get("projects",{}))
@@ -213,6 +218,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                     preparation.append(name)
                     assert name=="固定人工連続開発の準備"
                     assert args["target"]==DEVELOPMENT_ACCEPTANCE_TARGET
+                    assert args["models"]==list(app.acceptance_models())
                     assert Path(args["parent"])==target.path.parent
                     return True
                 with patch("tkinter.filedialog.askdirectory",side_effect=AssertionError("automatic folder picker")), \
@@ -410,6 +416,8 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             assert any(("完了工程：3 / 6（50%）" if boundary_case else "完了工程：6 / 6（100%）") in x for x in labels),labels
             assert any(("API要求：5" if boundary_case else "API要求：11") in x for x in labels),labels
             assert any(("停止：自動再実行なし" if boundary_case else "実行終了：測定完了") in x for x in labels),labels
+            assert any("承認済み実行モデル：GPT fixture-gpt / DeepSeek "+MODELS[0] in x for x in labels),labels
+            print("H12_ACCEPTANCE_SETUP PASS",phase,flush=True)
             print("H12_VISIBLE_PROGRESS PASS",phase,flush=True)
             print("H12_AUTO_SUMMARY PASS",phase,flush=True)
             view.tk.call(view.protocol("WM_DELETE_WINDOW"))
@@ -467,6 +475,7 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                     self.assertIn("H05_BATCH_GUI_COMPLETE PASS",run.stdout)
                     self.assertIn("H12_AUTO_SUMMARY PASS clean",run.stdout)
                     self.assertIn("H12_VISIBLE_PROGRESS PASS clean",run.stdout)
+                    self.assertIn("H12_ACCEPTANCE_SETUP PASS clean",run.stdout)
                     self.assertIn("H12_AUTO_DOCKER_PREPARATION PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)
                 print(run.stdout.strip())
@@ -498,4 +507,5 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                 if phase=="automatic":
                     self.assertIn("H12_AUTO_SUMMARY PASS automatic",run.stdout)
                     self.assertIn("H12_VISIBLE_PROGRESS PASS automatic",run.stdout)
+                    self.assertIn("H12_ACCEPTANCE_SETUP PASS automatic",run.stdout)
                 print(run.stdout.strip())

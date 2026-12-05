@@ -237,6 +237,13 @@ class IntegratedGuiTests(unittest.TestCase):
                 root.update()
                 app.catalog=[{"slug":"gpt-a","display_name":"GPT A"},{"slug":"gpt-b","display_name":"GPT B"}]
                 app.model["values"]=["GPT A","GPT B"]
+                app.refresh_acceptance_setup()
+                self.assertEqual(app.acceptance_models(),("gpt-a",MODELS[0]))
+                self.assertIn("2件取得済み",app.acceptance_setup_label.get())
+                self.assertIn("DeepSeekキー：未入力",app.acceptance_setup_label.get())
+                app.acceptance_gpt.current(1);app.acceptance_ds.current(1)
+                app.refresh_acceptance_setup()
+                self.assertEqual(app.acceptance_models(),("gpt-b",MODELS[1]))
                 app.book=ConversationBook(h,"fixture")
                 g=app.book.create("legacy");app.book.update(g,settings={"model":"gpt-b"})
                 d=app.book.create("deep");app.book.update(d,settings={"provider":"DeepSeek","model":MODELS[1],"effort":"high"})
@@ -269,6 +276,7 @@ class IntegratedGuiTests(unittest.TestCase):
                     app.new_session()
                 self.assertEqual(app.provider(),"GPT")
                 self.assertEqual(app.model.current(),0)
+                self.assertEqual(app.acceptance_models(),("gpt-b",MODELS[1]))
                 app.provider_filter.set("GPT");app.reload_sessions()
                 with patch("app.integrated_ui.simpledialog.askstring",return_value="new DS"):
                     app.new_deepseek()

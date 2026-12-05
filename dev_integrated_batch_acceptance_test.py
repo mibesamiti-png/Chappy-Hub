@@ -417,6 +417,16 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             assert any(("API要求：5" if boundary_case else "API要求：11") in x for x in labels),labels
             assert any(("停止：自動再実行なし" if boundary_case else "実行終了：測定完了") in x for x in labels),labels
             assert any("承認済み実行モデル：GPT fixture-gpt / DeepSeek "+MODELS[0] in x for x in labels),labels
+            diagnostic=run["fixed_acceptance_diagnostic"]
+            assert diagnostic["completed_stages"]==(3 if boundary_case else 6),diagnostic
+            assert diagnostic["requests"]==(5 if boundary_case else 11),diagnostic
+            assert diagnostic["external_delivery"]=="NOT_REQUESTED"
+            diagnostic_frame=next(view.nametowidget(t) for t in notebook.tabs() if notebook.tab(t,"text")=="共有用デバッグ報告")
+            diagnostic_widget=next(w for w in descendants(diagnostic_frame) if isinstance(w,tk.Text))
+            assert json.loads(diagnostic_widget.get("1.0","end-1c"))==diagnostic
+            assert "fixture-token" not in json.dumps(diagnostic) and "sk-fixture" not in json.dumps(diagnostic)
+            assert str(project["root"]) not in json.dumps(diagnostic,ensure_ascii=False)
+            print("H12_SAFE_DIAGNOSTIC PASS",phase,flush=True)
             print("H12_ACCEPTANCE_SETUP PASS",phase,flush=True)
             print("H12_VISIBLE_PROGRESS PASS",phase,flush=True)
             print("H12_AUTO_SUMMARY PASS",phase,flush=True)
@@ -476,6 +486,7 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                     self.assertIn("H12_AUTO_SUMMARY PASS clean",run.stdout)
                     self.assertIn("H12_VISIBLE_PROGRESS PASS clean",run.stdout)
                     self.assertIn("H12_ACCEPTANCE_SETUP PASS clean",run.stdout)
+                    self.assertIn("H12_SAFE_DIAGNOSTIC PASS clean",run.stdout)
                     self.assertIn("H12_AUTO_DOCKER_PREPARATION PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)
                 print(run.stdout.strip())
@@ -493,6 +504,7 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                 if phase=="boundary":
                     self.assertIn("H12_AUTO_SUMMARY PASS boundary",run.stdout)
                     self.assertIn("H12_VISIBLE_PROGRESS PASS boundary",run.stdout)
+                    self.assertIn("H12_SAFE_DIAGNOSTIC PASS boundary",run.stdout)
                 print(run.stdout.strip())
 
             # Same fixed flow, new private profile; no manual start or folder selection.
@@ -508,4 +520,5 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                     self.assertIn("H12_AUTO_SUMMARY PASS automatic",run.stdout)
                     self.assertIn("H12_VISIBLE_PROGRESS PASS automatic",run.stdout)
                     self.assertIn("H12_ACCEPTANCE_SETUP PASS automatic",run.stdout)
+                    self.assertIn("H12_SAFE_DIAGNOSTIC PASS automatic",run.stdout)
                 print(run.stdout.strip())

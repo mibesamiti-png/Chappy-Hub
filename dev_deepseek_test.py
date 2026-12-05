@@ -1064,6 +1064,32 @@ class ReadableDetailsTests(unittest.TestCase):
 
 
 class DevelopmentBatchTests(unittest.TestCase):
+    def test_fixed_diagnostic_allowlist_and_failure_code(self):
+        from app.ai_collaboration import fixed_acceptance_diagnostic,DEVELOPMENT_ACCEPTANCE_TARGET
+        from copy import deepcopy
+        secret="sk-PRIVATE-TEST-KEY C:/Users/private data"
+        plan={"schema":"chappy-jobs-v2","id":"development-fixture-02","jobs":[
+            {"id":"data","task":secret,"objective_path":"sample-data.json","read_files":[],"before_sha256":None,
+             "objective":{"kind":"json_equals","value":{"values":[2,3,5],"total":10}}},
+            {"id":"source","task":secret,"objective_path":"sample-code.py","read_files":[],"before_sha256":None,
+             "objective":{"kind":"python_syntax"}}]}
+        snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan=plan)
+        run={"provider":"Batch","batch_snapshot":snap,"state":"needs_review","batch_job":"data","batch_stage":0,
+            "turns":0,"requests":1,"tools":1,"usage_missing":0,"batch_root":secret,"batch_models":[secret],
+            "batch_records":[{"output":secret}],"token":secret}
+        result={"state":"needs_review","report_status":"NOT_REQUESTED","error":"v2未承認・変更済みファイルの読み取り",
+                "acceptance":{"status":"NOT_VERIFIED","ledger":{"state":"NOT_VERIFIED","private":secret}}}
+        before=deepcopy((run,result));report=fixed_acceptance_diagnostic(snap,result,run)
+        self.assertEqual(report["error_code"],"READ_SCOPE_OR_DIGEST");self.assertEqual(report["requests"],1)
+        self.assertEqual(report["last_role"],"design");self.assertEqual(report["completed_stages"],0)
+        self.assertEqual(report["external_delivery"],"NOT_REQUESTED")
+        self.assertNotIn(secret,json.dumps(report));self.assertNotIn("PRIVATE",json.dumps(report))
+        self.assertEqual((run,result),before)
+        result["error"]=secret;run["batch_job"]=secret
+        report=fixed_acceptance_diagnostic(snap,result,run)
+        self.assertEqual(report["error_code"],"OTHER_ERROR");self.assertIsNone(report["last_job"])
+        self.assertNotIn("PRIVATE",json.dumps(report))
+        self.assertEqual(fixed_acceptance_diagnostic(dict(snap,commit="bad"),result,run)["state"],"UNAVAILABLE")
     def test_v2_design_without_inputs_exposes_no_tools(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path

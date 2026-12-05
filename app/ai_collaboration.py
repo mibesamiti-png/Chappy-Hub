@@ -757,3 +757,57 @@ def docker_acceptance_receipt(snapshot,result,runtime,workspace,events):
         "review_read":review,"stages":len(observed),"requests":runtime.get("requests",0),
         "usage_missing":runtime.get("usage_missing"),"not_tested":["AI自動修正","GitHub書込","無人再起動","科学研究"],
         "note":"固定人工出力のみ。Dockerの完全な安全性や任意Pythonの正しさを証明しない。"}
+
+
+def fixed_acceptance_diagnostic(snapshot,result,runtime):
+    """Allowlist-only diagnostic; no raw text, paths, identifiers or credentials.
+    This is local evidence, not consent for publication or proof of acceptance.
+    """
+    from app.siwc_protocol import ProtocolError
+    unavailable={"schema":"chappy-fixed-diagnostic-v1","state":"UNAVAILABLE","external_delivery":"NOT_REQUESTED"}
+    if not all(type(x) is dict for x in (snapshot,result,runtime)):return unavailable
+    try:
+        if snapshot.get("blob_sha")==DEVELOPMENT_ACCEPTANCE_TARGET["blob_sha"]:
+            plan=validate_development_acceptance(snapshot);target=DEVELOPMENT_ACCEPTANCE_TARGET;route="fixed_development"
+        else:
+            plan=validate_docker_acceptance(snapshot);target=DOCKER_ACCEPTANCE_TARGET;route="fixed_docker"
+    except (ProtocolError,ValueError,KeyError,TypeError,AttributeError):return unavailable
+    if (runtime.get("batch_snapshot")!=snapshot or runtime.get("provider")!="Batch" or
+        runtime.get("state")!=result.get("state") or result.get("report_status")!="NOT_REQUESTED"):
+        return unavailable
+    def number(value,maximum):
+        return value if type(value) is int and 0<=value<=maximum else None
+    def allowed(value,options):
+        return next((x for x in options if value==x),None) if type(value) is str else None
+    state=allowed(result.get("state"),("completed","stopped","needs_review","budget_reached"))
+    if state is None:return unavailable
+    jobs=tuple(j["id"] for j in plan["jobs"])
+    stage=number(runtime.get("batch_stage"),2)
+    job=allowed(runtime.get("batch_job"),jobs)
+    error=result.get("error")
+    errors={"v2未承認・変更済みファイルの読み取り":"READ_SCOPE_OR_DIGEST",
+            "v2承認範囲外の操作":"TOOL_SCOPE",
+            "unexpected or repeated tool call":"UNEXPECTED_TOOL_CALL",
+            "v2書込範囲・編集前状態・回数が不正です":"WRITE_SCOPE_OR_DIGEST",
+            "プロジェクトの承認範囲が変更されました":"PROJECT_SCOPE_CHANGED",
+            "ジョブ処理エラー":"LOCAL_PROCESSING"}
+    code=errors.get(error,"OTHER_ERROR") if type(error) is str and error else (
+        "NO_REPORTED_ERROR" if state in ("completed","stopped") else "UNCLASSIFIED_STOP")
+    receipt=result.get("acceptance")
+    if type(receipt) is not dict:receipt={}
+    ledger=receipt.get("ledger")
+    if type(ledger) is not dict:ledger={}
+    return {"schema":"chappy-fixed-diagnostic-v1","state":state,"route":route,
+            "source_commit":target["commit"],"source_blob":target["blob_sha"],
+            "last_job":job,"last_role":("design","implementation","review")[stage] if stage is not None and job else None,
+            "completed_stages":number(runtime.get("turns"),3*len(jobs)),"total_stages":3*len(jobs),
+            "requests":number(runtime.get("requests"),12*len(jobs)),
+            "tools":number(runtime.get("tools"),10*len(jobs)),
+            "usage_missing":number(runtime.get("usage_missing"),12*len(jobs)),
+            "measured_jobs":number(result.get("completed"),len(jobs)),
+            "error_code":code,
+            "receipt_status":allowed(receipt.get("status"),("PASS_LIMITED","NOT_VERIFIED")) or "NOT_VERIFIED",
+            "ledger_state":allowed(ledger.get("state"),("LOCAL_LEDGER_MATCHED","NOT_VERIFIED")) or "NOT_VERIFIED",
+            "checkpoint_reload_verified":receipt.get("checkpoint_reload_verified") is True,
+            "external_delivery":"NOT_REQUESTED"}
+

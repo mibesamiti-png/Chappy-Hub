@@ -1414,6 +1414,15 @@ class IntegratedApp(FoundationApp):
         log=pane("AI会話・進捗",("TkDefaultFont",11))
         rawview=pane("生データ（JSON）",("Consolas",10))
         summaryview=pane("今回の受入集約",("TkDefaultFont",11)) if acceptance else None
+        diagnosticview=pane("共有用デバッグ報告",("Consolas",10)) if acceptance else None
+        diagnostic_ready=[False]
+        if diagnosticview is not None:
+            def copy_diagnostic():
+                if not diagnostic_ready[0]:return
+                self.root.clipboard_clear();self.root.clipboard_append(diagnosticview.get("1.0","end-1c"))
+            diagnostic_copy=ttk.Button(diagnosticview.master,text="共有用報告をコピー",command=copy_diagnostic,state="disabled")
+            diagnostic_copy.pack(side="bottom")
+            ttk.Label(diagnosticview.master,text="機密情報・会話本文・PCのパスを含めない固定項目。外部送信なし。").pack(side="bottom")
         if summaryview is not None:
             def copy_acceptance_summary():
                 self.root.clipboard_clear();self.root.clipboard_append(summaryview.get("1.0","end-1c"))
@@ -1473,6 +1482,15 @@ class IntegratedApp(FoundationApp):
             shown[0]=data;fill(view,readable_details(data));update_raw()
         def update_raw():
             fill(rawview,json.dumps({"data":shown[0],"conversation":records},ensure_ascii=False,indent=2))
+        def show_diagnostic(run,result):
+            if diagnosticview is None:return
+            from app.ai_collaboration import fixed_acceptance_diagnostic
+            report=fixed_acceptance_diagnostic(run.get("batch_snapshot"),result,run)
+            # Never display or copy an arbitrary stored text as a shareable report.
+            diagnostic_ready[0]=(report.get("state")!="UNAVAILABLE" and run.get("fixed_acceptance_diagnostic")==report)
+            if not diagnostic_ready[0]:report={"schema":"chappy-fixed-diagnostic-v1","state":"UNAVAILABLE","external_delivery":"NOT_REQUESTED"}
+            fill(diagnosticview,json.dumps(report,ensure_ascii=False,indent=2))
+            diagnostic_copy.configure(state="normal" if diagnostic_ready[0] else "disabled")
         def show_acceptance_summary(result):
             if summaryview is None:return
             from app.foundation_interfaces import local_acceptance_summary
@@ -1481,6 +1499,7 @@ class IntegratedApp(FoundationApp):
                 run=state.get("runs",{}).get(rid)
                 if not isinstance(run,dict) or run.get("project")!=acceptance or run.get("batch_summary")!=result:
                     raise ProtocolError("保存記録不一致")
+                show_diagnostic(run,result)
                 with self.ledger_lock:rows=self.usagevault.load().get("requests",{})
                 report=local_acceptance_summary({"runs":{rid:run},"projects":state.get("projects",{})},rows)
             except Exception:
@@ -1515,6 +1534,7 @@ class IntegratedApp(FoundationApp):
                 show_counts(run.get("turns",0),run.get("budget",{}).get("turns",0),run.get("requests",0));advice.set("")
                 running_models.set("保存済み実行モデル："+ " / ".join(run.get("batch_models",[])))
                 show(run.get("batch_summary") or {"run_id":rid,"state":run.get("state"),"results":run.get("batch_results",[])})
+                if diagnosticview is not None:show_diagnostic(run,shown[0])
                 stop_watch()
                 loaded.clear();loaded_project[0]=None;resume_data.clear();status.set("保存済み履歴（読み取り専用）");tabs.select(1);chooser.destroy()
             def prepare_resume():
@@ -1612,6 +1632,8 @@ class IntegratedApp(FoundationApp):
             name=path.get().strip();pid=selected_pid()
             if not preapproved and not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name,"project":allowed[pid]["root"]}):return
             if summaryview is not None:fill(summaryview,"")
+            if diagnosticview is not None:
+                fill(diagnosticview,"");diagnostic_ready[0]=False;diagnostic_copy.configure(state="disabled")
             d.grab_set();loaded.clear();loaded_project[0]=None;control.stop.clear();active.set();status.set("固定コミット取得中")
             running_models.set("実行モデル：未承認")
             advice.set("");counts.set("完了工程：0 / 未確定　｜　API要求：0");progress.configure(maximum=1,value=0)
@@ -1894,6 +1916,8 @@ class IntegratedApp(FoundationApp):
                     with self.ledger_lock:
                         result["acceptance"]["ledger"]=development_usage_evidence(runtime.data,self.usagevault.load().get("requests",{}),jobs=1 if docker_test else 2)
                     runtime.data["docker_acceptance" if docker_test else "development_acceptance"]=result["acceptance"]
+                    from app.ai_collaboration import fixed_acceptance_diagnostic
+                    runtime.data["fixed_acceptance_diagnostic"]=fixed_acceptance_diagnostic(snap,result,runtime.data)
                 runtime.data["batch_summary"]=result;runtime.save();messages.append(("done",result))
             try:self.scheduler.submit(runtime,work,project["root"])
             except Exception:active.clear();raise

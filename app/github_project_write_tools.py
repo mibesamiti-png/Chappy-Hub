@@ -31,6 +31,7 @@ class ProjectWriteTools:
             raise ProtocolError("invalid PR base")
         self.owner,self.repo,self.branch,self.base=owner,repo,branch,base
         self.used=set();self.bound=False
+        self._executing=False;self._write_uncertain=False
     def bind(self,catalog):
         self.bound=False
         for name,keys,optional in [("create_or_update_file",FILE_KEYS,{"sha"}),
@@ -53,6 +54,17 @@ class ProjectWriteTools:
                               "required":fields,"additionalProperties":False}})
         return {"type":"namespace","name":"github","description":"Explicitly approved work branch writes","tools":tools}
     async def execute(self,call,invoke,approve):
+        # One mutation admission per bridge; no new call ID can bypass a
+        # dispatched write whose remote outcome was not independently verified.
+        if self._write_uncertain:raise ProtocolError("write outcome uncertain; inspect branch before any further write")
+        if self._executing:raise ProtocolError("write already in progress")
+        self._executing=True
+        try:
+            return await self._execute(call,invoke,approve)
+        finally:
+            self._executing=False
+
+    async def _execute(self,call,invoke,approve):
         if not self.bound or not isinstance(call,dict) or call.get("type")!="function_call" or call.get("namespace")!="github" or call.get("status")!="completed":
             raise ProtocolError("unapproved write function")
         name,cid=call.get("name"),call.get("call_id")
@@ -79,10 +91,14 @@ class ProjectWriteTools:
                 raise ProtocolError("restricted or invalid path")
             if len(args["content"].encode("utf-8"))>16384 or "\x00" in args["content"] or not args["message"].strip() or len(args["message"])>200:
                 raise ProtocolError("invalid file content or commit message")
-            before=await invoke("read_before",{"path":path})
+            from copy import deepcopy
+            before=deepcopy(await invoke("read_before",{"path":path}))
             actual={"owner":self.owner,"repo":self.repo,"branch":self.branch,**args}
             if before is not None:actual["sha"]=before["sha"]
             if not approve("WRITE FILE",dict(actual)):raise ProtocolError("write not approved")
+            if await invoke("read_before",{"path":path})!=before:
+                raise ProtocolError("file changed during approval; request a new approval")
+            self._write_uncertain=True
             result=await invoke(NAMES[name],actual)
             if not isinstance(result,dict) or result.get("isError") is True:
                 raise ProtocolError("write failed; inspect branch before retry")
@@ -97,6 +113,8 @@ class ProjectWriteTools:
                     **args,"draft":True}
             if await invoke("find_pr",{}):raise ProtocolError("open PR already exists")
             if not approve("CREATE DRAFT PR",dict(actual)):raise ProtocolError("PR not approved")
+            if await invoke("find_pr",{}):raise ProtocolError("open PR appeared during approval")
+            self._write_uncertain=True
             result=await invoke(NAMES[name],actual)
             if not isinstance(result,dict) or result.get("isError") is True:
                 raise ProtocolError("PR creation failed; inspect GitHub before retry")
@@ -108,6 +126,7 @@ class ProjectWriteTools:
                     row.get("base",{}).get("ref")!=self.base or type(row.get("number")) is not int):
                 raise ProtocolError("PR verification failed")
             output={"verified":True,"number":row["number"],"draft":True}
+        self._write_uncertain=False
         return {"type":"function_call_output","call_id":cid,"output":json.dumps(output)}
 
 def rest_json(token,url,missing=False):

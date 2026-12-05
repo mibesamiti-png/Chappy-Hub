@@ -2,6 +2,8 @@ name: DeepSeek collaboration candidate
 on:
   push:
     branches: ['chappy-work/deepseek-collaboration-20261129']
+  pull_request:
+    branches: ['chappy-work/deepseek-collaboration-20261129']
 permissions:
   contents: read
 jobs:

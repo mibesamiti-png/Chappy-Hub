@@ -25,7 +25,11 @@ class IntegratedUpdateLifecycle(unittest.TestCase):
         from scripts.bundle_hlt import NAMES
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve();dest=root/"installed";archive=root/"baseline.zip"
-            build(archive,acceptance_updates=outcome=="candidate")
+            from build_integrated_package import ROOT
+            candidate_manifest=(dict(channel=integrated_update.ACCEPTANCE_CHANNEL,revision=38,commit="b"*40,
+                files={n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in integrated_update.UPDATE_FILES})
+                if outcome=="candidate" else None)
+            build(archive,acceptance_updates=outcome=="candidate",acceptance_manifest=candidate_manifest)
             with zipfile.ZipFile(archive) as z:z.extractall(dest)
             for name in NAMES.values():(dest/name).unlink(missing_ok=True)
             # Exact candidate package is the target. The disposable predecessor

@@ -20,8 +20,21 @@ def blob_sha(content):
     raw=content.encode("utf-8")
     return hashlib.sha1(("blob %d\0"%len(raw)).encode()+raw).hexdigest()
 
+WRITE_HOLDS="github_project_write_holds_v1"
+WRITE_REVIEWS="github_project_write_reviews_v1"
+
+def _text_sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+def _valid_write_path(path):
+    return (isinstance(path,str) and bool(path) and len(path)<=512 and "\\" not in path
+        and not any(ord(c)<32 for c in path)
+        and all(p not in ("",".","..") for p in path.split("/"))
+        and path.split("/")[0].lower() not in (".github",".git")
+        and not any(p.lower() in (".env",".gitmodules") for p in path.split("/")))
+
 class ProjectWriteTools:
-    def __init__(self,owner,repo,branch,base="main"):
+    def __init__(self,owner,repo,branch,base="main",*,store=None):
         for value in (owner,repo):
             if not re.fullmatch(r"[A-Za-z0-9_.-]+",value) or value in (".",".."):
                 raise ProtocolError("invalid repository")
@@ -31,6 +44,53 @@ class ProjectWriteTools:
             raise ProtocolError("invalid PR base")
         self.owner,self.repo,self.branch,self.base=owner,repo,branch,base
         self.used=set();self.bound=False
+        self._executing=False;self._write_uncertain=False
+        self.store=store
+        self.scope=owner.lower()+"/"+repo.lower()+":"+branch
+        self._intent=None
+
+    def _assert_clear(self):
+        if self.store is not None:
+            rows=self.store.read().get(WRITE_HOLDS,{})
+            if not isinstance(rows,dict) or self.scope in rows:
+                raise ProtocolError("saved GitHub write outcome uncertain; inspect branch before further writes")
+
+    def _reserve_write(self,name,actual):
+        # Save before dispatch; an interruption at this boundary is uncertain,
+        # even if transport was never reached. No authority survives restart.
+        self._write_uncertain=True
+        if self.store is None:return
+        from uuid import uuid4
+        target=({"path":actual["path"],"blob_sha":blob_sha(actual["content"]),
+            "content_sha256":_text_sha(actual["content"])} if name=="write_project_file" else
+            {"base":actual["base"],"title_sha256":_text_sha(actual["title"]),
+             "body_sha256":_text_sha(actual["body"])})
+        intent={"schema":2,"id":uuid4().hex,"operation":name,"target":target,
+            "scope":self.scope,"state":"OUTCOME_UNVERIFIED",
+            "request_sha256":hashlib.sha256(json.dumps(actual,sort_keys=True,
+                ensure_ascii=True,separators=(",",":")).encode("ascii")).hexdigest()}
+        def reserve(state):
+            rows=state.setdefault(WRITE_HOLDS,{})
+            if not isinstance(rows,dict) or self.scope in rows:
+                raise ProtocolError("saved GitHub write outcome uncertain; inspect branch")
+            rows[self.scope]=intent
+        self.store.change(reserve)
+        if self.store.read().get(WRITE_HOLDS,{}).get(self.scope)!=intent:
+            raise ProtocolError("GitHub write intent readback failed")
+        self._intent=intent
+
+    def _settle_write(self):
+        if self.store is not None:
+            def settle(state):
+                rows=state.get(WRITE_HOLDS,{})
+                if self._intent is None or rows.get(self.scope)!=self._intent:
+                    raise ProtocolError("GitHub write intent changed")
+                del rows[self.scope]
+            self.store.change(settle)
+            self._assert_clear()
+            self._intent=None
+        self._write_uncertain=False
+
     def bind(self,catalog):
         self.bound=False
         for name,keys,optional in [("create_or_update_file",FILE_KEYS,{"sha"}),
@@ -53,6 +113,18 @@ class ProjectWriteTools:
                               "required":fields,"additionalProperties":False}})
         return {"type":"namespace","name":"github","description":"Explicitly approved work branch writes","tools":tools}
     async def execute(self,call,invoke,approve):
+        # One mutation admission per bridge; no new call ID can bypass a
+        # dispatched write whose remote outcome was not independently verified.
+        if self._write_uncertain:raise ProtocolError("write outcome uncertain; inspect branch before any further write")
+        if self._executing:raise ProtocolError("write already in progress")
+        self._executing=True
+        try:
+            self._assert_clear()
+            return await self._execute(call,invoke,approve)
+        finally:
+            self._executing=False
+
+    async def _execute(self,call,invoke,approve):
         if not self.bound or not isinstance(call,dict) or call.get("type")!="function_call" or call.get("namespace")!="github" or call.get("status")!="completed":
             raise ProtocolError("unapproved write function")
         name,cid=call.get("name"),call.get("call_id")
@@ -72,17 +144,18 @@ class ProjectWriteTools:
         self.used.add(cid)
         if name=="write_project_file":
             path=args["path"]
-            if (not path or len(path)>512 or "\\" in path or any(ord(c)<32 for c in path)
-                    or any(p in ("",".","..") for p in path.split("/"))
-                    or path.split("/")[0].lower() in (".github",".git")
-                    or any(p.lower() in (".env",".gitmodules") for p in path.split("/"))):
+            if not _valid_write_path(path):
                 raise ProtocolError("restricted or invalid path")
             if len(args["content"].encode("utf-8"))>16384 or "\x00" in args["content"] or not args["message"].strip() or len(args["message"])>200:
                 raise ProtocolError("invalid file content or commit message")
-            before=await invoke("read_before",{"path":path})
+            from copy import deepcopy
+            before=deepcopy(await invoke("read_before",{"path":path}))
             actual={"owner":self.owner,"repo":self.repo,"branch":self.branch,**args}
             if before is not None:actual["sha"]=before["sha"]
             if not approve("WRITE FILE",dict(actual)):raise ProtocolError("write not approved")
+            if await invoke("read_before",{"path":path})!=before:
+                raise ProtocolError("file changed during approval; request a new approval")
+            self._reserve_write(name,actual)
             result=await invoke(NAMES[name],actual)
             if not isinstance(result,dict) or result.get("isError") is True:
                 raise ProtocolError("write failed; inspect branch before retry")
@@ -97,6 +170,8 @@ class ProjectWriteTools:
                     **args,"draft":True}
             if await invoke("find_pr",{}):raise ProtocolError("open PR already exists")
             if not approve("CREATE DRAFT PR",dict(actual)):raise ProtocolError("PR not approved")
+            if await invoke("find_pr",{}):raise ProtocolError("open PR appeared during approval")
+            self._reserve_write(name,actual)
             result=await invoke(NAMES[name],actual)
             if not isinstance(result,dict) or result.get("isError") is True:
                 raise ProtocolError("PR creation failed; inspect GitHub before retry")
@@ -108,6 +183,7 @@ class ProjectWriteTools:
                     row.get("base",{}).get("ref")!=self.base or type(row.get("number")) is not int):
                 raise ProtocolError("PR verification failed")
             output={"verified":True,"number":row["number"],"draft":True}
+        self._settle_write()
         return {"type":"function_call_output","call_id":cid,"output":json.dumps(output)}
 
 def rest_json(token,url,missing=False):
@@ -123,12 +199,101 @@ def rest_json(token,url,missing=False):
     try:return json.loads(raw)
     except ValueError:raise ProtocolError("invalid GitHub response") from None
 
+def review_write_hold(store,owner,repo,branch,token,*,reader=rest_json):
+    """Trusted host GET-only inspection. Match current bytes, never infer
+    that the original request completed, and never replay a mutation."""
+    bridge=ProjectWriteTools(owner,repo,branch,store=store)
+    if not valid_github_token(token):raise ProtocolError("GitHub read credential required")
+    rows=store.read().get(WRITE_HOLDS,{})
+    if not isinstance(rows,dict):raise ProtocolError("invalid saved write holds")
+    hold=rows.get(bridge.scope)
+    if hold is None:return {"state":"NO_HOLD","scope":bridge.scope}
+    if (not isinstance(hold,dict) or hold.get("schema")!=2 or hold.get("scope")!=bridge.scope
+            or hold.get("state")!="OUTCOME_UNVERIFIED"
+            or not re.fullmatch(r"[0-9a-f]{32}",str(hold.get("id","")))
+            or not re.fullmatch(r"[0-9a-f]{64}",str(hold.get("request_sha256","")))):
+        return {"state":"MANUAL_REVIEW_REQUIRED","scope":bridge.scope}
+    target=hold.get("target")
+    operation=hold.get("operation")
+    if not isinstance(target,dict):raise ProtocolError("invalid write review target")
+    api="https://api.github.com/repos/"+owner+"/"+repo
+    if operation=="write_project_file":
+        if (set(target)!={"path","blob_sha","content_sha256"} or not _valid_write_path(target["path"])
+                or not re.fullmatch(r"[0-9a-f]{40}",str(target["blob_sha"]))
+                or not re.fullmatch(r"[0-9a-f]{64}",str(target["content_sha256"]))):
+            raise ProtocolError("invalid file review target")
+    elif operation=="create_draft_pr":
+        if set(target)!={"base","title_sha256","body_sha256"}:raise ProtocolError("invalid PR review target")
+        ProjectWriteTools(owner,repo,branch,target["base"])
+        if not all(re.fullmatch(r"[0-9a-f]{64}",str(target[k])) for k in ("title_sha256","body_sha256")):
+            raise ProtocolError("invalid PR review hashes")
+    else:raise ProtocolError("invalid write review operation")
+    ref=reader(token,api+"/branches/"+quote(branch,safe=""))
+    try:
+        commit=ref["commit"]["sha"]
+        if ref["name"]!=branch or not re.fullmatch(r"[0-9a-f]{40}",commit):raise ValueError()
+    except (KeyError,ValueError,TypeError,AttributeError):raise ProtocolError("branch review not verified") from None
+    matched=False;observed=None
+    if operation=="write_project_file":
+        obj=reader(token,api+"/contents/"+quote(target["path"],safe="/")+"?"+urlencode({"ref":commit}),True)
+        if obj is not None:
+            try:
+                if obj["type"]!="file" or obj["path"]!=target["path"] or obj["encoding"]!="base64":raise ValueError()
+                raw=base64.b64decode("".join(obj["content"].split()),validate=True)
+                content=raw.decode("utf-8")
+                if len(raw)>16384 or obj["size"]!=len(raw) or obj["sha"]!=blob_sha(content):raise ValueError()
+                observed={"blob_sha":obj["sha"],"content_sha256":_text_sha(content)}
+                matched=all(observed[k]==target[k] for k in observed)
+            except (KeyError,ValueError,TypeError,AttributeError):raise ProtocolError("file review not verified") from None
+    else:
+        candidates=reader(token,api+"/pulls?"+urlencode({"state":"open","head":owner+":"+branch,"base":target["base"],"per_page":10}))
+        if not isinstance(candidates,list):raise ProtocolError("invalid PR review list")
+        if len(candidates)==1:
+            row=candidates[0]
+            try:
+                head,base=row["head"],row["base"]
+                if (row["state"]=="open" and row["draft"] is True and type(row["number"]) is int and row["number"]>0
+                    and head["ref"]==branch and head["sha"]==commit and base["ref"]==target["base"]
+                    and head["repo"]["full_name"].lower()==(owner+"/"+repo).lower()
+                    and base["repo"]["full_name"].lower()==(owner+"/"+repo).lower()):
+                    observed={"number":row["number"],"title_sha256":_text_sha(row["title"]),
+                        "body_sha256":_text_sha(row["body"] or "")}
+                    matched=all(observed[k]==target[k] for k in ("title_sha256","body_sha256"))
+            except (KeyError,ValueError,TypeError,AttributeError):raise ProtocolError("PR review not verified") from None
+    if store.read().get(WRITE_HOLDS,{}).get(bridge.scope)!=hold:raise ProtocolError("write hold changed during review")
+    return {"state":"CURRENT_RESULT_MATCHED" if matched else "HOLD_RETAINED",
+        "scope":bridge.scope,"hold":hold,"commit":commit,"observed":observed,
+        "original_dispatch_verified":False,"automatic_retry":False}
+
+def release_reviewed_write_hold(store,first,second,*,approved,idle):
+    """Trusted owner-thread action only: two matching GET observations and
+    explicit approval. Does not grant future writes or certify old execution."""
+    if approved is not True or not idle() or first!=second or first.get("state")!="CURRENT_RESULT_MATCHED":
+        raise ProtocolError("write hold release not approved or evidence changed")
+    hold=first["hold"];scope=first["scope"]
+    if hold.get("schema")!=2 or hold.get("scope")!=scope or first.get("original_dispatch_verified") is not False:
+        raise ProtocolError("invalid write review")
+    def settle(state):
+        rows=state.get(WRITE_HOLDS,{})
+        if not idle() or not isinstance(rows,dict) or rows.get(scope)!=hold:
+            raise ProtocolError("write hold changed")
+        receipt={"state":"CURRENT_RESULT_MATCHED_OWNER_RELEASED","scope":scope,
+            "intent_id":hold["id"],"commit":first["commit"],"operation":hold["operation"],
+            "original_dispatch_verified":False,"automatic_retry":False}
+        state[WRITE_REVIEWS]=(state.get(WRITE_REVIEWS,[])+[receipt])[-100:]
+        del rows[scope]
+        return receipt
+    return store.change(settle)
+
+
 @asynccontextmanager
-async def open_project_write_tools(executable,owner,repo,branch,base,token):
+async def open_project_write_tools(executable,owner,repo,branch,base,token,*,store):
+    if store is None:raise ProtocolError("protected GitHub write intent store required")
     from mcp import ClientSession,StdioServerParameters
     from mcp.client.stdio import stdio_client
     import anyio,asyncio
-    bridge=ProjectWriteTools(owner,repo,branch,base)
+    bridge=ProjectWriteTools(owner,repo,branch,base,store=store)
+    bridge._assert_clear()
     exe=Path(executable).resolve()
     if not exe.is_file() or not token:raise ProtocolError("native MCP and explicit token required")
     api="https://api.github.com/repos/"+owner+"/"+repo
@@ -327,3 +492,80 @@ def fetch_docker_acceptance_plan(token,*,reader=rest_json):
     snap=fetch_batch_plan(token,owner,repo,target["branch"],target["path"],reader=reader)
     validate_docker_acceptance(snap)
     return snap
+
+
+# Fixed host-only route; never advertised as an AI tool. The dedicated work
+# branch must be provisioned separately, and the caller must have a separate
+# explicit report grant. No saved grant or automatic retry is accepted.
+FIXED_DIAGNOSTIC_REPOSITORY="mibesamiti-png/Chappy-Hub"
+FIXED_DIAGNOSTIC_BRANCH="chappy-work/fixed-acceptance-diagnostics"
+FIXED_DIAGNOSTIC_DELIVERY="fixed_diagnostic_delivery_v1"
+
+async def publish_fixed_acceptance_diagnostic(store,run_id,token,executable,*,approved,stopped=lambda:False,opener=None):
+    from app.ai_collaboration import fixed_acceptance_diagnostic
+    from copy import deepcopy
+    if approved is not True or stopped() or not valid_github_token(token):
+        raise ProtocolError("fixed diagnostic delivery not approved")
+    if type(run_id) is not str or not re.fullmatch(r"[0-9a-f]{32}",run_id):
+        raise ProtocolError("invalid diagnostic run")
+    opener=opener or open_project_write_tools
+    def packet(state):
+        run=state.get("runs",{}).get(run_id)
+        if type(run) is not dict:raise ProtocolError("diagnostic run missing")
+        project=state.get("projects",{}).get(run.get("project"),{})
+        if project.get("acceptance_fixture") is not True:raise ProtocolError("not a fixed acceptance project")
+        report=fixed_acceptance_diagnostic(run.get("batch_snapshot"),run.get("batch_summary"),run)
+        if report.get("state")=="UNAVAILABLE" or report!=run.get("fixed_acceptance_diagnostic"):
+            raise ProtocolError("fixed diagnostic evidence mismatch")
+        return deepcopy(report)
+    initial=store.read();report=packet(initial)
+    content=json.dumps(report,ensure_ascii=True,sort_keys=True,indent=2)
+    # No original run identifier appears in the published file or filename.
+    path="chappy-reports/fixed-diagnostics/"+hashlib.sha256((run_id+content).encode("ascii")).hexdigest()+".json"
+    reservation={"state":"IN_FLIGHT","path":path,"blob_sha":blob_sha(content)}
+    def reserve(state):
+        if stopped() or packet(state)!=report:raise ProtocolError("diagnostic changed before delivery")
+        rows=state.setdefault(FIXED_DIAGNOSTIC_DELIVERY,{})
+        if not isinstance(rows,dict) or run_id in rows:raise ProtocolError("diagnostic delivery already recorded; no retry")
+        rows[run_id]=reservation
+    store.change(reserve)
+    def current():
+        state=store.read()
+        return (not stopped() and packet(state)==report and
+            state.get(FIXED_DIAGNOSTIC_DELIVERY,{}).get(run_id)==reservation)
+    owner,repo=FIXED_DIAGNOSTIC_REPOSITORY.split("/")
+    actual={"owner":owner,"repo":repo,"branch":FIXED_DIAGNOSTIC_BRANCH,
+            "path":path,"content":content,"message":"Chappy Hub fixed acceptance diagnostic"}
+    final=dict(reservation,state="NOT_VERIFIED")
+    try:
+        if not current():raise ProtocolError("diagnostic delivery stopped")
+        async with opener(executable,owner,repo,FIXED_DIAGNOSTIC_BRANCH,"main",token,store=store) as (bridge,invoke):
+            if not current():raise ProtocolError("diagnostic delivery stopped")
+            if (bridge.owner,bridge.repo,bridge.branch)!=(owner,repo,FIXED_DIAGNOSTIC_BRANCH):
+                raise ProtocolError("diagnostic destination mismatch")
+            # Reuse the existing write-intent, no-overwrite, and readback guard.
+            # Check scope once more immediately before actual remote dispatch.
+            async def guarded_invoke(name,args):
+                if name=="create_or_update_file" and (args!=actual or not current()):
+                    raise ProtocolError("diagnostic delivery scope changed")
+                if name not in ("read_before","create_or_update_file"):
+                    raise ProtocolError("diagnostic operation not permitted")
+                return await invoke(name,args)
+            call={"type":"function_call","namespace":"github","name":"write_project_file",
+                  "status":"completed","call_id":"fixed_diagnostic",
+                  "arguments":json.dumps({k:actual[k] for k in ("path","content","message")})}
+            out=await bridge.execute(call,guarded_invoke,lambda name,args:name=="WRITE FILE" and args==actual and current())
+            receipt=json.loads(out["output"])
+            if receipt!={"verified":True,"path":path,"blob_sha":reservation["blob_sha"]}:
+                raise ProtocolError("diagnostic delivery readback mismatch")
+            final=dict(reservation,state="VERIFIED")
+    except Exception:
+        # Unknown remote outcome remains visible; neither this helper nor a
+        # restart will replay it. No exception text is included in the receipt.
+        pass
+    def settle(state):
+        rows=state.get(FIXED_DIAGNOSTIC_DELIVERY,{})
+        if rows.get(run_id)!=reservation:raise ProtocolError("diagnostic reservation changed")
+        rows[run_id]=final
+    store.change(settle)
+    return final

@@ -102,7 +102,7 @@ def run_shared_review(runtime,task,participants,*,approve,commit,mode="review",r
     runtime.run(task,execute,save,objective=lambda:len(records)==limit)
 
 
-def stage_tools(runtime,workspace,permissions,write_base):
+def stage_tools(runtime,workspace,permissions,write_base,*,registered=False):
     """Derive capabilities from the engine's stage, not from model text."""
     from app.foundation_projects import LocalTools
     from app.siwc_protocol import ProtocolError
@@ -111,7 +111,7 @@ def stage_tools(runtime,workspace,permissions,write_base):
         raise ProtocolError("共同開発の工程が不正です")
     writable=index==1
     local=LocalTools(workspace,{"send_files":bool(permissions.get("send_files")),
-                               "write":writable and bool(permissions.get("write"))}) if workspace else None
+                               "write":writable and bool(permissions.get("write"))},registered=registered) if workspace else None
     return local,write_base if writable else None
 
 
@@ -286,7 +286,15 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
         prior=[x for x in records if x["job"]==job["id"]]
         task=job["task"]+"\n完了条件: "+job["objective_path"]+" / "+(json.dumps(job["objective"],ensure_ascii=False) if v2 else "生バイトSHA256 "+job["objective_sha256"])
         if v2:
-            task+="\n許可された入力ファイル："+json.dumps([x["path"] for x in job["read_files"]]+[x["objective_path"] for x in results],ensure_ascii=False)+"。実装担当は指定成果ファイルだけを変更。構文・内容・実行の判定はホスト側が行います。"
+            inputs=[x["path"] for x in job["read_files"]]+[x["objective_path"] for x in results if x.get("status")=="PASS"]
+            task+="\n許可された入力ファイル："+json.dumps(inputs,ensure_ascii=False)+"。実装担当は指定成果ファイルだけを変更。構文・内容・実行の判定はホスト側が行います。"
+            if stage==0:
+                task+=("\n設計工程では指定入力のみ読取可。指定入力にないファイルの存在確認・読取、および全書込は禁止。" if inputs else
+                       "\n設計工程には読取可能な入力ファイルがありません。ツールは使用せず、課題文だけから設計を回答してください。成果ファイルの読取・書込は許可されていません。")
+            elif stage==1:
+                task+="\n実装工程は許可入力を読み、指定成果ファイルを一度だけ書き込んでください。新規成果の書込前読取は禁止。書込の読戻しと完了判定はHubが行います。"
+            else:
+                task+="\nレビュー工程は許可入力と今回の書込済み成果だけを読取可能。実際に成果ファイルを読み、変更やコード実行をせずレビューしてください。"
         role,prompt=collaboration_prompt(task,prior,agent,stage,3,"development",{})
         if len(prompt)>30000:raise ProtocolError("ジョブのコンテキスト上限です")
         r.check()
@@ -467,8 +475,39 @@ class DevelopmentBatchTools:
         self.names={"local_read"}|({"local_write"} if stage==1 else set())
         self.reads={x["path"]:x["sha256"] for x in job["read_files"]}
         self.reads.update({x["objective_path"]:x["measured_sha256"] for x in results if x.get("status")=="PASS"})
+        # A text-only design with no granted input must not advertise a read
+        # tool that would reject every possible call. Keep runtime checks intact.
+        if stage==0 and not self.reads:self.names.discard("local_read")
     def definition(self):
         d=self.local.definition();d["tools"]=[x for x in d["tools"] if x["name"] in self.names];return d
+    def read_digest(self,path):
+        expected=self.reads.get(path)
+        if path==self.job["objective_path"] and self.stage in (1,2):
+            writes=[x for x in self.events if x.get("job")==self.job["id"] and x.get("tool")=="local_write"]
+            if writes:expected=writes[-1]["sha256"]
+        return expected
+    def validate_review_reads(self,calls):
+        """Preflight the complete group before any local read. execute rechecks each."""
+        from app.siwc_protocol import ProtocolError
+        if self.stage!=2 or not 2<=len(calls)<=3:raise ProtocolError("v2 review group refused")
+        def unique(pairs):
+            d=dict(pairs)
+            if len(d)!=len(pairs):raise ValueError()
+            return d
+        paths=set();w=self.local.workspace
+        with w.lock:
+            for call in calls:
+                self.check()
+                if call.get("namespace")!="local" or call.get("name")!="local_read" or call.get("status")!="completed":
+                    raise ProtocolError("v2 review group refused")
+                try:args=json.loads(call.get("arguments",""),object_pairs_hook=unique)
+                except (ValueError,TypeError):raise ProtocolError("v2 review group refused") from None
+                if type(args) is not dict or set(args)!={"path"} or type(args["path"]) is not str:
+                    raise ProtocolError("v2 review group refused")
+                path=args["path"];expected=self.read_digest(path)
+                if path in paths or not expected or batch_file_digest(w,path)!=expected:
+                    raise ProtocolError("v2 review group refused")
+                paths.add(path)
     def execute(self,call,approve):
         import hashlib
         from app.siwc_protocol import ProtocolError
@@ -485,10 +524,7 @@ class DevelopmentBatchTools:
         path=args["path"];target=self.job["objective_path"]
         with w.lock:
             if name=="local_read":
-                expected=self.reads.get(path)
-                if path==target and self.stage in (1,2):
-                    writes=[x for x in self.events if x.get("job")==self.job["id"] and x.get("tool")=="local_write"]
-                    if writes:expected=writes[-1]["sha256"]
+                expected=self.read_digest(path)
                 if set(args)!={"path"} or not expected or batch_file_digest(w,path)!=expected:
                     raise ProtocolError("v2未承認・変更済みファイルの読み取り")
                 def allowed(action,detail):
@@ -619,6 +655,51 @@ def validate_development_acceptance(snapshot):
         raise ProtocolError("固定受入試験の範囲が異なります")
     return plan
 
+# Public maintenance task, separate from the artificial acceptance fixtures.
+MANIFEST_AUDIT_TARGET={"repository":"mibesamiti-png/Chappy-Hub",
+    "branch":"chappy-work/project-manifest-audit-20261206",
+    "commit":"431a072540754a7867e157dbde259bc72e511388",
+    "path":"chappy-jobs-project-audit.json","blob_sha":"63e7b02e08d6c02002d6ec55302e132e6b4ffa1e"}
+
+def validate_manifest_audit_target(snapshot):
+    from app.siwc_protocol import ProtocolError
+    if any(snapshot.get(k)!=v for k,v in MANIFEST_AUDIT_TARGET.items()):
+        raise ProtocolError("公開保守指示の固定コミット・blobが一致しません")
+    plan=validate_batch_plan(json.dumps(snapshot["plan"],ensure_ascii=False))
+    if plan["schema"]!="chappy-jobs-v2" or plan["id"]!="hub-manifest-audit-20261206" or len(plan["jobs"])!=1:
+        raise ProtocolError("公開保守指示の形式が異なります")
+    j=plan["jobs"][0]
+    if j["id"]!="audit" or j["objective_path"]!="audit_candidate_manifest.py" or j["before_sha256"] is not None or j["read_files"] or j["objective"]!={"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"}:
+        raise ProtocolError("公開保守指示の範囲が異なります")
+    return plan
+
+def create_manifest_audit_project(store,parent):
+    """Only a dedicated empty child; called after explicit preparation approval."""
+    from tempfile import mkdtemp
+    from pathlib import Path
+    from app.foundation_projects import register_project,validate_root
+    from app.siwc_protocol import ProtocolError
+    parent=validate_root(parent)
+    with store.lock:
+        state=store.read()
+        matches=[(pid,p) for pid,p in state.get("projects",{}).items() if p.get("prepared_public_job")==MANIFEST_AUDIT_TARGET["commit"]]
+        if matches:
+            if len(matches)!=1:raise ProtocolError("専用プロジェクトの重複")
+            pid,p=matches[0]
+            root=validate_root(p["root"])
+            if (root.parent!=parent or not root.name.startswith("chappy-manifest-audit-") or
+                p.get("permissions")!={"send_files":True,"write":True} or p.get("acceptance_fixture") or
+                any(root.iterdir()) or any(r.get("project")==pid for r in state.get("runs",{}).values())):
+                raise ProtocolError("既存の保守作業・実行記録を確認してください。再作成しません")
+            return pid
+        root=Path(mkdtemp(prefix="chappy-manifest-audit-",dir=parent))
+        try:pid=register_project(store,root,"Hub公開配信の差分検査")
+        except Exception:
+            root.rmdir();raise
+        store.change(lambda s:s["projects"][pid].update(permissions={"send_files":True,"write":True},
+            prepared_public_job=MANIFEST_AUDIT_TARGET["commit"]))
+        return pid
+
 def create_development_acceptance_project(store,parent):
     from tempfile import mkdtemp
     from pathlib import Path
@@ -683,7 +764,7 @@ def development_usage_evidence(run,ledger_rows,*,jobs=2):
     ids=run.get("development_request_ids",[])
     models=run.get("batch_models",[])
     missing={"state":"NOT_VERIFIED","requests_matched":0,"provider_requests":{}}
-    if type(jobs)is not int or jobs not in (1,2):return missing
+    if type(jobs)is not int or not 1<=jobs<=5:return missing
     if type(ids)is not list or not ids or len(ids)>12*jobs or len(ids)!=run.get("requests") or len(models)!=2 or run.get("usage_missing")!=0:
         return missing
     if any(not isinstance(x,str) or not re.fullmatch(r"[0-9a-f]{32}",x) for x in ids) or len(set(ids))!=len(ids):
@@ -703,6 +784,45 @@ def development_usage_evidence(run,ledger_rows,*,jobs=2):
     if counts["GPT"]<2*jobs or counts["DeepSeek"]<jobs or tokens!=[run.get("input_tokens"),run.get("output_tokens")]:return missing
     return {"state":"LOCAL_LEDGER_MATCHED","requests_matched":len(ids),"provider_requests":dict(counts),
             "input_tokens":tokens[0],"output_tokens":tokens[1]}
+
+
+def project_batch_evidence(run,ledger_rows):
+    """Local historical v2 result, not a fixed acceptance or current file attestation."""
+    from app.siwc_protocol import ProtocolError
+    result={"schema":"chappy-project-batch-evidence-v1","state":"NOT_VERIFIED",
+            "jobs_total":0,"jobs_measured":0,"jobs_reviewed":0,
+            "ledger_state":"NOT_VERIFIED","requests_matched":0}
+    try:
+        if run.get("provider")!="Batch" or run.get("batch_limited_auto") is not True:return result
+        plan=validate_batch_plan(json.dumps(run["batch_plan"],ensure_ascii=False))
+        if plan["schema"]!="chappy-jobs-v2" or run["batch_snapshot"]["plan"]!=plan:return result
+        jobs=plan["jobs"];result["jobs_total"]=len(jobs)
+        rows=run.get("batch_results",[]);records=run.get("batch_records",[]);ops=run.get("batch_operations",[])
+        if not all(isinstance(x,list) for x in (rows,records,ops)) or len(rows)>len(jobs):return result
+        import re
+        for job,row in zip(jobs,rows):
+            digest=row.get("measured_sha256")
+            evidence=row.get("evidence",{})
+            if (row.get("id")!=job["id"] or row.get("objective_path")!=job["objective_path"] or
+                row.get("status")!="PASS" or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest) or
+                evidence.get("sha256")!=digest or evidence.get("kind")!=job["objective"]["kind"] or
+                evidence.get("passed") is not True or evidence.get("observed_write") is not True):continue
+            writes=[o for o in ops if o.get("job")==job["id"] and o.get("tool")=="local_write"]
+            if len(writes)!=1 or writes[0].get("stage")!=1 or writes[0].get("path")!=job["objective_path"] or writes[0].get("sha256")!=digest:continue
+            if job["objective"]["kind"]=="python_stdout" and (evidence.get("code_executed") is not True or evidence.get("exit_code")!=0 or evidence.get("reason")!="exit"):continue
+            result["jobs_measured"]+=1
+            if any(o.get("job")==job["id"] and o.get("stage")==2 and o.get("tool")=="local_read" and o.get("path")==job["objective_path"] for o in ops):
+                result["jobs_reviewed"]+=1
+        ledger=development_usage_evidence(run,ledger_rows,jobs=len(jobs))
+        result.update(ledger_state=ledger["state"],requests_matched=ledger["requests_matched"])
+        expected=[(j["id"],stage,provider) for j in jobs for stage,provider in enumerate(("GPT","DeepSeek","GPT"))]
+        stages=[(r.get("job"),r.get("stage"),r.get("participant")) for r in records]
+        if (run.get("state")=="completed" and run.get("turns")==len(expected) and stages==expected and
+            result["jobs_measured"]==result["jobs_reviewed"]==len(jobs) and
+            run.get("batch_integrity")=={"state":"MATCHED","jobs":len(jobs)} and ledger["state"]=="LOCAL_LEDGER_MATCHED"):
+            result["state"]="LOCAL_PROJECT_EVIDENCE_MATCHED"
+    except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError):pass
+    return result
 
 
 DOCKER_ACCEPTANCE_TARGET=dict(DEVELOPMENT_ACCEPTANCE_TARGET,path="chappy-jobs-docker.json",
@@ -746,3 +866,62 @@ def docker_acceptance_receipt(snapshot,result,runtime,workspace,events):
         "review_read":review,"stages":len(observed),"requests":runtime.get("requests",0),
         "usage_missing":runtime.get("usage_missing"),"not_tested":["AI自動修正","GitHub書込","無人再起動","科学研究"],
         "note":"固定人工出力のみ。Dockerの完全な安全性や任意Pythonの正しさを証明しない。"}
+
+
+def fixed_acceptance_diagnostic(snapshot,result,runtime):
+    """Allowlist-only diagnostic; no raw text, paths, identifiers or credentials.
+    This is local evidence, not consent for publication or proof of acceptance.
+    """
+    from app.siwc_protocol import ProtocolError
+    unavailable={"schema":"chappy-fixed-diagnostic-v1","state":"UNAVAILABLE","external_delivery":"NOT_REQUESTED"}
+    if not all(type(x) is dict for x in (snapshot,result,runtime)):return unavailable
+    try:
+        if snapshot.get("blob_sha")==DEVELOPMENT_ACCEPTANCE_TARGET["blob_sha"]:
+            plan=validate_development_acceptance(snapshot);target=DEVELOPMENT_ACCEPTANCE_TARGET;route="fixed_development"
+        else:
+            plan=validate_docker_acceptance(snapshot);target=DOCKER_ACCEPTANCE_TARGET;route="fixed_docker"
+    except (ProtocolError,ValueError,KeyError,TypeError,AttributeError):return unavailable
+    if (runtime.get("batch_snapshot")!=snapshot or runtime.get("provider")!="Batch" or
+        runtime.get("state")!=result.get("state") or result.get("report_status")!="NOT_REQUESTED"):
+        return unavailable
+    def number(value,maximum):
+        return value if type(value) is int and 0<=value<=maximum else None
+    def allowed(value,options):
+        return next((x for x in options if value==x),None) if type(value) is str else None
+    state=allowed(result.get("state"),("completed","stopped","needs_review","budget_reached"))
+    if state is None:return unavailable
+    jobs=tuple(j["id"] for j in plan["jobs"])
+    stage=number(runtime.get("batch_stage"),2)
+    job=allowed(runtime.get("batch_job"),jobs)
+    error=result.get("error")
+    errors={"v2未承認・変更済みファイルの読み取り":"READ_SCOPE_OR_DIGEST",
+            "v2承認範囲外の操作":"TOOL_SCOPE",
+            "unexpected or repeated tool call":"UNEXPECTED_TOOL_CALL",
+            "tool budget exhausted":"TOOL_BUDGET_EXHAUSTED",
+            "tool budget exhausted or multiple calls refused":"TOOL_GROUP_OR_BUDGET_LEGACY",
+            "multiple calls refused outside fixed read-only review":"TOOL_GROUP_REFUSED",
+            "v2 review group refused":"REVIEW_GROUP_REFUSED",
+            "stopped before tool execution":"STOP_BEFORE_TOOL",
+            "v2書込範囲・編集前状態・回数が不正です":"WRITE_SCOPE_OR_DIGEST",
+            "プロジェクトの承認範囲が変更されました":"PROJECT_SCOPE_CHANGED",
+            "ジョブ処理エラー":"LOCAL_PROCESSING"}
+    code=errors.get(error,"OTHER_ERROR") if type(error) is str and error else (
+        "NO_REPORTED_ERROR" if state in ("completed","stopped") else "UNCLASSIFIED_STOP")
+    receipt=result.get("acceptance")
+    if type(receipt) is not dict:receipt={}
+    ledger=receipt.get("ledger")
+    if type(ledger) is not dict:ledger={}
+    return {"schema":"chappy-fixed-diagnostic-v1","state":state,"route":route,
+            "source_commit":target["commit"],"source_blob":target["blob_sha"],
+            "last_job":job,"last_role":("design","implementation","review")[stage] if stage is not None and job else None,
+            "completed_stages":number(runtime.get("turns"),3*len(jobs)),"total_stages":3*len(jobs),
+            "requests":number(runtime.get("requests"),12*len(jobs)),
+            "tools":number(runtime.get("tools"),10*len(jobs)),
+            "usage_missing":number(runtime.get("usage_missing"),12*len(jobs)),
+            "measured_jobs":number(result.get("completed"),len(jobs)),
+            "error_code":code,
+            "receipt_status":allowed(receipt.get("status"),("PASS_LIMITED","NOT_VERIFIED")) or "NOT_VERIFIED",
+            "ledger_state":allowed(ledger.get("state"),("LOCAL_LEDGER_MATCHED","NOT_VERIFIED")) or "NOT_VERIFIED",
+            "checkpoint_reload_verified":receipt.get("checkpoint_reload_verified") is True,
+            "external_delivery":"NOT_REQUESTED"}
+

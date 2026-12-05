@@ -124,10 +124,16 @@ class FoundationApp(BaseApp):
         except queue.Empty:pass
         self.root.after(100,self.poll)
 
+    def fit_dialog(self,window,width,height):
+        # Leave space for taskbar and decorations; expanding panes must yield to controls.
+        width=min(width,max(320,window.winfo_screenwidth()-64))
+        height=min(height,max(240,window.winfo_screenheight()-110))
+        window.geometry(f"{width}x{height}+24+24")
+
     def approve_dialog(self,name,args):
         # All local file reads explicitly authorize sending that result to the selected AI.
         previous=self.root.grab_current()
-        d=tk.Toplevel(self.root);d.title('操作の承認：'+name);d.geometry('900x680');d.transient(previous or self.root);d.grab_set()
+        d=tk.Toplevel(self.root);d.title('操作の承認：'+name);self.fit_dialog(d,900,680);d.transient(previous or self.root);d.grab_set()
         ttk.Label(d,text=name,font=('TkDefaultFont',12,'bold')).pack(anchor='w',padx=10,pady=(8,2))
         ttk.Label(d,text='送信・対象・変更内容を確認してください。読み取り結果は選択したAIへ送信されます。').pack(anchor='w',padx=10)
         tabs=ttk.Notebook(d);tabs.pack(fill='both',expand=True,padx=8,pady=6)
@@ -141,7 +147,7 @@ class FoundationApp(BaseApp):
         def accept():result[0]=True;d.destroy()
         def copy_raw():
             self.root.clipboard_clear();self.root.clipboard_append(raw)
-        bar=ttk.Frame(d);bar.pack(fill='x',pady=8)
+        bar=ttk.Frame(d);bar.pack(fill='x',pady=8,before=tabs)
         ttk.Button(bar,text='生JSONをコピー',command=copy_raw).pack(side='left',padx=8)
         ttk.Button(bar,text='拒否',command=d.destroy).pack(side='right',padx=8)
         ttk.Button(bar,text='この操作を承認',command=accept).pack(side='right')
@@ -277,7 +283,7 @@ class FoundationApp(BaseApp):
         if pid and not project:raise ProtocolError('プロジェクトが見つかりません')
         local=None;root=None
         if project:
-            root=project['root'];local=LocalTools(Workspace(root,self.store,pid),project['permissions'])
+            root=project['root'];local=LocalTools(Workspace(root,self.store,pid),project['permissions'],registered=True)
         github=None;write_base=None
         if self.enabled.get():
             parts=self.repo.get().strip().split('/');files=list((ROOT/'.github-mcp-probe').rglob('github-mcp-server.exe'))
@@ -307,9 +313,12 @@ class FoundationApp(BaseApp):
         def execute(current,r):
             context=book.context(cid)
             if project and project.get('instructions'):context=[{'role':'developer','content':project['instructions']}]+context
+            def before_request():
+                if local:local.assert_current()
+                r.before_request()
             return asyncio.run(live_turn(self.vault,context,current,model,catalog,github,approve,control.stop.is_set,write_base,
-                local_tools=local,before_request=r.before_request,on_response=r.on_response,
-                on_delta=lambda delta:self.events.put(('delta',(cid,delta))),on_tool=r.on_tool))
+                local_tools=local,before_request=before_request,on_response=r.on_response,
+                on_delta=lambda delta:self.events.put(('delta',(cid,delta))),on_tool=r.on_tool,write_store=self.store))
         def commit(current,answer):book.commit(cid,current,answer);self.events.put(('history',cid))
         objective=None
         if b.objective_path:

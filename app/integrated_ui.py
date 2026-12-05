@@ -171,6 +171,12 @@ class IntegratedApp(FoundationApp):
         self.acceptance_ds=ttk.Combobox(selectors,values=MODELS,state="readonly",width=22);self.acceptance_ds.pack(side="left");self.acceptance_ds.current(0)
         ttk.Label(selectors,text="初期値は一覧の先頭。実行前に再確認・承認。").pack(side="left",padx=6)
         self.acceptance_catalog=()
+        self.diagnostic_token=None
+        self.diagnostic_enabled=tk.BooleanVar(value=False)
+        reportbar=ttk.Frame(setup);reportbar.pack(fill="x")
+        ttk.Checkbutton(reportbar,text="固定受入の共有用報告をGitHubへ自動送信（公開・任意）",variable=self.diagnostic_enabled).pack(side="left")
+        self.diagnostic_key_button=ttk.Button(reportbar,text="報告専用トークン設定",command=lambda:self.safe(self.configure_diagnostic_token))
+        self.diagnostic_key_button.pack(side="left",padx=4)
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
@@ -204,6 +210,30 @@ class IntegratedApp(FoundationApp):
             +" / 対象"+("一致" if repo_ok else "不一致")
             +"　（キー入力は通信成功を保証しません）")
         if self.acceptance_setup_label.get()!=text:self.acceptance_setup_label.set(text)
+
+    def configure_diagnostic_token(self):
+        if not self.update_idle():raise ProtocolError("全タスク終了後に報告設定を変更してください")
+        from app.github_project_write_tools import FIXED_DIAGNOSTIC_REPOSITORY,FIXED_DIAGNOSTIC_BRANCH
+        from tkinter import simpledialog
+        value=simpledialog.askstring("報告専用トークン",
+            "公開先："+FIXED_DIAGNOSTIC_REPOSITORY+" / "+FIXED_DIAGNOSTIC_BRANCH+
+            "\n対象リポジトリ限定・Contents書込のトークン。AIに渡しません。この起動中のみ保持。空欄で解除。",
+            parent=self.root,show="*")
+        if value is None:return
+        if not self.update_idle():raise ProtocolError("設定中に実行状態が変化しました")
+        value=value.strip()
+        if value and not valid_github_token(value):raise ProtocolError("報告トークンの形式が不正です")
+        self.diagnostic_token=value or None
+        self.diagnostic_enabled.set(False)
+        self.diagnostic_key_button.configure(text="報告専用トークン設定（入力済）" if value else "報告専用トークン設定")
+
+    def fixed_diagnostic_config(self):
+        if not self.diagnostic_enabled.get():return None
+        if not valid_github_token(self.diagnostic_token) or self.diagnostic_token==self.token:
+            raise ProtocolError("通常の読取トークンとは別の報告専用トークンを設定してください")
+        files=list((ROOT/".github-mcp-probe").rglob("github-mcp-server.exe"))
+        if len(files)!=1:raise ProtocolError("報告には公式GitHub MCP実行ファイルが必要です。報告をOFFにすれば通常受入は可能です")
+        return (self.diagnostic_token,str(files[0].resolve()))
 
     def acceptance_models(self):
         from app.siwc_protocol import ProtocolError
@@ -1301,7 +1331,7 @@ class IntegratedApp(FoundationApp):
             if missing:raise ProtocolError("不足している設定：\n"+"\n".join(missing)+"\n入力済みでも実通信の成功を保証するものではありません。")
             models=tuple((m.get("slug"),m.get("display_name")) for m in self.catalog)
             # Credentials are held only in this call; never include them in the dialog or a report.
-            return (repo,self.token,models,self.deepseek_key,self.acceptance_models() if automatic else None,saved_docker())
+            return (repo,self.token,models,self.deepseek_key,self.fixed_diagnostic_config(),self.acceptance_models() if automatic else None,saved_docker())
 
         initial=preparation_state()
         def recheck():
@@ -1319,6 +1349,7 @@ class IntegratedApp(FoundationApp):
             self.acceptance_preparing=True
             approved=self.approve_dialog("固定人工連続開発の準備",{"target":target,"parent":parent,
                 "models":list(initial[-2]) if automatic else None,
+                "diagnostic_requested":initial[-3] is not None,
                 "saved_isolation":dict(zip(("docker","image"),initial[-1])) if automatic_docker else None,
                 "note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行・Docker検証は次の一括承認まで行わない。"})
         finally:self.acceptance_preparing=False
@@ -1416,12 +1447,14 @@ class IntegratedApp(FoundationApp):
         summaryview=pane("今回の受入集約",("TkDefaultFont",11)) if acceptance else None
         diagnosticview=pane("共有用デバッグ報告",("Consolas",10)) if acceptance else None
         diagnostic_ready=[False]
+        delivery_label=tk.StringVar(value="外部送信：未要求")
         if diagnosticview is not None:
             def copy_diagnostic():
                 if not diagnostic_ready[0]:return
                 self.root.clipboard_clear();self.root.clipboard_append(diagnosticview.get("1.0","end-1c"))
             diagnostic_copy=ttk.Button(diagnosticview.master,text="共有用報告をコピー",command=copy_diagnostic,state="disabled")
             diagnostic_copy.pack(side="bottom")
+            ttk.Label(diagnosticview.master,textvariable=delivery_label).pack(side="bottom")
             ttk.Label(diagnosticview.master,text="機密情報・会話本文・PCのパスを含めない固定項目。外部送信なし。").pack(side="bottom")
         if summaryview is not None:
             def copy_acceptance_summary():
@@ -1491,6 +1524,9 @@ class IntegratedApp(FoundationApp):
             if not diagnostic_ready[0]:report={"schema":"chappy-fixed-diagnostic-v1","state":"UNAVAILABLE","external_delivery":"NOT_REQUESTED"}
             fill(diagnosticview,json.dumps(report,ensure_ascii=False,indent=2))
             diagnostic_copy.configure(state="normal" if diagnostic_ready[0] else "disabled")
+            from app.github_project_write_tools import FIXED_DIAGNOSTIC_DELIVERY
+            saved=self.store.read().get(FIXED_DIAGNOSTIC_DELIVERY,{}).get(result.get("run_id"),{})
+            delivery_label.set("外部送信："+{"VERIFIED":"読戻し照合済み","NOT_VERIFIED":"未確認・再送禁止","IN_FLIGHT":"結果不明・再送禁止"}.get(saved.get("state"),"未送信"))
         def show_acceptance_summary(result):
             if summaryview is None:return
             from app.foundation_interfaces import local_acceptance_summary
@@ -1633,7 +1669,7 @@ class IntegratedApp(FoundationApp):
             if not preapproved and not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name,"project":allowed[pid]["root"]}):return
             if summaryview is not None:fill(summaryview,"")
             if diagnosticview is not None:
-                fill(diagnosticview,"");diagnostic_ready[0]=False;diagnostic_copy.configure(state="disabled")
+                fill(diagnosticview,"");diagnostic_ready[0]=False;diagnostic_copy.configure(state="disabled");delivery_label.set("外部送信：未要求")
             d.grab_set();loaded.clear();loaded_project[0]=None;control.stop.clear();active.set();status.set("固定コミット取得中")
             running_models.set("実行モデル：未承認")
             advice.set("");counts.set("完了工程：0 / 未確定　｜　API要求：0");progress.configure(maximum=1,value=0)
@@ -1691,6 +1727,7 @@ class IntegratedApp(FoundationApp):
             if v2 and any(j["objective"]["kind"]=="python_stdout" for j in plan["jobs"][start_index:]):
                 runner=IsolatedPython(docker.get(),image.get())
             report_config=None
+            fixed_report_config=self.fixed_diagnostic_config() if acceptance and not resume_id else None
             if publish.get():
                 if not self.write_enabled.get():raise ProtocolError("GitHub報告には書込み権限を有効にしてください")
                 files=list((ROOT/".github-mcp-probe").rglob("github-mcp-server.exe"))
@@ -1718,6 +1755,7 @@ class IntegratedApp(FoundationApp):
                 "models":[gm_id,dm_id],"max_requests":budget.requests,"max_seconds":budget.seconds,
                 "max_turns":budget.turns,"max_tools":budget.tools,"reported_token_stop_threshold":budget.tokens,
                 "already_used":already_used,"report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
+                "fixed_diagnostic_delivery":({"repository":"mibesamiti-png/Chappy-Hub","branch":"chappy-work/fixed-acceptance-diagnostics","path_prefix":"chappy-reports/fixed-diagnostics/","max_new_files":1,"public":True,"note":"終了後（異常停止を含む）固定項目のみ。利用者停止時は送信しない。再送・上書きなし。"} if fixed_report_config else None),
                 "isolation":{"docker":runner.docker,"image":runner.image} if runner else None,"note":(
                     "v2：指定入力SHA・編集前SHA固定、成果ファイル1件/ジョブの新規作成または変更、固定モデルへの送信、指定された独立測定（Python実行判定は検証済みDocker内のみ）をこの実行限り一括承認。"
                     if v2 else "この実行限り、固定GPT・DeepSeekモデルへの課題・許可済み成果データ送信を一括承認。指定パスへのハッシュ一致の新規書込のみ。範囲外は停止。GitHub報告は別途承認。"
@@ -1726,6 +1764,8 @@ class IntegratedApp(FoundationApp):
             finally:confirming[0]=False
             if not accepted or control.stop.is_set() or boundary.is_set() or not d.winfo_exists():return
             fresh=self.store.read()
+            if acceptance and not resume_id and self.fixed_diagnostic_config()!=fixed_report_config:
+                raise ProtocolError("報告設定が承認中に変化しました")
             check_auto_docker(fresh)
             if (active.is_set() or self.scheduler.jobs or self.scheduler.updating or self.busy or
                 self.lab_open or self.ctl_active.is_set() or not connection_current() or
@@ -1767,7 +1807,7 @@ class IntegratedApp(FoundationApp):
             running_models.set("承認済み実行モデル：GPT "+gm_id+" / DeepSeek "+dm_id)
             status.set("実行準備完了：承認済み範囲で開始");tabs.select(1)
             budget=runtime.budget
-            runtime.github_write=bool(report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited,
+            runtime.github_write=bool(report_config or fixed_report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited,
                 batch_root=project["root"],batch_models=[gm_id,dm_id]);runtime.save()
             if acceptance:
                 try:runtime.data["development_acceptance_revision"]=int((ROOT/integrated_update.VERSION).read_text().strip())
@@ -1918,7 +1958,18 @@ class IntegratedApp(FoundationApp):
                     runtime.data["docker_acceptance" if docker_test else "development_acceptance"]=result["acceptance"]
                     from app.ai_collaboration import fixed_acceptance_diagnostic
                     runtime.data["fixed_acceptance_diagnostic"]=fixed_acceptance_diagnostic(snap,result,runtime.data)
-                runtime.data["batch_summary"]=result;runtime.save();messages.append(("done",result))
+                runtime.data["batch_summary"]=result;runtime.save()
+                if fixed_report_config and not control.stop.is_set() and not boundary.is_set():
+                    from app.github_project_write_tools import publish_fixed_acceptance_diagnostic
+                    messages.append(("progress","共有用報告を送信・照合中（AI実行終了）"))
+                    try:
+                        report_token,report_exe=fixed_report_config
+                        asyncio.run(publish_fixed_acceptance_diagnostic(self.store,runtime.id,report_token,report_exe,
+                            approved=True,stopped=lambda:control.stop.is_set() or boundary.is_set()))
+                    except Exception:
+                        # Never change measured acceptance, send again, or show secret exception text.
+                        messages.append(("progress","共有用報告は未確認・再送なし"))
+                messages.append(("done",result))
             try:self.scheduler.submit(runtime,work,project["root"])
             except Exception:active.clear();raise
         def close():

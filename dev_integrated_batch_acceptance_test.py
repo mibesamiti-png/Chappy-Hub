@@ -212,6 +212,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             pid=create_development_acceptance_project(app.store,root.parent)
         with patch("app.github_project_write_tools.fetch_development_acceptance_plan",return_value=snap) as fetch:
             if automatic_case:
+                app.fixed_diagnostic_config=lambda:("fixture-report-token","fixture-mcp")
                 before_projects=app.store.read().get("projects",{})
                 preparation=[]
                 def prepare(name,args):
@@ -219,6 +220,8 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                     assert name=="固定人工連続開発の準備"
                     assert args["target"]==DEVELOPMENT_ACCEPTANCE_TARGET
                     assert args["models"]==list(app.acceptance_models())
+                    assert args["diagnostic_requested"] is True
+                    assert "fixture-report-token" not in json.dumps(args)
                     assert Path(args["parent"])==target.path.parent
                     return True
                 with patch("tkinter.filedialog.askdirectory",side_effect=AssertionError("automatic folder picker")), \
@@ -344,8 +347,21 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                 assert args["already_used"]==dict(turns=0,requests=0,seconds=0,tools=0,
                     input_tokens=0,output_tokens=0,usage_missing=0)
                 assert "料金上限ではありません" in args["note"]
+                assert bool(args["fixed_diagnostic_delivery"])==automatic_case
+                assert "fixture-report-token" not in json.dumps(args)
+                if automatic_case:assert args["fixed_diagnostic_delivery"]["max_new_files"]==1
                 return True
-            with patch.object(app,"approve_dialog",side_effect=one_approval), \
+            sent=[]
+            async def delivery(store,rid,token,exe,*,approved,stopped):
+                assert automatic_case and approved is True and not stopped()
+                assert (token,exe)==("fixture-report-token","fixture-mcp")
+                run=store.read()["runs"][rid]
+                assert run["batch_summary"]["state"]=="completed" and run["fixed_acceptance_diagnostic"]["completed_stages"]==6
+                from app.github_project_write_tools import FIXED_DIAGNOSTIC_DELIVERY
+                store.change(lambda s:s.setdefault(FIXED_DIAGNOSTIC_DELIVERY,{}).update({rid:{"state":"VERIFIED"}}))
+                sent.append(rid)
+            with patch("app.github_project_write_tools.publish_fixed_acceptance_diagnostic",side_effect=delivery), \
+                    patch.object(app,"approve_dialog",side_effect=one_approval), \
                     patch("app.siwc_desktop_core.ensure_session",return_value=object()), \
                     patch("app.siwc_desktop_core.infer_once",side_effect=gpt), \
                     patch.object(DeepSeekClient,"_call_network",ds):
@@ -368,6 +384,8 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                     time.sleep(.02)
                 else:raise AssertionError("batch did not finish")
             assert approvals==["固定ジョブ列の実行"],approvals
+            assert len(sent)==(1 if automatic_case else 0),sent
+            print("H12_DIAGNOSTIC_DELIVERY_GUI PASS",phase,flush=True)
             if automatic_case:
                 fetch.assert_called_once_with("fixture-token")
                 print("H12_AUTOMATIC_ACCEPTANCE PASS no folder picker or manual start one execution consent",flush=True)
@@ -521,4 +539,5 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                     self.assertIn("H12_VISIBLE_PROGRESS PASS automatic",run.stdout)
                     self.assertIn("H12_ACCEPTANCE_SETUP PASS automatic",run.stdout)
                     self.assertIn("H12_SAFE_DIAGNOSTIC PASS automatic",run.stdout)
+                    self.assertIn("H12_DIAGNOSTIC_DELIVERY_GUI PASS automatic",run.stdout)
                 print(run.stdout.strip())

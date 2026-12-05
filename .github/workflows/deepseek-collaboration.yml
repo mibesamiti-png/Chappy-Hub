@@ -2,6 +2,8 @@ name: DeepSeek collaboration candidate
 on:
   push:
     branches: ['chappy-work/deepseek-collaboration-20261129']
+  pull_request:
+    branches: ['chappy-work/deepseek-collaboration-20261129']
 permissions:
   contents: read
 jobs:
@@ -19,6 +21,26 @@ jobs:
       - run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
       - name: Integrated fixed validation (same scope as local runner)
         run: python local_validation.py
+      - name: Install Windows DPAPI test dependency
+        if: runner.os == 'Windows'
+        run: python -m pip install pywin32
+      - name: Required Windows sandbox modal freshness
+        if: runner.os == 'Windows'
+        env:
+          CHAPPY_H06_WINDOWS: '1'
+        run: python -m unittest -v dev_deepseek_test.SandboxApprovalGuiTests.test_windows_sandbox_approval_freshness
+      - name: Windows local Linux Docker capability (read-only)
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $docker = Get-Command docker.exe -ErrorAction SilentlyContinue
+          if (-not $docker) { Write-Host "H06_WINDOWS_DOCKER NOT_VERIFIED CLI unavailable"; exit 0 }
+          $engine = & $docker.Source --host 'npipe:////./pipe/docker_engine' info --format '{{.OSType}}' 2>$null
+          if ($LASTEXITCODE -ne 0 -or $engine -ne 'linux') { Write-Host "H06_WINDOWS_DOCKER NOT_VERIFIED Linux engine unavailable"; exit 0 }
+          $image = & $docker.Source --host 'npipe:////./pipe/docker_engine' image inspect --format '{{.Id}}' python:3.13-slim 2>$null
+          if ($LASTEXITCODE -ne 0 -or $image -notmatch '^sha256:[0-9a-f]{64}$') { Write-Host "H06_WINDOWS_DOCKER NOT_VERIFIED local fixture image unavailable"; exit 0 }
+          Write-Host "H06_WINDOWS_DOCKER AVAILABLE local engine and image; provenance not established, no execution"
       - name: Linux Docker isolation fixture
         if: runner.os == 'Linux'
         timeout-minutes: 5

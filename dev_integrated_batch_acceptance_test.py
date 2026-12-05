@@ -28,7 +28,8 @@ class IntegratedBatchAcceptance(unittest.TestCase):
 import sys,os,hashlib
 from pathlib import Path
 root=Path(sys.argv[1]);phase=sys.argv[2]
-batch_phase=phase in ("clean","boundary")
+batch_phase=phase in ("clean","boundary","automatic")
+automatic_case=phase=="automatic"
 boundary_case=phase=="boundary"
 sys.path.insert(0,str(root))
 assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(root.parent)
@@ -161,11 +162,36 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                 assert set(app.store.read()["projects"])==set(before_projects)|{pid}
                 assert not app.store.read().get("runs")
                 print("H05_PREPARATION_RECHECK PASS stale model key busy no orphan project",flush=True)
-        else:
+        elif not automatic_case:
             pid=create_development_acceptance_project(app.store,root.parent)
-        project=app.store.read()["projects"][pid]
-        with patch("app.github_project_write_tools.fetch_development_acceptance_plan",return_value=snap):
-            app.batch_dialog(acceptance=pid)
+        with patch("app.github_project_write_tools.fetch_development_acceptance_plan",return_value=snap) as fetch:
+            if automatic_case:
+                before_projects=app.store.read().get("projects",{})
+                preparation=[]
+                def prepare(name,args):
+                    preparation.append(name)
+                    assert name=="固定人工連続開発の準備"
+                    assert args["target"]==DEVELOPMENT_ACCEPTANCE_TARGET
+                    assert Path(args["parent"])==target.path.parent
+                    return True
+                with patch("tkinter.filedialog.askdirectory",side_effect=AssertionError("automatic folder picker")), \
+                        patch.object(app,"approve_dialog",return_value=False):
+                    app.prepare_development_acceptance(automatic=True)
+                assert app.store.read().get("projects",{})==before_projects
+                fetch.assert_not_called()
+                with patch("tkinter.filedialog.askdirectory",side_effect=AssertionError("automatic folder picker")), \
+                        patch.object(app,"approve_dialog",side_effect=prepare):
+                    app.prepare_development_acceptance(automatic=True)
+                assert preparation==["固定人工連続開発の準備"]
+                pids=set(app.store.read()["projects"])-set(before_projects)
+                assert len(pids)==1
+                pid=pids.pop()
+            else:
+                app.batch_dialog(acceptance=pid)
+            project=app.store.read()["projects"][pid]
+            if automatic_case:
+                assert Path(project["root"]).parent==target.path.parent
+                assert not app.store.read().get("runs")
             view=app.batch_window
             def descendants(w):
                 for child in w.winfo_children():
@@ -174,48 +200,49 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             def button(label):
                 return next(w for w in descendants(view) if isinstance(w,ttk.Button) and w.cget("text")==label)
             start=button("承認して連続実行");stop=button("停止")
-            deadline=time.monotonic()+4
-            while start.instate(("disabled",)) and time.monotonic()<deadline:
-                ui.update();time.sleep(.02)
-            assert not start.instate(("disabled",))
-            def cancel_during_approval(*args):
-                stop.invoke();return True
-            with patch.object(app,"approve_dialog",side_effect=cancel_during_approval):
-                start.invoke()
-            assert not app.scheduler.jobs and not app.store.read().get("runs")
-            def revoke_during_approval(*args):
-                app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=False))
-                return True
-            with patch.object(app,"approve_dialog",side_effect=revoke_during_approval), \
-                    patch("tkinter.messagebox.showerror") as error:
-                start.invoke()
-                assert error.call_count==1
-            assert not app.scheduler.jobs and not app.store.read().get("runs")
-            assert not list(Path(project["root"]).iterdir())
-            app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=True))
-            with patch.object(app,"approve_dialog",return_value=False):start.invoke()
-            assert not app.scheduler.jobs and not app.store.read().get("runs")
-            print("H05_BATCH_MODAL_RECHECK PASS stop revoke refusal no runtime")
-            if phase=="clean":
-                from app.ai_collaboration import validate_development_inputs
-                admission=[False]
-                def admit_for_test(*args):
-                    admission[0]=True
+            if not automatic_case:
+                deadline=time.monotonic()+4
+                while start.instate(("disabled",)) and time.monotonic()<deadline:
+                    ui.update();time.sleep(.02)
+                assert not start.instate(("disabled",))
+                def cancel_during_approval(*args):
+                    stop.invoke();return True
+                with patch.object(app,"approve_dialog",side_effect=cancel_during_approval):
+                    start.invoke()
+                assert not app.scheduler.jobs and not app.store.read().get("runs")
+                def revoke_during_approval(*args):
+                    app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=False))
                     return True
-                def revoke_after_modal_checks(workspace,job):
-                    result=validate_development_inputs(workspace,job)
-                    if admission[0] and job["id"]=="source":
-                        app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=False))
-                    return result
-                with patch.object(app,"approve_dialog",side_effect=admit_for_test), \
-                        patch("app.ai_collaboration.validate_development_inputs",side_effect=revoke_after_modal_checks), \
+                with patch.object(app,"approve_dialog",side_effect=revoke_during_approval), \
                         patch("tkinter.messagebox.showerror") as error:
                     start.invoke()
-                    assert error.call_count==1 and "実行の直前" in str(error.call_args)
+                    assert error.call_count==1
                 assert not app.scheduler.jobs and not app.store.read().get("runs")
                 assert not list(Path(project["root"]).iterdir())
                 app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=True))
-                print("H05_BATCH_RUNTIME_ADMISSION PASS late permission change no run or file",flush=True)
+                with patch.object(app,"approve_dialog",return_value=False):start.invoke()
+                assert not app.scheduler.jobs and not app.store.read().get("runs")
+                print("H05_BATCH_MODAL_RECHECK PASS stop revoke refusal no runtime")
+                if phase=="clean":
+                    from app.ai_collaboration import validate_development_inputs
+                    admission=[False]
+                    def admit_for_test(*args):
+                        admission[0]=True
+                        return True
+                    def revoke_after_modal_checks(workspace,job):
+                        result=validate_development_inputs(workspace,job)
+                        if admission[0] and job["id"]=="source":
+                            app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=False))
+                        return result
+                    with patch.object(app,"approve_dialog",side_effect=admit_for_test), \
+                            patch("app.ai_collaboration.validate_development_inputs",side_effect=revoke_after_modal_checks), \
+                            patch("tkinter.messagebox.showerror") as error:
+                        start.invoke()
+                        assert error.call_count==1 and "実行の直前" in str(error.call_args)
+                    assert not app.scheduler.jobs and not app.store.read().get("runs")
+                    assert not list(Path(project["root"]).iterdir())
+                    app.store.change(lambda s:s["projects"][pid]["permissions"].update(write=True))
+                    print("H05_BATCH_RUNTIME_ADMISSION PASS late permission change no run or file",flush=True)
             # Only the provider network boundary is simulated; the existing
             # GPT/DeepSeek adapters, scoped tools and ledger actually run.
             from app.deepseek_provider import DeepSeekClient,MODELS
@@ -272,7 +299,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                     patch("app.siwc_desktop_core.ensure_session",return_value=object()), \
                     patch("app.siwc_desktop_core.infer_once",side_effect=gpt), \
                     patch.object(DeepSeekClient,"_call_network",ds):
-                start.invoke()
+                if not automatic_case:start.invoke()
                 try:
                     if boundary_case:
                         deadline=time.monotonic()+5
@@ -291,6 +318,9 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                     time.sleep(.02)
                 else:raise AssertionError("batch did not finish")
             assert approvals==["固定ジョブ列の実行"],approvals
+            if automatic_case:
+                fetch.assert_called_once_with("fixture-token")
+                print("H12_AUTOMATIC_ACCEPTANCE PASS no folder picker or manual start one execution consent",flush=True)
             run=next(iter(app.store.read()["runs"].values()))
             receipt=run["development_acceptance"]
             assert {k:run["budget"][k] for k in ("turns","requests","seconds","tools","tokens")}==dict(
@@ -340,7 +370,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
         assert not (project/"sample-code.py").exists()
         print("H10_BATCH_OWNER_BOUNDARY_REOPEN PASS stopped run preserved no reexecution",flush=True)
     else:
-        assert phase=="reopen"
+        assert phase in ("reopen","automatic-reopen")
         assert not app.enabled.get() and not app.write_enabled.get()
         from app.ai_collaboration import development_usage_evidence
         rows=app.store.read()["runs"]
@@ -390,4 +420,13 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                 self.assertIn(marker,run.stdout)
                 print(run.stdout.strip())
 
-
+            # Same fixed flow, new private profile; no manual start or folder selection.
+            env_auto=dict(env,LOCALAPPDATA=str(root/"private-appdata-automatic"))
+            for phase,marker in (("automatic","H12_AUTOMATIC_ACCEPTANCE PASS"),
+                                 ("automatic-reopen","H05_BATCH_REOPEN PASS")):
+                run=subprocess.run([sys.executable,"-I","-c",script,str(dest),phase],
+                    cwd=dest,env=env_auto,capture_output=True,text=True,timeout=30)
+                self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+                self.assertIn("INTEGRATED_BATCH_LIFECYCLE PASS "+phase,run.stdout)
+                self.assertIn(marker,run.stdout)
+                print(run.stdout.strip())

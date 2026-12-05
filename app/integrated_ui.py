@@ -158,7 +158,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="GitHubジョブ列",command=lambda:self.safe(self.batch_dialog)).pack(side="left",padx=3)
         researchbar=ttk.Frame(root,padding=(8,2));researchbar.pack(fill="x",before=left.master)
         ttk.Button(researchbar,text="研究・開発の進捗",command=lambda:self.safe(self.research_dashboard_dialog)).pack(side="left")
-        ttk.Button(researchbar,text="連続開発の実機受入",command=lambda:self.safe(self.prepare_development_acceptance)).pack(side="left",padx=4)
+        ttk.Button(researchbar,text="連続開発の自動受入",command=lambda:self.safe(lambda:self.prepare_development_acceptance(automatic=True))).pack(side="left",padx=4)
         ttk.Button(researchbar,text="隔離Python実機受入",command=lambda:self.safe(lambda:self.prepare_development_acceptance(docker_test=True))).pack(side="left",padx=4)
         ttk.Button(researchbar,text="GitHub書込保留",command=lambda:self.safe(self.github_write_hold_dialog)).pack(side="left",padx=4)
         self.capability_label=tk.StringVar(value="")
@@ -1221,15 +1221,15 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
         d.protocol("WM_DELETE_WINDOW",close);poll()
 
-    def prepare_development_acceptance(self,docker_test=False):
+    def prepare_development_acceptance(self,docker_test=False,*,automatic=False):
         from tkinter import filedialog
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,create_development_acceptance_project
         target=DOCKER_ACCEPTANCE_TARGET if docker_test else DEVELOPMENT_ACCEPTANCE_TARGET
+        if automatic and docker_test:raise ProtocolError("Docker受入には個別の環境設定が必要です")
 
         def preparation_state():
-            if (self.busy or self.scheduler.jobs or self.scheduler.updating or self.integrated_update_confirming
-                    or self.lab_open or self.ctl_active.is_set()
-                    or (self.batch_window and self.batch_window.winfo_exists())):
+            if (not self.update_idle() or getattr(self,"acceptance_preparing",False)):
+
                 raise ProtocolError("全タスク・更新確認・ジョブ画面を終了してください")
             repo=self.repo.get().strip()
             if not self.enabled.get() or repo!=target["repository"] or not self.token or not self.catalog or not self.deepseek_key:
@@ -1243,18 +1243,29 @@ class IntegratedApp(FoundationApp):
             if preparation_state()!=initial:
                 raise ProtocolError("準備中に接続またはモデル設定が変わりました。最初からやり直してください")
 
-        parent=filedialog.askdirectory(parent=self.root,title="専用人工試験フォルダの親フォルダ")
-        if not parent:return
-        recheck()
-        if not self.approve_dialog("固定人工連続開発の準備",{"target":target,"note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行は次の一括承認まで行わない。"}):return
-        # Both Tk prompts run an event loop; check again before creating a project or fetching its plan.
+        # The automatic entry selects only a fresh synthetic child of the
+        # existing private application directory. No private files are included.
+        self.acceptance_preparing=True
+        try:
+            parent=str(self.store.vault.path.parent) if automatic else filedialog.askdirectory(parent=self.root,title="専用人工試験フォルダの親フォルダ")
+            if not parent:return
+            self.acceptance_preparing=False
+            recheck()
+            self.acceptance_preparing=True
+            approved=self.approve_dialog("固定人工連続開発の準備",{"target":target,"parent":parent,
+                "note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行は次の一括承認まで行わない。"})
+        finally:self.acceptance_preparing=False
+        if not approved:return
+        # Both Tk prompts run an event loop; recheck before any project mutation.
         recheck()
         pid=create_development_acceptance_project(self.store,parent)
-        self.batch_dialog(acceptance=pid,docker_test=docker_test)
+        if automatic:self.batch_dialog(acceptance=pid,docker_test=False,automatic=True)
+        else:self.batch_dialog(acceptance=pid,docker_test=docker_test)
 
-    def batch_dialog(self,acceptance=None,docker_test=False):
+    def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False):
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan,fetch_docker_acceptance_plan
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance
+        if automatic and (not acceptance or docker_test):raise ProtocolError("自動受入は固定人工連続開発のみです")
         if docker_test and not acceptance:raise ProtocolError("専用人工フォルダが必要です")
         acceptance_target=DOCKER_ACCEPTANCE_TARGET if docker_test else DEVELOPMENT_ACCEPTANCE_TARGET
         from app.github_mcp_bridge import GitHubReadBridge
@@ -1287,7 +1298,7 @@ class IntegratedApp(FoundationApp):
         if acceptance:
             scoped.set(True);scoped_check.configure(state="disabled");pathentry.configure(state="disabled");pidvar.configure(state="disabled")
         ttk.Label(d,text="v1は新規ハッシュ一致のみ。v2は明示パス・編集前SHA固定・独立測定。範囲外は停止。").pack(anchor="w")
-        boundary=threading.Event();resume_data=[]
+        boundary=threading.Event();resume_data=[];auto_pending=[bool(automatic)]
         from app.foundation_python import IsolatedPython,IsolationSession
         import shutil
         sandbox=self.store.read().get("sandbox_settings",{})
@@ -1423,10 +1434,16 @@ class IntegratedApp(FoundationApp):
                 if kind=="plan":
                     snap,pid,name=data;active.clear()
                     if control.stop.is_set() or not connection_current() or selected_pid()!=pid or path.get().strip()!=name:
+                        auto_pending[0]=False
                         status.set("取得結果を破棄：停止または対象変更");continue
                     data=snap;loaded_project[0]=pid
                     loaded[:]=[data];resume_data.clear();records.clear();fill(log,"");show(data);progress.configure(maximum=3*len(data["plan"]["jobs"]),value=0)
                     tabs.select(0);status.set("取得済み・指示を確認して開始");active.clear()
+                    if auto_pending[0]:
+                        # One-shot transition to the existing finite execution
+                        # confirmation. No saved consent, retry, or bypass.
+                        auto_pending[0]=False
+                        self.safe(start_batch)
                 elif kind=="watch_result":
                     snap,check=data;active.clear()
                     if not watcher["enabled"]:continue
@@ -1454,7 +1471,7 @@ class IntegratedApp(FoundationApp):
                     log_record(data)
                 elif kind=="done":
                     show(data);log_line("実行終了",readable_details(data));status.set("終了："+data.get("state",data.get("status","")));active.clear()
-                else:show({"error":data});status.set("停止");active.clear()
+                else:auto_pending[0]=False;show({"error":data});status.set("停止");active.clear()
             locked=confirming[0] or active.is_set()
             fetchbutton.configure(state="disabled" if locked else "normal")
             startbutton.configure(state="normal" if loaded and not locked else "disabled")
@@ -1738,6 +1755,7 @@ class IntegratedApp(FoundationApp):
             try:self.scheduler.submit(runtime,work,project["root"])
             except Exception:active.clear();raise
         def close():
+            auto_pending[0]=False
             stop_watch()
             if confirming[0] or active.is_set():control.stop.set();return
             d.destroy()

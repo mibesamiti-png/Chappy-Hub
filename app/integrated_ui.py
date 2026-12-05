@@ -1955,7 +1955,7 @@ class IntegratedApp(FoundationApp):
         import shutil
         from app.foundation_python import (IsolatedPython,IsolationSession,run_debug_loop,debug_acceptance_receipt,
             DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,FixedDebugApproval)
-        if self.busy or self.scheduler.jobs or self.lab_open:raise ProtocolError("全タスク終了後に開いてください")
+        if not self.update_idle():raise ProtocolError("全タスクと他の画面を終了してください")
         d=tk.Toplevel(self.root);d.title("隔離Python・自動デバッグ候補");d.geometry("940x840")
         d.transient(self.root);d.grab_set()
         cfg=self.store.read().get("sandbox_settings",{})
@@ -1985,7 +1985,7 @@ class IntegratedApp(FoundationApp):
         ttk.Label(d,text="修正の目的（任意）").pack(anchor="w")
         task=ttk.Entry(d);task.pack(fill="x")
         output=tk.Text(d,height=10,wrap="word");output.pack(fill="both",expand=True)
-        active=threading.Event();stop=threading.Event();results=[]
+        active=threading.Event();stop=threading.Event();results=[];confirming=[False]
         qualification=IsolationSession()
         approvals=[];debug_records=[];final_source=[]
         def set_active(value):
@@ -2024,13 +2024,32 @@ class IntegratedApp(FoundationApp):
                 gate.set("固定検証合格（この画面・設定のみ）" if ready else "未合格：生成コードは実行不可")
                 set_active(False)
             d.after(100,render)
+        def idle():
+            return (d.winfo_exists() and not active.is_set() and not self.busy and not self.scheduler.jobs
+                and not self.scheduler.updating and not self.integrated_checking and not self.integrated_update_confirming
+                and not self.lab_open and not self.ctl_active.is_set()
+                and not (self.hlt_link and self.hlt_link.busy()))
+        def snapshot():
+            from copy import deepcopy
+            return (docker.get(),image.get(),source.get("1.0","end-1c"),expected.get("1.0","end-1c"),
+                task.get(),attempts.get(),provider.get(),self.model.current(),self.dsmodel.get(),
+                deepcopy(self.catalog),self.deepseek_key)
+        def confirm(title,detail):
+            if confirming[0] or not idle():return False
+            before=snapshot()
+            stop.clear();confirming[0]=True
+            try:approved=self.approve_dialog(title,detail)
+            finally:confirming[0]=False
+            if not approved or stop.is_set() or not idle():return False
+            if snapshot()!=before:raise ProtocolError("承認中に隔離実行条件が変更されました")
+            return True
         def verify():
-            if active.is_set() or self.busy or self.scheduler.jobs:return
+            if confirming[0] or not idle():return
             runner=IsolatedPython(docker.get(),image.get())
-            if not self.approve_dialog("固定隔離検証",{"docker":docker.get(),"image":image.get(),
+            if not confirm("固定隔離検証",{"docker":docker.get(),"image":image.get(),
                  "fixtures":["非root・読み取り専用・ネットなし","例外ログ","無限ループ停止"],
                  "note":"ユーザーコードは実行しません。Dockerの完全な安全性を保証しません。"}):return
-            qualification.invalidate();stop.clear();active.set()
+            qualification.invalidate();active.set()
             set_active(True)
             gate.set("固定隔離検証中")
             def work():
@@ -2043,13 +2062,14 @@ class IntegratedApp(FoundationApp):
                     results.append({"error":str(e) if isinstance(e,ProtocolError) else "隔離検証エラー"})
             threading.Thread(target=work,daemon=True).start()
         def run():
-            if active.is_set() or self.busy or self.scheduler.jobs:return
+            if confirming[0] or not idle():return
             runner=IsolatedPython(docker.get(),image.get());code=source.get("1.0","end-1c")
             if not qualification.ready(runner):raise ProtocolError("固定隔離検証が未合格です")
-            if not self.approve_dialog("隔離Python（候補・Docker信頼境界）",
+            if not confirm("隔離Python（候補・Docker信頼境界）",
                 {"source":code,"image":image.get(),"docker":docker.get(),"timeout":20}):return
+            if not qualification.ready(runner) or stop.is_set():return
             self.store.change(lambda s:s.__setitem__("sandbox_settings",{"docker":docker.get(),"image":image.get()}))
-            stop.clear();active.set();set_active(True)
+            active.set();set_active(True)
             def work():
                 try:
                     result=qualification.execute(runner,code,approve=lambda *_:True,stopped=stop.is_set)
@@ -2058,7 +2078,7 @@ class IntegratedApp(FoundationApp):
                 except Exception as e:results.append({"error":str(e) if isinstance(e,ProtocolError) else "隔離実行のローカル処理エラー"})
             threading.Thread(target=work,daemon=True).start()
         def debug(fixed=False):
-            if active.is_set() or self.busy or self.scheduler.jobs:return
+            if confirming[0] or not idle():return
             runner=IsolatedPython(docker.get(),image.get())
             if not qualification.ready(runner):raise ProtocolError("固定隔離検証が未合格です")
             code=source.get("1.0","end-1c");want=expected.get("1.0","end-1c");goal=task.get()
@@ -2073,14 +2093,15 @@ class IntegratedApp(FoundationApp):
                 if not self.deepseek_key:raise ProtocolError("DeepSeek APIキーを設定してください")
                 model=self.dsmodel.get() if self.dsmodel.get() in MODELS else MODELS[0]
             else:raise ProtocolError("修正担当が不正です")
-            if not self.approve_dialog("固定人工試験・一括承認" if fixed else "有限自動デバッグ",{"provider":name,"model":model,
+            if not confirm("固定人工試験・一括承認" if fixed else "有限自動デバッグ",{"provider":name,"model":model,
                     "max_attempts":count,"max_repair_requests":count-1,"max_seconds":300,
                     "source":code,"expected_stdout":want,"task":goal,
                     "note":("この1回のみ固定人工コード2実行・修正API1回を一括承認。修正は単一print算術式に限定。DeepSeekは有料。停止可能。" if fixed else
                             "各AI送信・各隔離実行を確認します。DeepSeekは有料。元ファイルには書き込みません。")}):return
+            if not qualification.ready(runner) or stop.is_set():return
             d.grab_set()
             import uuid
-            control=Control();stop.clear();control.stop=stop
+            control=Control();control.stop=stop
             budget=Budget(turns=count,requests=count,tokens=30000,seconds=300,tools=count,interval=0,early_done=False)
             runtime=Runtime(self.store,"debug:"+uuid.uuid4().hex,"",budget,control,lambda k,v:self.events.put((k,v)))
             runtime.data.update(provider="Debug",debug_provider=name,model=model)
@@ -2145,7 +2166,7 @@ class IntegratedApp(FoundationApp):
             if active.is_set() or not final_source:return
             self.root.clipboard_clear();self.root.clipboard_append(final_source[0])
         def close():
-            if active.is_set():stop.set();return
+            if active.is_set() or confirming[0]:stop.set();return
             d.destroy()
         bar=ttk.Frame(d);bar.pack(fill="x")
         verifybutton=ttk.Button(bar,text="固定隔離検証",command=lambda:self.safe(verify));verifybutton.pack(side="left")

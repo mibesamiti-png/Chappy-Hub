@@ -1791,3 +1791,93 @@ class DockerAcceptanceFixtureTests(unittest.TestCase):
             self.assertEqual(docker_acceptance_receipt(snap,result,runtime,ws,events)["status"],"PASS_LIMITED")
             result["results"][0]["evidence"]["code_executed"]=False
             self.assertEqual(docker_acceptance_receipt(snap,result,runtime,ws,events)["status"],"NOT_VERIFIED")
+
+
+class SandboxApprovalGuiTests(unittest.TestCase):
+    def test_windows_sandbox_approval_freshness(self):
+        import os,sys,tempfile,subprocess
+        from pathlib import Path
+        if sys.platform!="win32" or os.environ.get("CHAPPY_H06_WINDOWS")!="1":
+            self.skipTest("dedicated Windows GUI acceptance")
+        root=Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve()
+            env=dict(os.environ,LOCALAPPDATA=str(base/"private-appdata"))
+            script=r"""
+import sys,os,time
+from pathlib import Path
+root=Path(sys.argv[1]);base=Path(sys.argv[2]);sys.path.insert(0,str(root))
+assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(base)
+def audit(event,args):
+    if event in ("socket.connect","socket.getaddrinfo","subprocess.Popen","os.startfile"):
+        raise AssertionError("unexpected transport or process")
+sys.addaudithook(audit)
+import tkinter as tk
+from tkinter import ttk
+from unittest.mock import patch
+from dev_siwc_live_probe import WindowsVault
+from hub_integrated import factory
+from app.foundation_python import IsolationSession,IsolatedPython
+v=WindowsVault();original=WindowsVault();original.path=v.path.parent/"conversations.dpapi"
+original.save({"host_id":"fixture","session":None})
+exe=base/"docker.exe";exe.touch()
+image="sha256:"+"a"*64
+ui=tk.Tk();ui.withdraw();errors=[]
+ui.report_callback_exception=lambda *a:errors.append(a[0].__name__)
+with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected GUI error")):
+    app=factory(ui,v,original);ui.update()
+    app.store.change(lambda s:s.update(sandbox_settings={"docker":str(exe),"image":image}))
+    app.catalog=[{"slug":"fixture-gpt","display_name":"Fixture GPT"}]
+    app.model.configure(values=("Fixture GPT",));app.model.current(0)
+    app.sandbox_dialog();ui.update()
+    d=next(w for w in ui.winfo_children() if isinstance(w,tk.Toplevel) and w.title()=="隔離Python・自動デバッグ候補")
+    def walk(w):
+        for c in w.winfo_children():
+            yield c
+            yield from walk(c)
+    def button(label):return next(w for w in walk(d) if isinstance(w,ttk.Button) and w.cget("text")==label)
+    verify=button("固定隔離検証");run=button("承認して隔離実行");debug=button("固定修正受入");stop=button("停止")
+    entries=[w for w in walk(d) if isinstance(w,ttk.Entry) and not isinstance(w,ttk.Combobox)]
+    imageentry=next(w for w in entries if w.get()==image)
+    source=next(w for w in walk(d) if isinstance(w,tk.Text) and w.get("1.0","end-1c")=="print(sum([1,2,3]))")
+    def stopped(*a):
+        stop.invoke();return True
+    with patch.object(IsolationSession,"qualify",side_effect=AssertionError("cancelled qualification ran")):
+        with patch.object(app,"approve_dialog",side_effect=stopped):verify.invoke()
+    assert "sandbox_last_qualification" not in app.store.read()
+    # Qualify only the trusted fixture adapter; never run actual Docker here.
+    def qualify(self,runner,**kw):
+        assert not kw["stopped"]()
+        self._qualified=self.identity(runner)
+        return {"qualified":True,"backend":"docker-linux","image":runner.image,"checks":[]}
+    with patch.object(IsolationSession,"qualify",qualify),patch.object(app,"approve_dialog",return_value=True):
+        verify.invoke()
+        deadline=time.monotonic()+4
+        while run.instate(("disabled",)) and time.monotonic()<deadline:
+            ui.update();time.sleep(.02)
+    assert not run.instate(("disabled",))
+    with patch.object(IsolationSession,"execute",side_effect=AssertionError("cancelled code ran")):
+        with patch.object(app,"approve_dialog",side_effect=stopped):run.invoke()
+    assert "sandbox_last_result" not in app.store.read()
+    def changed(*a):
+        source.insert("end","\n# changed");return True
+    with patch.object(app,"approve_dialog",side_effect=changed),patch("tkinter.messagebox.showerror") as error:
+        run.invoke();assert error.call_count==1
+    assert "sandbox_last_result" not in app.store.read()
+    with patch.object(app,"approve_dialog",side_effect=stopped):debug.invoke()
+    assert not app.store.read().get("runs") and not app.scheduler.jobs
+    def change_model(*a):
+        app.catalog=[{"slug":"other","display_name":"Other"}];return True
+    with patch.object(app,"approve_dialog",side_effect=change_model),patch("tkinter.messagebox.showerror") as error:
+        debug.invoke();assert error.call_count==1
+    assert not app.store.read().get("runs") and not app.scheduler.jobs
+    d.tk.call(d.protocol("WM_DELETE_WINDOW"))
+    ui.tk.call(ui.protocol("WM_DELETE_WINDOW"))
+assert not errors,errors
+print("H06_SANDBOX_MODAL_RECHECK PASS qualification stop source model no runtime or Docker dispatch",flush=True)
+"""
+            result=subprocess.run([sys.executable,"-I","-c",script,str(root),str(base)],cwd=root,env=env,
+                capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn("H06_SANDBOX_MODAL_RECHECK PASS",result.stdout)
+            print(result.stdout.strip())

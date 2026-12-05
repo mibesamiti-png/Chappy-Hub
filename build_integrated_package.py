@@ -16,16 +16,20 @@ def package_names():
               "foundation_version.txt","foundation-update-manifest.json"}
     return tuple(name for name in FILES if name not in excluded)+EXTRA
 
-def build(output):
+def build(output,*,acceptance_updates=False):
+    from app.integrated_update import ACCEPTANCE_MARKER,ACCEPTANCE_MARKER_BYTES
     names=package_names()
     with ZipFile(output,"w",ZIP_DEFLATED) as z:
         for name in names:
             p=ROOT/name
             if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(ROOT):raise ValueError(name)
             z.write(p,name)
+        if acceptance_updates:z.writestr(ACCEPTANCE_MARKER,ACCEPTANCE_MARKER_BYTES)
     with ZipFile(output) as z:
-        if set(z.namelist())!=set(names) or z.testzip():raise ValueError("invalid package")
+        expected=set(names)|({ACCEPTANCE_MARKER} if acceptance_updates else set())
+        if set(z.namelist())!=expected or z.testzip():raise ValueError("invalid package")
         for name in names:
             if name.endswith(".py"):compile(z.read(name),name,"exec")
 if __name__=="__main__":
-    p=argparse.ArgumentParser();p.add_argument("output",type=Path);build(p.parse_args().output)
+    p=argparse.ArgumentParser();p.add_argument("output",type=Path);p.add_argument("--acceptance-updates",action="store_true")
+    args=p.parse_args();build(args.output,acceptance_updates=args.acceptance_updates)

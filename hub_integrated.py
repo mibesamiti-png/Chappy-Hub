@@ -34,7 +34,7 @@ def prepare_acceptance_profile(local_appdata,installation):
     for p in profile.rglob("*"):reject_link(p)
     return profile
 
-def factory(root,vault,original,*,acceptance_profile=False):
+def factory(root,vault,original,*,acceptance_profile=False,acceptance_base=None):
     from dev_siwc_live_probe import WindowsVault
     from app.integrated_ui import IntegratedApp
     target=WindowsVault()
@@ -42,21 +42,28 @@ def factory(root,vault,original,*,acceptance_profile=False):
     initialize_history(original,target)
     app=IntegratedApp(root,vault,target,original)
     app.acceptance_profile=bool(acceptance_profile)
-    if acceptance_profile:root.title("Chappy Hub — 独立した受入候補（更新停止）")
+    app.acceptance_base=acceptance_base
+    if acceptance_profile:
+        enabled=app.update_channel_available()
+        root.title("Chappy Hub — 独立した受入候補（専用更新）" if enabled else "Chappy Hub — 独立した受入候補（更新停止）")
     return app
 
 if __name__=="__main__":
     import os,sys
-    from app.integrated_update import recover,PENDING
+    from app.integrated_update import recover,PENDING,launch_channel,ACCEPTANCE_CHANNEL
     root=Path(__file__).resolve().parent
     isolated=sys.argv[1:]==["--isolated-acceptance"]
     if sys.argv[1:] and not isolated:raise SystemExit("unknown launch option")
     with exclusive(root):
+        channel=launch_channel(root,isolated)
+        local=None
         if isolated:
-            if (root/PENDING).exists():raise SystemExit("更新保留中の導入先は使用できません。候補ZIPを別フォルダに展開してください。")
+            if channel==ACCEPTANCE_CHANNEL:recover(root)
+            elif (root/PENDING).exists():raise SystemExit("更新保留中の導入先は使用できません。候補ZIPを別フォルダに展開してください。")
             local=os.environ.get("LOCALAPPDATA")
             if not local:raise SystemExit("LOCALAPPDATA unavailable")
+            local=str(Path(local).resolve())
             os.environ["LOCALAPPDATA"]=str(prepare_acceptance_profile(local,root))
         else:recover(root)
         from dev_siwc_desktop import _main_foundation
-        _main_foundation(lambda r,v,h:factory(r,v,h,acceptance_profile=isolated))
+        _main_foundation(lambda r,v,h:factory(r,v,h,acceptance_profile=isolated,acceptance_base=local))

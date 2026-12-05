@@ -2526,8 +2526,14 @@ class IntegratedApp(FoundationApp):
                 not self.scheduler.updating and not any(isinstance(w,tk.Toplevel) and w.winfo_exists()
                 for w in self.root.winfo_children()))
 
+    def update_channel_available(self):
+        channel=integrated_update.channel_for(ROOT)
+        if getattr(self,"acceptance_profile",False):
+            return bool(getattr(self,"acceptance_base",None)) and channel==integrated_update.ACCEPTANCE_CHANNEL
+        return channel==integrated_update.CHANNEL
+
     def auto_check(self):
-        if getattr(self,"acceptance_profile",False):return
+        if not self.update_channel_available():return
         cfg=self.store.read().get("integrated_update_settings",{})
         interval=max(1,int(cfg.get("minutes",10)))*60
         if cfg.get("automatic",False) and not self.update_launch_check_failed and self.update_idle() and not self.integrated_checking:
@@ -2539,14 +2545,15 @@ class IntegratedApp(FoundationApp):
         if not self.scheduler.updating:self.root.after(10000,self.auto_check)
 
     def check_updates(self):
-        if getattr(self,"acceptance_profile",False):raise ProtocolError("独立受入候補では更新を行いません")
+        if not self.update_channel_available():raise ProtocolError("この導入先では専用更新を利用できません")
         if self.integrated_update_confirming or self.integrated_checking or self.scheduler.updating:return
+        channel=integrated_update.channel_for(ROOT)
         self.integrated_checking=True
         self.integrated_release=None
         self.status.set("統合版の最新版を確認中…")
         self.store.change(lambda s:s.setdefault("integrated_update_settings",{}).__setitem__("last_check",time.time()))
         def work():
-            try:self.integrated_result=integrated_update.check(ROOT)
+            try:self.integrated_result=integrated_update.check(ROOT,channel=channel)
             except Exception:self.integrated_result="error"
         threading.Thread(target=work,daemon=True).start()
         self.refresh_update_view()
@@ -2564,14 +2571,14 @@ class IntegratedApp(FoundationApp):
         self.integrated_update_info.set(label)
 
     def updates_dialog(self):
-        if getattr(self,"acceptance_profile",False):raise ProtocolError("独立受入候補では更新を行いません")
+        if not self.update_channel_available():raise ProtocolError("この導入先では専用更新を利用できません")
         view=getattr(self,"integrated_update_view",None)
         if view and view.winfo_exists():view.lift();return
         d=tk.Toplevel(self.root);d.title("統合版専用の更新");d.geometry("660x370")
         self.integrated_update_view=d
         cfg=self.store.read().get("integrated_update_settings",{})
         automatic=tk.BooleanVar(value=cfg.get("automatic",False));minutes=tk.StringVar(value=str(cfg.get("minutes",10)))
-        ttk.Label(d,text="統合版専用チャンネル（基盤版・公開版とは別）",padding=10).pack()
+        ttk.Label(d,text="受入候補専用チャンネル（通常版と分離）" if getattr(self,"acceptance_profile",False) else "統合版専用チャンネル（基盤版・公開版とは別）",padding=10).pack()
         ttk.Checkbutton(d,text="自動更新を有効化（全タスク終了後に再起動）",variable=automatic).pack(anchor="w",padx=12)
         ttk.Label(d,text="確認間隔（分）").pack(anchor="w",padx=12)
         ttk.Entry(d,textvariable=minutes).pack(fill="x",padx=12)
@@ -2601,7 +2608,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="更新して再起動",command=lambda:self.safe(install)).pack(side="left",padx=6)
 
     def install_update(self,automatic=False):
-        if getattr(self,"acceptance_profile",False):raise ProtocolError("独立受入候補では更新を行いません")
+        if not self.update_channel_available():raise ProtocolError("この導入先では専用更新を利用できません")
         if not self.update_idle():raise ProtocolError("全タスク終了・設定画面を閉じてから更新してください")
         if not self.integrated_release:raise ProtocolError("先に最新版を確認してください")
         old,m=self.integrated_release
@@ -2637,8 +2644,13 @@ class IntegratedApp(FoundationApp):
             except (ProtocolError,ValueError,TypeError,KeyError):pass
             record_update_intent(self.store,ROOT,old,m,automatic,int(time.time()))
             flags={"creationflags":subprocess.CREATE_NO_WINDOW} if os.name=="nt" else {}
-            subprocess.Popen([sys.executable,str(ROOT/"integrated_update_helper.py"),
-                             "--manifest-hash",m["manifest_hash"]],cwd=ROOT,**flags)
+            command=[sys.executable,str(ROOT/"integrated_update_helper.py"),"--manifest-hash",m["manifest_hash"]]
+            if getattr(self,"acceptance_profile",False):
+                command.append("--isolated-acceptance")
+                # The GUI environment points to its isolated profile. Pass the original base,
+                # so the child derives the same profile instead of nesting it on every update.
+                flags["env"]=dict(os.environ,LOCALAPPDATA=self.acceptance_base)
+            subprocess.Popen(command,cwd=ROOT,**flags)
         except Exception:
             self.scheduler.updating=False
             self.update_launch_check_failed=True

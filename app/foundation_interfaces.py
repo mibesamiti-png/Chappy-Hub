@@ -1208,7 +1208,7 @@ UPDATE_CONTINUITY_KEYS=("books","selected_conversations","drafts","projects","ru
                         "ctl_cycle_history","ctl_last_cycle","ctl_runner_folder",
                         "integrated_github_target","integrated_update_settings",
                         "github_project_write_holds_v1","github_project_write_reviews_v1",
-                        "file_backups","installed_offline_cycle_pilot_v1")
+                        "file_backups","installed_offline_cycle_pilot_v1","sandbox_settings")
 def update_continuity(state):
     return {k:hashlib.sha256(json.dumps(state.get(k),sort_keys=True,ensure_ascii=True,
               separators=(",",":"),allow_nan=False).encode()).hexdigest() for k in UPDATE_CONTINUITY_KEYS}
@@ -1230,13 +1230,14 @@ def _update_installation_id(root):
 def record_update_intent(store,root,old,manifest,automatic,now):
     from app import integrated_update as update
     import uuid
-    update.validate(manifest)
+    channel=update.channel_for(root)
+    update.validate(manifest,channel=channel)
     if type(old)is not int or old<1 or manifest["revision"]<=old or type(automatic)is not bool or not re.fullmatch(r"[0-9a-f]{64}",manifest["manifest_hash"]):
         raise ValueError("UPDATE_INTENT")
     def record(s):
         if s.get("integrated_update_intent"):raise ValueError("UPDATE_INTENT_PENDING")
         s["integrated_update_intent"]={"id":uuid.uuid4().hex,"from":old,"to":manifest["revision"],
-            "commit":manifest["commit"],"manifest_hash":manifest["manifest_hash"],"files":dict(manifest["files"]),
+            "commit":manifest["commit"],"channel":channel,"manifest_hash":manifest["manifest_hash"],"files":dict(manifest["files"]),
             "automatic":automatic,"started":now,"installation":_update_installation_id(root),
             "continuity":update_continuity(s)}
     store.change(record)
@@ -1252,7 +1253,9 @@ def measure_update_launch(store,root,now):
         return None
     # Do not infer successful helper restart or external AI access from a
     # subsequent GUI initialization, even when the installed bytes match.
-    expected=update.validate({"channel":update.CHANNEL,"commit":intent["commit"],"revision":intent["to"],"files":intent["files"]})
+    channel=update.channel_for(root)
+    if intent.get("channel",update.CHANNEL)!=channel:raise ValueError("UPDATE_CHANNEL_CHANGED")
+    expected=update.validate({"channel":channel,"commit":intent["commit"],"revision":intent["to"],"files":intent["files"]},channel=channel)
     actual=int(update.safe(root,update.VERSION).read_text().strip())
     checks={}
     for name,digest in expected["files"].items():

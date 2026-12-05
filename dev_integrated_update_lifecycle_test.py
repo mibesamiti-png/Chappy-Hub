@@ -16,7 +16,7 @@ from app import integrated_update
 class IntegratedUpdateLifecycle(unittest.TestCase):
     @unittest.skipUnless(sys.platform=="win32","actual Windows helper/Tk/DPAPI")
     def test_h07_automatic_update_helper_relaunch(self):
-        for outcome in ("success","rollback"):
+        for outcome in ("success","rollback","candidate"):
             with self.subTest(outcome=outcome):
                 self._assert_h07_update_helper_lifecycle(outcome)
 
@@ -25,7 +25,7 @@ class IntegratedUpdateLifecycle(unittest.TestCase):
         from scripts.bundle_hlt import NAMES
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve();dest=root/"installed";archive=root/"baseline.zip"
-            build(archive)
+            build(archive,acceptance_updates=outcome=="candidate")
             with zipfile.ZipFile(archive) as z:z.extractall(dest)
             for name in NAMES.values():(dest/name).unlink(missing_ok=True)
             # Exact candidate package is the target. The disposable predecessor
@@ -44,7 +44,7 @@ class IntegratedUpdateLifecycle(unittest.TestCase):
                 for name in integrated_update.UPDATE_FILES}
             self.assertNotEqual((dest/"app/integrated_ui.py").read_bytes(),
                 (payload/"app/integrated_ui.py").read_bytes())
-            manifest=dict(channel=integrated_update.CHANNEL,revision=39,commit="a"*40,
+            manifest=dict(channel=integrated_update.ACCEPTANCE_CHANNEL if outcome=="candidate" else integrated_update.CHANNEL,revision=39,commit="a"*40,
                 notes="isolated fixture only, not a release",files=files)
             (root/"fixture-manifest.json").write_text(json.dumps(manifest),encoding="utf-8")
             driver=root/"driver.py"
@@ -52,7 +52,7 @@ class IntegratedUpdateLifecycle(unittest.TestCase):
 import sys,os,json,hashlib,subprocess
 from pathlib import Path
 root=Path(sys.argv[1]);phase=sys.argv[2];base=root.parent
-mode=sys.argv[3];rollback=mode=="rollback"
+mode=sys.argv[3];rollback=mode=="rollback";candidate=mode=="candidate"
 sys.path.insert(0,str(root))
 assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(base)
 real_popen=subprocess.Popen
@@ -62,6 +62,12 @@ def audit(event,args):
 sys.addaudithook(audit)
 from unittest.mock import patch
 from app import integrated_update as u
+appdata=str(base/"private-appdata")
+assert os.environ["LOCALAPPDATA"]==appdata
+if candidate and phase!="helper":
+    from hub_integrated import prepare_acceptance_profile
+    Path(appdata).mkdir(exist_ok=True)
+    os.environ["LOCALAPPDATA"]=str(prepare_acceptance_profile(appdata,root))
 from app.foundation_interfaces import UPDATE_CONTINUITY_KEYS
 from hub_launch import exclusive
 safety={
@@ -75,7 +81,7 @@ assert set(safety)<=set(UPDATE_CONTINUITY_KEYS)
 manifest_raw=(base/"fixture-manifest.json").read_bytes()
 expected=hashlib.sha256(manifest_raw).hexdigest()
 def reader(url,limit):
-    if url==u.MANIFEST_URL:return manifest_raw
+    if url==(u.ACCEPTANCE_MANIFEST_URL if candidate else u.MANIFEST_URL):return manifest_raw
     prefix=u.BASE+"a"*40+"/"
     assert url.startswith(prefix) and url[len(prefix):] in u.UPDATE_FILES
     raw=(base/"payload"/url[len(prefix):]).read_bytes()
@@ -96,22 +102,23 @@ if phase=="helper":
     children=[]
     def relaunch(args,**kwargs):
         assert not rollback,"helper must not relaunch after rollback"
-        assert args==[sys.executable,str(root/"hub_integrated.py")]
+        assert args==[sys.executable,str(root/"hub_integrated.py")]+(["--isolated-acceptance"] if candidate else [])
         assert Path(kwargs["cwd"])==root
         children.append(spawn_phase("reopen",kwargs))
         return children[-1]
     calls=[]
     changed=root/"app/integrated_ui.py";old=changed.read_bytes()
-    def fixture_apply(p,h):
+    def fixture_apply(p,h,**kwargs):
+        assert kwargs==({"channel":u.ACCEPTANCE_CHANNEL} if candidate else {})
         def fail_after_replace(path,data):
             u.atomic_write(path,data)
             calls.append(path)
             assert path==changed and path.read_bytes()!=old
             assert (root/u.PENDING).is_file()
             raise OSError("fixture replacement failure")
-        return u.apply(p,h,reader,fail_after_replace) if rollback else u.apply(p,h,reader)
+        return u.apply(p,h,reader,fail_after_replace,**kwargs) if rollback else u.apply(p,h,reader,**kwargs)
     original_argv=sys.argv
-    sys.argv=[str(root/"integrated_update_helper.py"),"--manifest-hash",expected]
+    sys.argv=[str(root/"integrated_update_helper.py"),"--manifest-hash",expected]+(["--isolated-acceptance"] if candidate else [])
     with patch.object(helper,"apply",side_effect=fixture_apply), \
             patch.object(helper.subprocess,"Popen",side_effect=relaunch):
         try:
@@ -148,7 +155,8 @@ else:
         ui=tk.Tk();ui.withdraw()
         ui.report_callback_exception=lambda *a:errors.append(a[0].__name__)
         with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected GUI error")):
-            app=factory(ui,v,original);ui.update()
+            app=factory(ui,v,original,acceptance_profile=candidate,acceptance_base=appdata if candidate else None);ui.update()
+            assert app.update_channel_available()
             if phase=="gui":
                 app.store.change(lambda s:s.update(**safety,drafts={"fixture":{"id":"draft"}},
                     usage_daily={"fixture":{"requests":2}},
@@ -157,7 +165,8 @@ else:
                 assert app.update_idle()
                 def launch_helper(args,**kwargs):
                     assert args==[sys.executable,str(root/"integrated_update_helper.py"),
-                        "--manifest-hash",expected]
+                        "--manifest-hash",expected]+(["--isolated-acceptance"] if candidate else [])
+                    if candidate:assert kwargs["env"]["LOCALAPPDATA"]==appdata
                     assert Path(kwargs["cwd"])==root
                     intent=app.store.read()["integrated_update_intent"]
                     assert intent["automatic"] is True and intent["manifest_hash"]==expected
@@ -195,6 +204,10 @@ else:
                 assert receipt["manifest_hash"]==expected
                 assert state["drafts"]=={"fixture":{"id":"draft"}}
                 assert state["usage_daily"]=={"fixture":{"requests":2}}
+                if candidate:
+                    assert Path(os.environ["LOCALAPPDATA"]).parent.name=="ChappyHubAcceptance"
+                    assert not (Path(appdata)/"ChappyHub").exists()
+                    print("H07_CANDIDATE_PROFILE_CONTINUITY PASS same isolated profile",flush=True)
                 assert not state.get("hlt_v2_execution_consents")
                 assert not app.scheduler.jobs and not app.busy
                 assert receipt["helper_restart_verified"] is False
@@ -232,6 +245,7 @@ else:
             self.assertIn("H07_ROLLBACK_REOPEN PASS" if rollback else "H07_AUTO_REOPEN PASS",
                 logs["reopen"],diagnostic)
             self.assertIn("H12_UPDATE_SAFETY_CONTINUITY PASS "+outcome,logs["reopen"],diagnostic)
+            if outcome=="candidate":self.assertIn("H07_CANDIDATE_PROFILE_CONTINUITY PASS",logs["reopen"],diagnostic)
             self.assertEqual((dest/integrated_update.VERSION).read_text().strip(),"38" if rollback else "39")
             self.assertFalse((dest/integrated_update.PENDING).exists())
             self.assertEqual((dest/integrated_update.BACKUP).is_file(),not rollback)

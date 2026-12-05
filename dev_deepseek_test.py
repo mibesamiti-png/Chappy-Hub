@@ -634,6 +634,28 @@ class IntegratedUpdateTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):u.apply(self.root,m["manifest_hash"],self.reader,crash)
         self.assertTrue(u.recover(self.root))
         self.assertEqual((self.root/u.UPDATE_FILES[0]).read_bytes(),self.old)
+    def test_acceptance_update_channel_isolation(self):
+        u=self.update
+        marker=self.root/u.ACCEPTANCE_MARKER
+        marker.write_bytes(u.ACCEPTANCE_MARKER_BYTES)
+        self.assertEqual(u.launch_channel(self.root,True),u.ACCEPTANCE_CHANNEL)
+        with self.assertRaises(ValueError):u.launch_channel(self.root,False)
+        calls=[]
+        def reader(url,limit):
+            calls.append(url)
+            if url==u.ACCEPTANCE_MANIFEST_URL:return json.dumps(self.manifest).encode()
+            self.assertTrue(url.startswith(u.BASE+"a"*40+"/"))
+            return self.new
+        with self.assertRaises(ValueError):u.check(self.root,reader)
+        self.manifest["channel"]=u.ACCEPTANCE_CHANNEL
+        old,m=u.check(self.root,reader);self.assertEqual(old,1)
+        with self.assertRaises(ValueError):u.apply(self.root,m["manifest_hash"],reader,channel=u.CHANNEL)
+        self.assertTrue(u.apply(self.root,m["manifest_hash"],reader,channel=u.ACCEPTANCE_CHANNEL))
+        self.assertNotIn(u.MANIFEST_URL,calls)
+        self.assertEqual(marker.read_bytes(),u.ACCEPTANCE_MARKER_BYTES)
+        marker.write_bytes(b"invalid")
+        with self.assertRaises(ValueError):u.check(self.root,reader)
+
     def test_package_channel_isolation(self):
         from pathlib import Path
         from zipfile import ZipFile
@@ -644,6 +666,10 @@ class IntegratedUpdateTests(unittest.TestCase):
             self.assertIn("integrated_version.txt",z.namelist())
             self.assertNotIn("foundation_update_helper.py",z.namelist())
             self.assertNotIn("foundation-update-manifest.json",z.namelist())
+            self.assertNotIn(self.update.ACCEPTANCE_MARKER,z.namelist())
+        build(p,acceptance_updates=True)
+        with ZipFile(p) as z:
+            self.assertEqual(z.read(self.update.ACCEPTANCE_MARKER),self.update.ACCEPTANCE_MARKER_BYTES)
 
 
 class IsolatedPythonTests(unittest.TestCase):

@@ -1325,6 +1325,11 @@ class IntegratedApp(FoundationApp):
         view=pane("指示書・測定結果",("TkDefaultFont",11))
         log=pane("AI会話・進捗",("TkDefaultFont",11))
         rawview=pane("生データ（JSON）",("Consolas",10))
+        summaryview=pane("今回の受入集約",("TkDefaultFont",11)) if acceptance else None
+        if summaryview is not None:
+            def copy_acceptance_summary():
+                self.root.clipboard_clear();self.root.clipboard_append(summaryview.get("1.0","end-1c"))
+            ttk.Button(summaryview.master,text="受入集約JSONコピー",command=copy_acceptance_summary).pack(side="bottom")
         log.tag_configure("GPT",foreground="#185a9d",font=("TkDefaultFont",11,"bold"))
         log.tag_configure("DeepSeek",foreground="#6a3d9a",font=("TkDefaultFont",11,"bold"))
         log.tag_configure("system",foreground="#555555",font=("TkDefaultFont",10,"bold"))
@@ -1382,6 +1387,20 @@ class IntegratedApp(FoundationApp):
             shown[0]=data;fill(view,readable_details(data));update_raw()
         def update_raw():
             fill(rawview,json.dumps({"data":shown[0],"conversation":records},ensure_ascii=False,indent=2))
+        def show_acceptance_summary(result):
+            if summaryview is None:return
+            from app.foundation_interfaces import local_acceptance_summary
+            try:
+                state=self.store.read();rid=result.get("run_id")
+                run=state.get("runs",{}).get(rid)
+                if not isinstance(run,dict) or run.get("project")!=acceptance or run.get("batch_summary")!=result:
+                    raise ProtocolError("保存記録不一致")
+                with self.ledger_lock:rows=self.usagevault.load().get("requests",{})
+                report=local_acceptance_summary({"runs":{rid:run},"projects":state.get("projects",{})},rows)
+            except Exception:
+                report={"schema":"chappy-local-acceptance-summary-v1","current_installation_acceptance":"NOT_VERIFIED",
+                        "other_gates":"NOT_ASSESSED","note":"今回の保存記録を照合できません。再実行・外部送信は行いません。"}
+            fill(summaryview,json.dumps(report,ensure_ascii=False,indent=2));tabs.select(summaryview.master)
         def log_line(header,body,tag="system"):
             log.configure(state="normal");log.insert("end",header+"\n",tag)
             if body:log.insert("end",body+"\n")
@@ -1476,6 +1495,7 @@ class IntegratedApp(FoundationApp):
                     log_record(data)
                 elif kind=="done":
                     show(data);log_line("実行終了",readable_details(data));status.set("終了："+data.get("state",data.get("status","")));active.clear()
+                    show_acceptance_summary(data)
                 else:auto_pending[0]=False;show({"error":data});status.set("停止");active.clear()
             locked=confirming[0] or active.is_set()
             fetchbutton.configure(state="disabled" if locked else "normal")
@@ -1490,6 +1510,7 @@ class IntegratedApp(FoundationApp):
             if not connection_current():raise ProtocolError("接続設定が変わりました。画面を開き直してください")
             name=path.get().strip();pid=selected_pid()
             if not preapproved and not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name,"project":allowed[pid]["root"]}):return
+            if summaryview is not None:fill(summaryview,"")
             d.grab_set();loaded.clear();loaded_project[0]=None;control.stop.clear();active.set();status.set("固定コミット取得中")
             def work():
                 try:messages.append(("plan",((fetch_docker_acceptance_plan(token) if docker_test else fetch_development_acceptance_plan(token) if acceptance else fetch_batch_plan(token,owner,repo,branch,name)),pid,name)))

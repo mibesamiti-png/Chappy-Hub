@@ -289,8 +289,8 @@ def run_job_batch(runtime,plan,workspace,participants,*,approve,notify=lambda _:
             inputs=[x["path"] for x in job["read_files"]]+[x["objective_path"] for x in results if x.get("status")=="PASS"]
             task+="\n許可された入力ファイル："+json.dumps(inputs,ensure_ascii=False)+"。実装担当は指定成果ファイルだけを変更。構文・内容・実行の判定はホスト側が行います。"
             if stage==0:
-                task+=("\n設計工程では指定入力のみ読取可。成果ファイルの存在確認・読取・書込は禁止。" if inputs else
-                       "\n設計工程には読取可能な入力ファイルがありません。ツールは使用せず、課題文だけから設計を回答してください。成果ファイルはまだ作成されていません。")
+                task+=("\n設計工程では指定入力のみ読取可。指定入力にないファイルの存在確認・読取、および全書込は禁止。" if inputs else
+                       "\n設計工程には読取可能な入力ファイルがありません。ツールは使用せず、課題文だけから設計を回答してください。成果ファイルの読取・書込は許可されていません。")
             elif stage==1:
                 task+="\n実装工程は許可入力を読み、指定成果ファイルを一度だけ書き込んでください。新規成果の書込前読取は禁止。書込の読戻しと完了判定はHubが行います。"
             else:

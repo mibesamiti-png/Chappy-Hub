@@ -29,6 +29,31 @@ jobs:
         env:
           CHAPPY_H06_WINDOWS: '1'
         run: python -m unittest -v dev_deepseek_test.SandboxApprovalGuiTests.test_windows_sandbox_approval_freshness
+      - name: Windows local Linux Docker capability (read-only)
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $docker = Get-Command docker.exe -ErrorAction SilentlyContinue
+          if (-not $docker) { Write-Host "H06_WINDOWS_DOCKER NOT_VERIFIED CLI unavailable"; exit 0 }
+          $engine = & $docker.Source --host 'npipe:////./pipe/docker_engine' info --format '{{.OSType}}' 2>$null
+          if ($LASTEXITCODE -ne 0 -or $engine -ne 'linux') { Write-Host "H06_WINDOWS_DOCKER NOT_VERIFIED Linux engine unavailable"; exit 0 }
+          $image = & $docker.Source --host 'npipe:////./pipe/docker_engine' image inspect --format '{{.Id}}' python:3.13-slim 2>$null
+          if ($LASTEXITCODE -ne 0 -or $image -notmatch '^sha256:[0-9a-f]{64}
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          docker pull python:3.13-slim
+          CHAPPY_DOCKER_TEST_IMAGE="$(docker image inspect --format '{{.Id}}' python:3.13-slim)" python -m unittest -v dev_deepseek_test.IsolatedPythonTests.test_real_isolation
+      - run: python build_integrated_package.py Chappy-Hub-Integrated-candidate.zip
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: Chappy-Hub-Integrated-candidate
+          path: Chappy-Hub-Integrated-candidate.zip
+      - run: python -m compileall -q app/deepseek_provider.py app/ai_collaboration.py dev_deepseek_probe.py app/gpt_collaboration_provider.py app/collaboration_ledger.py app/collaboration_chats.py dev_ai_collaboration_lab.py app/integrated_ui.py hub_integrated.py
+) { Write-Host "H06_WINDOWS_DOCKER NOT_VERIFIED trusted local fixture image unavailable"; exit 0 }
+          Write-Host "H06_WINDOWS_DOCKER AVAILABLE local engine and image; provenance not established, no execution"
       - name: Linux Docker isolation fixture
         if: runner.os == 'Linux'
         timeout-minutes: 5

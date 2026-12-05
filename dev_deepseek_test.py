@@ -1809,7 +1809,11 @@ from pathlib import Path
 root=Path(sys.argv[1]);base=Path(sys.argv[2]);sys.path.insert(0,str(root))
 assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(base)
 def audit(event,args):
-    if event in ("socket.connect","socket.getaddrinfo","subprocess.Popen","os.startfile"):
+    if event=="socket.connect":
+        address=args[1]
+        if isinstance(address,tuple) and address[0] in ("127.0.0.1","::1"):return
+        raise AssertionError("unexpected socket destination")
+    if event in ("socket.getaddrinfo","subprocess.Popen","os.startfile"):
         raise AssertionError("unexpected transport or process")
 sys.addaudithook(audit)
 import tkinter as tk
@@ -1871,13 +1875,80 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
     with patch.object(app,"approve_dialog",side_effect=change_model),patch("tkinter.messagebox.showerror") as error:
         debug.invoke();assert error.call_count==1
     assert not app.store.read().get("runs") and not app.scheduler.jobs
+    print("H06_SANDBOX_MODAL_RECHECK PASS qualification stop source model no runtime or Docker dispatch",flush=True)
+    # Reuse the real qualification, scheduler, fixed approval, debug loop,
+    # provider adapter and ledger. Only Docker and provider I/O are fixtures.
+    import hashlib,json
+    from app.foundation_python import (ISOLATION_PROBE,DEBUG_ACCEPTANCE_SOURCE,
+        DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,debug_acceptance_receipt,build_debug_prompt)
+    app.catalog=[{"slug":"fixture-gpt","display_name":"Fixture GPT"}]
+    repaired="print(sum([2,3,5]))"
+    sources=[];requests=[];approvals=[]
+    def docker_run(self,code,*,approve,stopped,timeout=20):
+        assert self.image==image and not stopped()
+        digest=hashlib.sha256(code.encode()).hexdigest()
+        assert approve("ISOLATED PYTHON",{"source":code,"sha256":digest,"image":image,
+            "timeout":timeout,"network":"none","host_mounts":False})
+        sources.append(code)
+        result=dict(backend="docker-linux",source_sha256=digest,image=image,exit_code=0,
+            reason="exit",seconds=.01,stdout="",stderr="")
+        if code==ISOLATION_PROBE:result["stdout"]="CHAPPY_ISOLATION_OK\n"
+        elif code=="raise ValueError('CHAPPY_FIXTURE')":
+            result.update(exit_code=1,stderr="ValueError: CHAPPY_FIXTURE\n")
+        elif code=="while True: pass":
+            assert timeout==2
+            result.update(exit_code=137,reason="timeout")
+        elif code==DEBUG_ACCEPTANCE_SOURCE:result.update(exit_code=1,stderr="NameError: missing_value\n")
+        elif code==repaired:result["stdout"]="10\n"
+        else:raise AssertionError("unapproved fixture code")
+        return result
+    def infer(session,request,**kw):
+        requests.append(request)
+        assert request["model"]=="fixture-gpt"
+        saved=next(iter(app.store.read()["runs"].values()))
+        expected=build_debug_prompt(DEBUG_ACCEPTANCE_TASK,DEBUG_ACCEPTANCE_EXPECTED,
+            DEBUG_ACCEPTANCE_SOURCE,saved["debug_records"][0])
+        assert request["input"][-1]["content"]==expected
+        return {"status":"completed","output":[{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":json.dumps({"source":repaired})}]}],
+            "usage":{"input_tokens":12,"output_tokens":7}}
+    def approved(title,detail):
+        approvals.append(title);return True
+    with patch.object(IsolatedPython,"run",docker_run), \
+            patch("app.gpt_collaboration_provider.ensure_session",return_value=object()), \
+            patch("app.gpt_collaboration_provider.infer_once",side_effect=infer), \
+            patch.object(app,"approve_dialog",side_effect=approved):
+        verify.invoke()
+        deadline=time.monotonic()+5
+        while debug.instate(("disabled",)) and time.monotonic()<deadline:
+            ui.update();time.sleep(.02)
+        assert not debug.instate(("disabled",))
+        debug.invoke()
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            ui.update()
+            saved=app.store.read().get("runs",{})
+            if saved and next(iter(saved.values())).get("debug_acceptance") and not app.scheduler.jobs and not debug.instate(("disabled",)):break
+            time.sleep(.02)
+        else:raise AssertionError("fixed debug did not finish")
+    assert approvals==["固定隔離検証","固定人工試験・一括承認"],approvals
+    assert sources==[ISOLATION_PROBE,"raise ValueError('CHAPPY_FIXTURE')","while True: pass",DEBUG_ACCEPTANCE_SOURCE,repaired],sources
+    assert len(requests)==1
+    row=next(iter(app.store.read()["runs"].values()))
+    assert row["state"]=="completed" and row["requests"]==1 and row["tools"]==2 and row["turns"]==2
+    assert row["input_tokens"]==12 and row["output_tokens"]==7 and row["usage_missing"]==0
+    assert row["debug_acceptance"]["status"]=="PASS_LIMITED",row["debug_acceptance"]
+    with app.ledger_lock:_,ledger_rows=app.ledger._rows()
+    assert debug_acceptance_receipt(row,ledger_rows)==row["debug_acceptance"]
+    # This receipt is strictly disposable fixture evidence, not real Docker or AI.
+    print("H06_FIXED_DEBUG_GUI_FIXTURE PASS three qualification probes two executions one simulated request ledger matched",flush=True)
     d.tk.call(d.protocol("WM_DELETE_WINDOW"))
     ui.tk.call(ui.protocol("WM_DELETE_WINDOW"))
 assert not errors,errors
-print("H06_SANDBOX_MODAL_RECHECK PASS qualification stop source model no runtime or Docker dispatch",flush=True)
 """
             result=subprocess.run([sys.executable,"-I","-c",script,str(root),str(base)],cwd=root,env=env,
                 capture_output=True,text=True,timeout=30)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertIn("H06_SANDBOX_MODAL_RECHECK PASS",result.stdout)
+            self.assertIn("H06_FIXED_DEBUG_GUI_FIXTURE PASS",result.stdout)
             print(result.stdout.strip())

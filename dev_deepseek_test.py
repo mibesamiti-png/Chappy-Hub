@@ -1607,6 +1607,43 @@ class IntegratedLaunchEvidenceTests(unittest.TestCase):
         self.assertFalse(receipt["continuity"]["usage_daily"])
         self.assertEqual(receipt["observed_revision"],1)
         self.assertFalse(update_retry_allowed(store.read(),m))
+    def test_update_safety_state_continuity_and_legacy_coverage(self):
+        from app.foundation_interfaces import record_update_intent,measure_update_launch,update_retry_allowed,UPDATE_CONTINUITY_KEYS
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        keys=("github_project_write_holds_v1","github_project_write_reviews_v1",
+              "file_backups","installed_offline_cycle_pilot_v1")
+        self.assertTrue(set(keys)<=set(UPDATE_CONTINUITY_KEYS))
+        for key in keys:
+            with self.subTest(key=key):
+                self.setUp()
+                store=Store(Vault());old,m=self.update.check(self.root,self.reader)
+                store.change(lambda s:s.update({k:{"fixture":"before"} for k in keys}))
+                record_update_intent(store,self.root,old,m,True,100)
+                self.update.apply(self.root,m["manifest_hash"],self.reader)
+                store.change(lambda s:s[key].update(fixture="changed"))
+                receipt=measure_update_launch(store,self.root,101)
+                self.assertEqual(receipt["files_matched"],21)
+                self.assertEqual(receipt["state"],"NEEDS_REVIEW")
+                self.assertFalse(receipt["continuity"][key])
+                self.assertEqual(receipt["continuity_unmeasured"],[])
+                self.assertFalse(update_retry_allowed(store.read(),m))
+                self.assertEqual(store.read()[key],{"fixture":"changed"})
+        self.setUp()
+        store=Store(Vault());old,m=self.update.check(self.root,self.reader)
+        record_update_intent(store,self.root,old,m,True,100)
+        # Simulate a Rev38 intent written before these keys were measured.
+        def legacy(s):
+            for key in keys:del s["integrated_update_intent"]["continuity"][key]
+        store.change(legacy)
+        self.update.apply(self.root,m["manifest_hash"],self.reader)
+        receipt=measure_update_launch(store,self.root,101)
+        self.assertEqual(receipt["files_matched"],21)
+        self.assertEqual(receipt["state"],"NEEDS_REVIEW")
+        self.assertEqual(receipt["continuity_unmeasured"],list(keys))
+        self.assertTrue(all(receipt["continuity"][k] is None for k in keys))
+        self.assertFalse(update_retry_allowed(store.read(),m))
+
     def test_target_restore_has_no_permission_fields(self):
         from app.foundation_interfaces import integrated_target_config
         from app.siwc_protocol import ProtocolError

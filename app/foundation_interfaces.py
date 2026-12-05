@@ -1206,7 +1206,9 @@ def ctl_startup_status_history(comments):
 UPDATE_CONTINUITY_KEYS=("books","selected_conversations","drafts","projects","runs",
                         "usage_daily","usage_project_daily","usage_limits",
                         "ctl_cycle_history","ctl_last_cycle","ctl_runner_folder",
-                        "integrated_github_target","integrated_update_settings")
+                        "integrated_github_target","integrated_update_settings",
+                        "github_project_write_holds_v1","github_project_write_reviews_v1",
+                        "file_backups","installed_offline_cycle_pilot_v1")
 def update_continuity(state):
     return {k:hashlib.sha256(json.dumps(state.get(k),sort_keys=True,ensure_ascii=True,
               separators=(",",":"),allow_nan=False).encode()).hexdigest() for k in UPDATE_CONTINUITY_KEYS}
@@ -1257,15 +1259,20 @@ def measure_update_launch(store,root,now):
         p=update.safe(root,name)
         checks[name]=p.is_file() and p.stat().st_size<=update.MAX_FILE and hashlib.sha256(p.read_bytes()).hexdigest()==digest
     current=update_continuity(state)
-    continuity={k:current[k]==intent["continuity"].get(k) for k in UPDATE_CONTINUITY_KEYS}
-    matched=actual==intent["to"] and all(checks.values()) and all(continuity.values()) and not update.journal(root,update.PENDING).exists()
+    # Older installations did not measure the added safety records. Do not
+    # fabricate their before-update hashes or infer that missing means empty.
+    previous=intent.get("continuity")
+    if not isinstance(previous,dict):raise ValueError("UPDATE_CONTINUITY_FORMAT")
+    unmeasured=[k for k in UPDATE_CONTINUITY_KEYS if k not in previous]
+    continuity={k:current[k]==previous[k] if k in previous else None for k in UPDATE_CONTINUITY_KEYS}
+    matched=actual==intent["to"] and all(checks.values()) and all(v is True for v in continuity.values()) and not update.journal(root,update.PENDING).exists()
     receipt={"schema":"chappy-update-launch-v1","id":intent["id"],"from":intent["from"],"target":intent["to"],
              "observed_revision":actual,"commit":intent["commit"],"manifest_hash":intent["manifest_hash"],
              "automatic_requested":intent["automatic"],"observed_at":now,
              "state":"MATCHED_AT_GUI_LAUNCH" if matched else "NEEDS_REVIEW",
              "files_matched":sum(checks.values()),"files_total":len(checks),
              "mismatched_files":[k for k,v in checks.items() if not v],
-             "continuity":continuity,"helper_restart_verified":False,
+             "continuity":continuity,"continuity_unmeasured":unmeasured,"helper_restart_verified":False,
              "note":"GUI初期化後のローカル照合。自動再起動の主体・API認証・無人運転は未証明。"}
     def record(s):
         if s.get("integrated_update_intent")!=intent:raise ValueError("UPDATE_INTENT_CHANGED")

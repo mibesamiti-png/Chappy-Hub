@@ -192,3 +192,65 @@ class ProjectWriteTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await task
         self.assertEqual(store.read().get("github_project_write_holds_v1"),{})
+
+    async def test_review_current_file_match_explicit_release_only(self):
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        from app.github_project_write_tools import review_write_hold,release_reviewed_write_hold,WRITE_HOLDS,WRITE_REVIEWS
+        import base64
+        store=Store(Vault());b=bridge(store)
+        args={"path":"test.txt","content":"expected","message":"fixture"}
+        async def lost(name,actual):
+            if name=="read_before":return None
+            raise OSError("lost response")
+        with self.assertRaises(OSError):
+            await b.execute(call("write_project_file",args),lost,lambda *_:True)
+        state=["different"];commit=["a"*40];reads=[]
+        def reader(token,url,missing=False):
+            reads.append(url)
+            if "/branches/" in url:return {"name":"chappy-work/test","commit":{"sha":commit[0]}}
+            self.assertIn("ref="+commit[0],url)
+            raw=state[0].encode()
+            return {"type":"file","path":"test.txt","encoding":"base64","size":len(raw),
+                "sha":blob_sha(state[0]),"content":base64.b64encode(raw).decode()}
+        def review():return review_write_hold(store,"owner","repo","chappy-work/test","fixture",reader=reader)
+        before=store.read()
+        self.assertEqual(review()["state"],"HOLD_RETAINED")
+        self.assertEqual(before,store.read())
+        state[0]="expected";first=review()
+        self.assertEqual(first["state"],"CURRENT_RESULT_MATCHED")
+        self.assertFalse(first["original_dispatch_verified"])
+        with self.assertRaises(ProtocolError):release_reviewed_write_hold(store,first,first,approved=False,idle=lambda:True)
+        commit[0]="b"*40
+        with self.assertRaises(ProtocolError):release_reviewed_write_hold(store,first,review(),approved=True,idle=lambda:True)
+        commit[0]="a"*40
+        with self.assertRaises(ProtocolError):release_reviewed_write_hold(store,first,review(),approved=True,idle=lambda:False)
+        self.assertIn(b.scope,store.read()[WRITE_HOLDS])
+        receipt=release_reviewed_write_hold(store,first,review(),approved=True,idle=lambda:True)
+        self.assertEqual(receipt["state"],"CURRENT_RESULT_MATCHED_OWNER_RELEASED")
+        self.assertFalse(receipt["automatic_retry"]);self.assertFalse(receipt["original_dispatch_verified"])
+        self.assertEqual(store.read()[WRITE_HOLDS],{})
+        self.assertEqual(store.read()[WRITE_REVIEWS], [receipt])
+
+    async def test_review_draft_pr_mismatch_and_legacy_hold(self):
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        from app.github_project_write_tools import review_write_hold,WRITE_HOLDS
+        store=Store(Vault());b=bridge(store)
+        async def lost(name,args):
+            if name=="find_pr":return []
+            raise OSError("unknown PR")
+        with self.assertRaises(OSError):
+            await b.execute(call("create_draft_pr",{"title":"title","body":"body"}),lost,lambda *_:True)
+        row={"state":"open","draft":True,"number":42,"title":"title","body":"body",
+            "head":{"ref":"chappy-work/test","sha":"a"*40,"repo":{"full_name":"owner/repo"}},
+            "base":{"ref":"main","repo":{"full_name":"owner/repo"}}}
+        def reader(token,url,missing=False):
+            if "/branches/" in url:return {"name":"chappy-work/test","commit":{"sha":"a"*40}}
+            return [row]
+        def review():return review_write_hold(store,"owner","repo","chappy-work/test","fixture",reader=reader)
+        self.assertEqual(review()["state"],"CURRENT_RESULT_MATCHED")
+        row["head"]["repo"]["full_name"]="foreign/repo"
+        self.assertEqual(review()["state"],"HOLD_RETAINED")
+        store.change(lambda s:s[WRITE_HOLDS][b.scope].update(schema=1))
+        self.assertEqual(review()["state"],"MANUAL_REVIEW_REQUIRED")

@@ -21,6 +21,17 @@ def blob_sha(content):
     return hashlib.sha1(("blob %d\0"%len(raw)).encode()+raw).hexdigest()
 
 WRITE_HOLDS="github_project_write_holds_v1"
+WRITE_REVIEWS="github_project_write_reviews_v1"
+
+def _text_sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+def _valid_write_path(path):
+    return (isinstance(path,str) and bool(path) and len(path)<=512 and "\\" not in path
+        and not any(ord(c)<32 for c in path)
+        and all(p not in ("",".","..") for p in path.split("/"))
+        and path.split("/")[0].lower() not in (".github",".git")
+        and not any(p.lower() in (".env",".gitmodules") for p in path.split("/")))
 
 class ProjectWriteTools:
     def __init__(self,owner,repo,branch,base="main",*,store=None):
@@ -50,7 +61,11 @@ class ProjectWriteTools:
         self._write_uncertain=True
         if self.store is None:return
         from uuid import uuid4
-        intent={"schema":1,"id":uuid4().hex,"operation":name,
+        target=({"path":actual["path"],"blob_sha":blob_sha(actual["content"]),
+            "content_sha256":_text_sha(actual["content"])} if name=="write_project_file" else
+            {"base":actual["base"],"title_sha256":_text_sha(actual["title"]),
+             "body_sha256":_text_sha(actual["body"])})
+        intent={"schema":2,"id":uuid4().hex,"operation":name,"target":target,
             "scope":self.scope,"state":"OUTCOME_UNVERIFIED",
             "request_sha256":hashlib.sha256(json.dumps(actual,sort_keys=True,
                 ensure_ascii=True,separators=(",",":")).encode("ascii")).hexdigest()}
@@ -129,10 +144,7 @@ class ProjectWriteTools:
         self.used.add(cid)
         if name=="write_project_file":
             path=args["path"]
-            if (not path or len(path)>512 or "\\" in path or any(ord(c)<32 for c in path)
-                    or any(p in ("",".","..") for p in path.split("/"))
-                    or path.split("/")[0].lower() in (".github",".git")
-                    or any(p.lower() in (".env",".gitmodules") for p in path.split("/"))):
+            if not _valid_write_path(path):
                 raise ProtocolError("restricted or invalid path")
             if len(args["content"].encode("utf-8"))>16384 or "\x00" in args["content"] or not args["message"].strip() or len(args["message"])>200:
                 raise ProtocolError("invalid file content or commit message")
@@ -186,6 +198,93 @@ def rest_json(token,url,missing=False):
     if len(raw)>262144:raise ProtocolError("GitHub read result too large")
     try:return json.loads(raw)
     except ValueError:raise ProtocolError("invalid GitHub response") from None
+
+def review_write_hold(store,owner,repo,branch,token,*,reader=rest_json):
+    """Trusted host GET-only inspection. Match current bytes, never infer
+    that the original request completed, and never replay a mutation."""
+    bridge=ProjectWriteTools(owner,repo,branch,store=store)
+    if not valid_github_token(token):raise ProtocolError("GitHub read credential required")
+    rows=store.read().get(WRITE_HOLDS,{})
+    if not isinstance(rows,dict):raise ProtocolError("invalid saved write holds")
+    hold=rows.get(bridge.scope)
+    if hold is None:return {"state":"NO_HOLD","scope":bridge.scope}
+    if (not isinstance(hold,dict) or hold.get("schema")!=2 or hold.get("scope")!=bridge.scope
+            or hold.get("state")!="OUTCOME_UNVERIFIED"
+            or not re.fullmatch(r"[0-9a-f]{32}",str(hold.get("id","")))
+            or not re.fullmatch(r"[0-9a-f]{64}",str(hold.get("request_sha256","")))):
+        return {"state":"MANUAL_REVIEW_REQUIRED","scope":bridge.scope}
+    target=hold.get("target")
+    operation=hold.get("operation")
+    if not isinstance(target,dict):raise ProtocolError("invalid write review target")
+    api="https://api.github.com/repos/"+owner+"/"+repo
+    if operation=="write_project_file":
+        if (set(target)!={"path","blob_sha","content_sha256"} or not _valid_write_path(target["path"])
+                or not re.fullmatch(r"[0-9a-f]{40}",str(target["blob_sha"]))
+                or not re.fullmatch(r"[0-9a-f]{64}",str(target["content_sha256"]))):
+            raise ProtocolError("invalid file review target")
+    elif operation=="create_draft_pr":
+        if set(target)!={"base","title_sha256","body_sha256"}:raise ProtocolError("invalid PR review target")
+        ProjectWriteTools(owner,repo,branch,target["base"])
+        if not all(re.fullmatch(r"[0-9a-f]{64}",str(target[k])) for k in ("title_sha256","body_sha256")):
+            raise ProtocolError("invalid PR review hashes")
+    else:raise ProtocolError("invalid write review operation")
+    ref=reader(token,api+"/branches/"+quote(branch,safe=""))
+    try:
+        commit=ref["commit"]["sha"]
+        if ref["name"]!=branch or not re.fullmatch(r"[0-9a-f]{40}",commit):raise ValueError()
+    except (KeyError,ValueError,TypeError,AttributeError):raise ProtocolError("branch review not verified") from None
+    matched=False;observed=None
+    if operation=="write_project_file":
+        obj=reader(token,api+"/contents/"+quote(target["path"],safe="/")+"?"+urlencode({"ref":commit}),True)
+        if obj is not None:
+            try:
+                if obj["type"]!="file" or obj["path"]!=target["path"] or obj["encoding"]!="base64":raise ValueError()
+                raw=base64.b64decode("".join(obj["content"].split()),validate=True)
+                content=raw.decode("utf-8")
+                if len(raw)>16384 or obj["size"]!=len(raw) or obj["sha"]!=blob_sha(content):raise ValueError()
+                observed={"blob_sha":obj["sha"],"content_sha256":_text_sha(content)}
+                matched=all(observed[k]==target[k] for k in observed)
+            except (KeyError,ValueError,TypeError,AttributeError):raise ProtocolError("file review not verified") from None
+    else:
+        candidates=reader(token,api+"/pulls?"+urlencode({"state":"open","head":owner+":"+branch,"base":target["base"],"per_page":10}))
+        if not isinstance(candidates,list):raise ProtocolError("invalid PR review list")
+        if len(candidates)==1:
+            row=candidates[0]
+            try:
+                head,base=row["head"],row["base"]
+                if (row["state"]=="open" and row["draft"] is True and type(row["number"]) is int and row["number"]>0
+                    and head["ref"]==branch and head["sha"]==commit and base["ref"]==target["base"]
+                    and head["repo"]["full_name"].lower()==(owner+"/"+repo).lower()
+                    and base["repo"]["full_name"].lower()==(owner+"/"+repo).lower()):
+                    observed={"number":row["number"],"title_sha256":_text_sha(row["title"]),
+                        "body_sha256":_text_sha(row["body"] or "")}
+                    matched=all(observed[k]==target[k] for k in ("title_sha256","body_sha256"))
+            except (KeyError,ValueError,TypeError,AttributeError):raise ProtocolError("PR review not verified") from None
+    if store.read().get(WRITE_HOLDS,{}).get(bridge.scope)!=hold:raise ProtocolError("write hold changed during review")
+    return {"state":"CURRENT_RESULT_MATCHED" if matched else "HOLD_RETAINED",
+        "scope":bridge.scope,"hold":hold,"commit":commit,"observed":observed,
+        "original_dispatch_verified":False,"automatic_retry":False}
+
+def release_reviewed_write_hold(store,first,second,*,approved,idle):
+    """Trusted owner-thread action only: two matching GET observations and
+    explicit approval. Does not grant future writes or certify old execution."""
+    if approved is not True or not idle() or first!=second or first.get("state")!="CURRENT_RESULT_MATCHED":
+        raise ProtocolError("write hold release not approved or evidence changed")
+    hold=first["hold"];scope=first["scope"]
+    if hold.get("schema")!=2 or hold.get("scope")!=scope or first.get("original_dispatch_verified") is not False:
+        raise ProtocolError("invalid write review")
+    def settle(state):
+        rows=state.get(WRITE_HOLDS,{})
+        if not idle() or not isinstance(rows,dict) or rows.get(scope)!=hold:
+            raise ProtocolError("write hold changed")
+        receipt={"state":"CURRENT_RESULT_MATCHED_OWNER_RELEASED","scope":scope,
+            "intent_id":hold["id"],"commit":first["commit"],"operation":hold["operation"],
+            "original_dispatch_verified":False,"automatic_retry":False}
+        state[WRITE_REVIEWS]=(state.get(WRITE_REVIEWS,[])+[receipt])[-100:]
+        del rows[scope]
+        return receipt
+    return store.change(settle)
+
 
 @asynccontextmanager
 async def open_project_write_tools(executable,owner,repo,branch,base,token,*,store):

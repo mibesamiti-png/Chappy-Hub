@@ -128,7 +128,7 @@ async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:F
         request["tools"]=[{"type":"namespace","name":"github","description":"Scoped GitHub operations; each operation requires explicit approval","tools":definitions}]
     if local_tools and max_calls:
         request.setdefault("tools",[]).append(local_tools.definition())
-    seen=set()
+    seen=set();used_calls=0
     for step in range(max_calls+1):
         if stopped():
             raise ProtocolError("stopped before next request")
@@ -144,27 +144,40 @@ async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:F
             if not answer.strip():
                 raise ProtocolError("empty answer")
             return answer
-        if step>=max_calls or len(calls)!=1 or stopped():
-            raise ProtocolError("tool budget exhausted or multiple calls refused")
-        call=calls[0]
-        name=call.get("name")
-        cid=call.get("call_id")
-        is_local=bool(local_tools and call.get("namespace")=="local" and name in local_tools.names)
-        if not isinstance(name,str) or (name not in handlers and not is_local) or not isinstance(cid,str) or cid in seen:
-            raise ProtocolError("unexpected or repeated tool call")
-        seen.add(cid)
-        on_tool()
-        if is_local:
-            result=await asyncio.to_thread(local_tools.execute,call,approve)
-        else:
-            bridge,invoke=handlers[name]
-            if name=="get_file_contents":
-                result=await bridge.execute(call,invoke,lambda args:approve(name,args))
+        if stopped():raise ProtocolError("stopped before tool execution")
+        if used_calls+len(calls)>max_calls:raise ProtocolError("tool budget exhausted")
+        if len(calls)>1:
+            # Only the v2 read-only review route may accept a grouped reply.
+            # No general-purpose parallel execution or mixed write admission.
+            from app.ai_collaboration import DevelopmentBatchTools
+            if readers or type(local_tools) is not DevelopmentBatchTools or local_tools.stage!=2:
+                raise ProtocolError("multiple calls refused outside fixed read-only review")
+            local_tools.validate_review_reads(calls)
+        admitted=[];ids=set()
+        for call in calls:
+            name=call.get("name");cid=call.get("call_id")
+            is_local=bool(local_tools and call.get("namespace")=="local" and isinstance(name,str) and name in local_tools.names)
+            if (not isinstance(name,str) or (name not in handlers and not is_local) or
+                not isinstance(cid,str) or not cid or cid in seen or cid in ids):
+                raise ProtocolError("unexpected or repeated tool call")
+            ids.add(cid);admitted.append((call,name,is_local))
+        seen.update(ids)
+        outputs=[]
+        for call,name,is_local in admitted:
+            if stopped():raise ProtocolError("stopped before tool execution")
+            on_tool();used_calls+=1
+            if is_local:
+                result=await asyncio.to_thread(local_tools.execute,call,approve)
             else:
-                result=await bridge.execute(call,invoke,approve)
+                bridge,invoke=handlers[name]
+                if name=="get_file_contents":
+                    result=await bridge.execute(call,invoke,lambda args:approve(name,args))
+                else:
+                    result=await bridge.execute(call,invoke,approve)
+            outputs.append(result)
         request["input"].extend(deepcopy(items))
-        request["input"].append(result)
-        if step+1==max_calls:
+        request["input"].extend(outputs)
+        if used_calls==max_calls:
             request.pop("tools",None)
     raise ProtocolError("tool budget exhausted")
 

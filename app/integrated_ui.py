@@ -1940,6 +1940,11 @@ class IntegratedApp(FoundationApp):
                     if runtime.data["state"]=="queued":runtime.state("needs_review")
                     result={"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],
                             "results":runtime.data.get("batch_results",[]),"error":str(e) if isinstance(e,ProtocolError) else "ジョブ処理エラー"}
+                # Preserve completed measurements and exact counters on every terminal path.
+                result["completed"]=sum(x.get("status")=="PASS" for x in result["results"])
+                result["total"]=len(plan["jobs"]);result["requests"]=runtime.data["requests"]
+                result["usage_missing"]=runtime.data["usage_missing"]
+                runtime.data["batch_operations"]=list(scoped_events)
                 messages.append(("counts",(runtime.data["turns"],budget.turns,runtime.data["requests"])))
                 result["limited_auto"]=limited;result["observed_operations"]=list(scoped_events)
                 result["report_status"]="NOT_REQUESTED"

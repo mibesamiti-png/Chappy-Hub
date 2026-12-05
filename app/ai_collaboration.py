@@ -480,6 +480,34 @@ class DevelopmentBatchTools:
         if stage==0 and not self.reads:self.names.discard("local_read")
     def definition(self):
         d=self.local.definition();d["tools"]=[x for x in d["tools"] if x["name"] in self.names];return d
+    def read_digest(self,path):
+        expected=self.reads.get(path)
+        if path==self.job["objective_path"] and self.stage in (1,2):
+            writes=[x for x in self.events if x.get("job")==self.job["id"] and x.get("tool")=="local_write"]
+            if writes:expected=writes[-1]["sha256"]
+        return expected
+    def validate_review_reads(self,calls):
+        """Preflight the complete group before any local read. execute rechecks each."""
+        from app.siwc_protocol import ProtocolError
+        if self.stage!=2 or not 2<=len(calls)<=3:raise ProtocolError("v2 review group refused")
+        def unique(pairs):
+            d=dict(pairs)
+            if len(d)!=len(pairs):raise ValueError()
+            return d
+        paths=set();w=self.local.workspace
+        with w.lock:
+            for call in calls:
+                self.check()
+                if call.get("namespace")!="local" or call.get("name")!="local_read" or call.get("status")!="completed":
+                    raise ProtocolError("v2 review group refused")
+                try:args=json.loads(call.get("arguments",""),object_pairs_hook=unique)
+                except (ValueError,TypeError):raise ProtocolError("v2 review group refused") from None
+                if type(args) is not dict or set(args)!={"path"} or type(args["path"]) is not str:
+                    raise ProtocolError("v2 review group refused")
+                path=args["path"];expected=self.read_digest(path)
+                if path in paths or not expected or batch_file_digest(w,path)!=expected:
+                    raise ProtocolError("v2 review group refused")
+                paths.add(path)
     def execute(self,call,approve):
         import hashlib
         from app.siwc_protocol import ProtocolError
@@ -496,10 +524,7 @@ class DevelopmentBatchTools:
         path=args["path"];target=self.job["objective_path"]
         with w.lock:
             if name=="local_read":
-                expected=self.reads.get(path)
-                if path==target and self.stage in (1,2):
-                    writes=[x for x in self.events if x.get("job")==self.job["id"] and x.get("tool")=="local_write"]
-                    if writes:expected=writes[-1]["sha256"]
+                expected=self.read_digest(path)
                 if set(args)!={"path"} or not expected or batch_file_digest(w,path)!=expected:
                     raise ProtocolError("v2未承認・変更済みファイルの読み取り")
                 def allowed(action,detail):
@@ -788,6 +813,11 @@ def fixed_acceptance_diagnostic(snapshot,result,runtime):
     errors={"v2未承認・変更済みファイルの読み取り":"READ_SCOPE_OR_DIGEST",
             "v2承認範囲外の操作":"TOOL_SCOPE",
             "unexpected or repeated tool call":"UNEXPECTED_TOOL_CALL",
+            "tool budget exhausted":"TOOL_BUDGET_EXHAUSTED",
+            "tool budget exhausted or multiple calls refused":"TOOL_GROUP_OR_BUDGET_LEGACY",
+            "multiple calls refused outside fixed read-only review":"TOOL_GROUP_REFUSED",
+            "v2 review group refused":"REVIEW_GROUP_REFUSED",
+            "stopped before tool execution":"STOP_BEFORE_TOOL",
             "v2書込範囲・編集前状態・回数が不正です":"WRITE_SCOPE_OR_DIGEST",
             "プロジェクトの承認範囲が変更されました":"PROJECT_SCOPE_CHANGED",
             "ジョブ処理エラー":"LOCAL_PROCESSING"}

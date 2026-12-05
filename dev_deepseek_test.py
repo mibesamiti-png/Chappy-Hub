@@ -1090,6 +1090,49 @@ class DevelopmentBatchTests(unittest.TestCase):
         self.assertEqual(report["error_code"],"OTHER_ERROR");self.assertIsNone(report["last_job"])
         self.assertNotIn("PRIVATE",json.dumps(report))
         self.assertEqual(fixed_acceptance_diagnostic(dict(snap,commit="bad"),result,run)["state"],"UNAVAILABLE")
+    def test_review_group_preflight_and_transport_budget(self):
+        import asyncio,hashlib
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.ai_collaboration import DevelopmentBatchTools
+        from app.siwc_desktop_core import turn
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();ws=Workspace(root,Store(Vault()),"p")
+            for name in ("input.txt","output.txt"):(root/name).write_bytes(name.encode())
+            sha=lambda name:hashlib.sha256(name.encode()).hexdigest()
+            job={"id":"source","objective_path":"output.txt","read_files":[{"path":"input.txt","sha256":sha("input.txt")}]}
+            writes=[{"job":"source","tool":"local_write","sha256":sha("output.txt")}]
+            def call(path,cid,name="local_read"):
+                return {"type":"function_call","status":"completed","namespace":"local","name":name,"call_id":cid,
+                    "arguments":json.dumps({"path":path})}
+            a,b=call("input.txt","a"),call("output.txt","b")
+            def run(group,max_calls=3,stage=2,second=None):
+                events=list(writes);counts=[];requests=[]
+                tools=DevelopmentBatchTools(LocalTools(ws,{"send_files":True,"write":False}),job,stage,[],lambda:None,events)
+                async def infer(req):
+                    requests.append(req)
+                    if len(requests)==1:return {"status":"completed","output":group}
+                    if len(requests)==2 and second:return {"status":"completed","output":second}
+                    return response("ok")
+                async def execute():
+                    return await turn([],"fixture","g",[{"slug":"g"}],infer,max_calls=max_calls,local_tools=tools,on_tool=lambda:counts.append(1))
+                return execute,events,counts,requests
+            execute,events,counts,requests=run([a,b])
+            self.assertEqual(asyncio.run(execute()),"ok")
+            self.assertEqual(len(counts),2);self.assertEqual(len(events),3)
+            self.assertEqual([x["call_id"] for x in requests[1]["input"] if x.get("type")=="function_call_output"],["a","b"])
+            for group,limit,stage in (([a,b],1,2),([a,b],3,0),([a,call("other.txt","b")],3,2),
+                ([a,call("output.txt","a")],3,2),([a,call("output.txt","b","local_write")],3,2)):
+                execute,events,counts,requests=run(group,limit,stage)
+                with self.assertRaises(ProtocolError):asyncio.run(execute())
+                self.assertEqual(counts,[]);self.assertEqual(events,writes)
+            execute,events,counts,requests=run([a,b],second=[call("input.txt","c"),call("output.txt","d")])
+            with self.assertRaisesRegex(ProtocolError,"tool budget exhausted"):asyncio.run(execute())
+            self.assertEqual(len(counts),2)
     def test_v2_design_without_inputs_exposes_no_tools(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path

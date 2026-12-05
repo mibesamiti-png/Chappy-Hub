@@ -326,9 +326,14 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                     item=dict(type="function_call",status="completed",name=op[0],call_id="fixture-"+jid+str(stage),
                         arguments=json.dumps(op[1]))
                     if provider=="GPT":item["namespace"]="local"
+                    if (jid,stage)==("source",2):
+                        # Real acceptance stopped at this grouped read reply.
+                        # Both file reads are preapproved and counted separately.
+                        return dict(status="completed",output=[item,dict(item,call_id="fixture-source-input",arguments=json.dumps({"path":"sample-data.json"}))],usage=dict(input_tokens=2,output_tokens=3))
                 else:
                     assert step==(1 if op else 0)
                     if op:assert any(x.get("type")=="function_call_output" for x in req["input"])
+                    if (jid,stage)==("source",2):assert sum(x.get("type")=="function_call_output" for x in req["input"])==2
                     if boundary_case and (jid,stage,step)==("data",2,1):
                         final_response_ready.set()
                         assert finish_response.wait(8),"GUI did not release held fixture response"
@@ -407,7 +412,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                 (root.parent/"owner-boundary-run.json").write_text(json.dumps(run),encoding="utf-8")
             else:
                 assert run["state"]=="completed",run.get("batch_summary")
-                assert run["turns"]==6 and run["requests"]==11 and run["tools"]==5 and run["usage_missing"]==0
+                assert run["turns"]==6 and run["requests"]==11 and run["tools"]==6 and run["usage_missing"]==0
                 assert receipt["status"]=="PASS_LIMITED" and receipt["checkpoint_reload_verified"] is True,receipt
                 assert receipt["ledger"]["state"]=="LOCAL_LEDGER_MATCHED",receipt
                 assert receipt["ledger"]["provider_requests"]=={"GPT":7,"DeepSeek":4}
@@ -438,6 +443,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             diagnostic=run["fixed_acceptance_diagnostic"]
             assert diagnostic["completed_stages"]==(3 if boundary_case else 6),diagnostic
             assert diagnostic["requests"]==(5 if boundary_case else 11),diagnostic
+            assert diagnostic["measured_jobs"]==(1 if boundary_case else 2),diagnostic
             assert diagnostic["external_delivery"]=="NOT_REQUESTED"
             diagnostic_frame=next(view.nametowidget(t) for t in notebook.tabs() if notebook.tab(t,"text")=="共有用デバッグ報告")
             diagnostic_widget=next(w for w in descendants(diagnostic_frame) if isinstance(w,tk.Text))
@@ -453,7 +459,7 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             if boundary_case:
                 print("H10_BATCH_OWNER_BOUNDARY PASS one job saved five requests second job not started",flush=True)
             else:
-                print("H05_BATCH_GUI_COMPLETE PASS two jobs six stages eleven requests five tools one initial approval",flush=True)
+                print("H05_BATCH_GUI_COMPLETE PASS two jobs six stages eleven requests six tools one initial approval",flush=True)
         app.token=None;app.enabled.set(False);app.deepseek_key=None
     elif phase=="boundary-reopen":
         import json

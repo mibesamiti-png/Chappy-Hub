@@ -162,6 +162,47 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                 assert set(app.store.read()["projects"])==set(before_projects)|{pid}
                 assert not app.store.read().get("runs")
                 print("H05_PREPARATION_RECHECK PASS stale model key busy no orphan project",flush=True)
+            # Verify the preparation path, not real Docker execution. The
+            # executable is a non-executable fixture and network/process audit remains active.
+            previous_cfg=app.store.read().get("sandbox_settings")
+            fake_docker=root.parent/"docker.exe";fake_docker.write_bytes(b"fixture-not-executable")
+            cfg={"docker":str(fake_docker),"image":"sha256:"+"a"*64}
+            def save_cfg(value):
+                def change(s):
+                    if value is None:s.pop("sandbox_settings",None)
+                    else:s["sandbox_settings"]=dict(value)
+                app.store.change(change)
+            try:
+                with patch("tkinter.filedialog.askdirectory",side_effect=AssertionError("automatic Docker folder picker")), \
+                        patch("app.ai_collaboration.create_development_acceptance_project",return_value="docker-fixture-project") as create, \
+                        patch.object(app,"batch_dialog") as open_docker:
+                    save_cfg(None)
+                    with patch.object(app,"approve_dialog") as approve:
+                        try:app.prepare_development_acceptance(docker_test=True,automatic=True)
+                        except ProtocolError:pass
+                        else:raise AssertionError("missing Docker configuration accepted")
+                        approve.assert_not_called()
+                    save_cfg(cfg)
+                    with patch.object(app,"approve_dialog",return_value=False):app.prepare_docker_acceptance()
+                    create.assert_not_called();open_docker.assert_not_called()
+                    def changed_docker(name,args):
+                        assert args["saved_isolation"]==cfg
+                        save_cfg(dict(cfg,image="sha256:"+"b"*64))
+                        return True
+                    with patch.object(app,"approve_dialog",side_effect=changed_docker):
+                        try:app.prepare_docker_acceptance()
+                        except ProtocolError:pass
+                        else:raise AssertionError("stale Docker configuration accepted")
+                    create.assert_not_called();open_docker.assert_not_called()
+                    save_cfg(cfg)
+                    with patch.object(app,"approve_dialog",return_value=True) as approve:
+                        app.prepare_docker_acceptance()
+                    assert approve.call_args.args[1]["saved_isolation"]==cfg
+                    create.assert_called_once_with(app.store,str(app.store.vault.path.parent))
+                    open_docker.assert_called_once_with(acceptance="docker-fixture-project",docker_test=True,automatic=True)
+                print("H12_AUTO_DOCKER_PREPARATION PASS missing/stale/refused config no project; fixed saved scope",flush=True)
+            finally:
+                save_cfg(previous_cfg);fake_docker.unlink()
         elif not automatic_case:
             pid=create_development_acceptance_project(app.store,root.parent)
         with patch("app.github_project_write_tools.fetch_development_acceptance_plan",return_value=snap) as fetch:
@@ -417,6 +458,7 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                     self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
                     self.assertIn("H05_BATCH_GUI_COMPLETE PASS",run.stdout)
                     self.assertIn("H12_AUTO_SUMMARY PASS clean",run.stdout)
+                    self.assertIn("H12_AUTO_DOCKER_PREPARATION PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)
                 print(run.stdout.strip())
 

@@ -159,7 +159,7 @@ class IntegratedApp(FoundationApp):
         researchbar=ttk.Frame(root,padding=(8,2));researchbar.pack(fill="x",before=left.master)
         ttk.Button(researchbar,text="研究・開発の進捗",command=lambda:self.safe(self.research_dashboard_dialog)).pack(side="left")
         ttk.Button(researchbar,text="連続開発の自動受入",command=lambda:self.safe(lambda:self.prepare_development_acceptance(automatic=True))).pack(side="left",padx=4)
-        ttk.Button(researchbar,text="隔離Python実機受入",command=lambda:self.safe(lambda:self.prepare_development_acceptance(docker_test=True))).pack(side="left",padx=4)
+        ttk.Button(researchbar,text="隔離Python実機受入",command=lambda:self.safe(self.prepare_docker_acceptance)).pack(side="left",padx=4)
         ttk.Button(researchbar,text="GitHub書込保留",command=lambda:self.safe(self.github_write_hold_dialog)).pack(side="left",padx=4)
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
@@ -1226,11 +1226,28 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
         d.protocol("WM_DELETE_WINDOW",close);poll()
 
+    def prepare_docker_acceptance(self):
+        # Reuse an explicitly saved sandbox configuration when present. With
+        # no saved configuration keep the existing manual setup path available.
+        cfg=self.store.read().get("sandbox_settings",{})
+        return self.prepare_development_acceptance(docker_test=True,automatic=bool(cfg.get("docker") and cfg.get("image")))
+
     def prepare_development_acceptance(self,docker_test=False,*,automatic=False):
         from tkinter import filedialog
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,create_development_acceptance_project
         target=DOCKER_ACCEPTANCE_TARGET if docker_test else DEVELOPMENT_ACCEPTANCE_TARGET
-        if automatic and docker_test:raise ProtocolError("Docker受入には個別の環境設定が必要です")
+        automatic_docker=bool(automatic and docker_test)
+        def saved_docker():
+            if not automatic_docker:return None
+            from app.foundation_python import IsolatedPython
+            cfg=self.store.read().get("sandbox_settings",{})
+            docker,image=cfg.get("docker"),cfg.get("image")
+            if not isinstance(docker,str) or not docker or not isinstance(image,str) or not image:
+                raise ProtocolError("保存済みの信頼済みDocker設定が必要です")
+            # Constructor checks local path and ID only. No engine invocation,
+            # image acquisition or qualification before explicit execution consent.
+            IsolatedPython(docker,image)
+            return (docker,image)
 
         def preparation_state():
             if (not self.update_idle() or getattr(self,"acceptance_preparing",False)):
@@ -1241,7 +1258,7 @@ class IntegratedApp(FoundationApp):
                 raise ProtocolError("HubのGitHub読取認証・GPTモデル・DeepSeekキーが必要です")
             models=tuple((m.get("slug"),m.get("display_name")) for m in self.catalog)
             # Credentials are held only in this call; never include them in the dialog or a report.
-            return (repo,self.token,models,self.deepseek_key)
+            return (repo,self.token,models,self.deepseek_key,saved_docker())
 
         initial=preparation_state()
         def recheck():
@@ -1258,19 +1275,20 @@ class IntegratedApp(FoundationApp):
             recheck()
             self.acceptance_preparing=True
             approved=self.approve_dialog("固定人工連続開発の準備",{"target":target,"parent":parent,
-                "note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行は次の一括承認まで行わない。"})
+                "saved_isolation":dict(zip(("docker","image"),initial[-1])) if automatic_docker else None,
+                "note":"専用の空フォルダを登録し、固定GitHub指示書を取得。既存ファイル変更なし。AI実行・Docker検証は次の一括承認まで行わない。"})
         finally:self.acceptance_preparing=False
         if not approved:return
         # Both Tk prompts run an event loop; recheck before any project mutation.
         recheck()
         pid=create_development_acceptance_project(self.store,parent)
-        if automatic:self.batch_dialog(acceptance=pid,docker_test=False,automatic=True)
+        if automatic:self.batch_dialog(acceptance=pid,docker_test=docker_test,automatic=True)
         else:self.batch_dialog(acceptance=pid,docker_test=docker_test)
 
     def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False):
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan,fetch_docker_acceptance_plan
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance
-        if automatic and (not acceptance or docker_test):raise ProtocolError("自動受入は固定人工連続開発のみです")
+        if automatic and not acceptance:raise ProtocolError("自動受入は固定人工試験のみです")
         if docker_test and not acceptance:raise ProtocolError("専用人工フォルダが必要です")
         acceptance_target=DOCKER_ACCEPTANCE_TARGET if docker_test else DEVELOPMENT_ACCEPTANCE_TARGET
         from app.github_mcp_bridge import GitHubReadBridge
@@ -1307,12 +1325,19 @@ class IntegratedApp(FoundationApp):
         from app.foundation_python import IsolatedPython,IsolationSession
         import shutil
         sandbox=self.store.read().get("sandbox_settings",{})
+        auto_docker_settings=(sandbox.get("docker"),sandbox.get("image")) if automatic and docker_test else None
         docker=tk.StringVar(value=sandbox.get("docker",shutil.which("docker") or ""))
         image=tk.StringVar(value=sandbox.get("image",""))
         isolation=ttk.LabelFrame(d,text="Python実行判定を含む場合のみ（固定隔離検証を実行前に自動実施）")
         isolation.pack(fill="x")
-        ttk.Entry(isolation,textvariable=docker).pack(fill="x")
-        ttk.Entry(isolation,textvariable=image).pack(fill="x")
+        for var in (docker,image):
+            entry=ttk.Entry(isolation,textvariable=var);entry.pack(fill="x")
+            if auto_docker_settings is not None:entry.configure(state="readonly")
+        def check_auto_docker(state):
+            if auto_docker_settings is None:return
+            cfg=state.get("sandbox_settings",{})
+            if not all(isinstance(x,str) and x for x in auto_docker_settings) or (docker.get(),image.get())!=auto_docker_settings or (cfg.get("docker"),cfg.get("image"))!=auto_docker_settings:
+                raise ProtocolError("保存済みDocker設定が変化しました。自動受入を終了して設定を確認してください")
         publish=tk.BooleanVar(value=False)
         publish_check=ttk.Checkbutton(d,text="終了後にGitHubへ最小測定結果を報告（私有ログなし・別途承認）",variable=publish);publish_check.pack(anchor="w")
         if acceptance:publish_check.configure(state="disabled")
@@ -1560,6 +1585,7 @@ class IntegratedApp(FoundationApp):
                         raise ProtocolError("限定モードには重複しない未作成の成果ファイルが必要です: "+job["id"])
                 targets.append(target)
             runner=None;qualification=IsolationSession()
+            check_auto_docker(self.store.read())
             if v2 and any(j["objective"]["kind"]=="python_stdout" for j in plan["jobs"][start_index:]):
                 runner=IsolatedPython(docker.get(),image.get())
             report_config=None
@@ -1598,6 +1624,7 @@ class IntegratedApp(FoundationApp):
             finally:confirming[0]=False
             if not accepted or control.stop.is_set() or boundary.is_set() or not d.winfo_exists():return
             fresh=self.store.read()
+            check_auto_docker(fresh)
             if (active.is_set() or self.scheduler.jobs or self.scheduler.updating or self.busy or
                 self.lab_open or self.ctl_active.is_set() or not connection_current() or
                 loaded!=[snap] or loaded_project[0]!=pid or selected_pid()!=pid or
@@ -1622,6 +1649,7 @@ class IntegratedApp(FoundationApp):
                 # under the same Store lock. It is reentrant inside Runtime.
                 with self.store.lock:
                     latest=self.store.read()
+                    check_auto_docker(latest)
                     if latest.get("projects",{}).get(pid)!=project:
                         raise ProtocolError("実行の直前にプロジェクト設定が変わりました")
                     latest_runs=latest.get("runs",{})

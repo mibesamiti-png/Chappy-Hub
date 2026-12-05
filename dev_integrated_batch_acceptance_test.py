@@ -207,6 +207,19 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
                     open_docker.assert_called_once_with(acceptance="docker-fixture-project",docker_test=True,automatic=True)
                 print("H12_AUTO_DOCKER_PREPARATION PASS missing/stale/refused config no project; fixed saved scope",flush=True)
             finally:
+                from app.foundation_python import IsolatedPython
+                runner=IsolatedPython(cfg["docker"],cfg["image"])
+                q={"qualified":True,"image":runner.image,"backend":"docker-linux"}
+                save_cfg(None)
+                for receipt,stopped in ((dict(q,qualified=False),False),(q,True),(dict(q,image="sha256:"+"b"*64),False)):
+                    try:app.save_qualified_docker(runner,receipt,stopped=lambda:stopped)
+                    except ProtocolError:pass
+                    else:raise AssertionError("unqualified setting persisted")
+                    assert not app.store.read().get("sandbox_settings")
+                app.save_qualified_docker(runner,q,stopped=lambda:False)
+                from app.foundation_store import Store
+                assert Store(app.store.vault).read()["sandbox_settings"]=={"docker":runner.docker,"image":runner.image}
+                print("H06_QUALIFIED_SETTINGS_PERSISTENCE PASS readback refusal",flush=True)
                 save_cfg(previous_cfg);fake_docker.unlink()
         elif not automatic_case:
             pid=create_development_acceptance_project(app.store,root.parent)
@@ -250,6 +263,14 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             def button(label):
                 return next(w for w in descendants(view) if isinstance(w,ttk.Button) and w.cget("text")==label)
             start=button("承認して連続実行");stop=button("停止")
+            # Reproduce a short desktop viewport; measure actual mapped Tk controls.
+            if phase=="clean":
+                view.geometry("940x600+0+0");ui.update()
+                for w in (start,stop,button("閉じる")):
+                    assert w.winfo_viewable() and w.winfo_height()>1
+                    assert w.winfo_rooty()+w.winfo_height()<=view.winfo_rooty()+view.winfo_height()
+                    assert w.winfo_rootx()+w.winfo_width()<=view.winfo_rootx()+view.winfo_width()
+                print("H10_SHORT_BATCH_CONTROLS PASS 940x600",flush=True)
             if not automatic_case:
                 deadline=time.monotonic()+4
                 while start.instate(("disabled",)) and time.monotonic()<deadline:

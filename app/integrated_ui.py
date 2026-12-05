@@ -1296,6 +1296,19 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
         d.protocol("WM_DELETE_WINDOW",close);poll()
 
+    def save_qualified_docker(self,runner,result,*,stopped):
+        # Remember the exact approved and qualified pair, not a permission or a live capability.
+        if (stopped() or result.get("qualified") is not True or result.get("image")!=runner.image):
+            raise ProtocolError("隔離設定の保存条件を満たしていません")
+        cfg={"docker":runner.docker,"image":runner.image}
+        def save(state):
+            if stopped():raise ProtocolError("隔離検証を停止しました")
+            state["sandbox_settings"]=cfg
+            state["sandbox_last_qualification"]=result
+        self.store.change(save)
+        if self.store.read().get("sandbox_settings")!=cfg:
+            raise ProtocolError("隔離設定の保存・読戻し照合失敗")
+
     def prepare_docker_acceptance(self):
         # Reuse an explicitly saved sandbox configuration when present. With
         # no saved configuration keep the existing manual setup path available.
@@ -1383,7 +1396,7 @@ class IntegratedApp(FoundationApp):
         if acceptance:
             allowed={k:p for k,p in allowed.items() if k==acceptance and p.get("acceptance_fixture") is True}
         if not allowed:raise ProtocolError("外部送信・書込が許可された登録済みローカルプロジェクトが必要です")
-        d=tk.Toplevel(self.root);self.batch_window=d;d.title("GitHub指示書・連続ジョブ");d.geometry("940x760");d.transient(self.root);d.grab_set()
+        d=tk.Toplevel(self.root);self.batch_window=d;d.title("GitHub指示書・連続ジョブ");self.fit_dialog(d,940,760);d.transient(self.root);d.grab_set()
         ttk.Label(d,text=owner+"/"+repo+" / "+branch).pack(anchor="w")
         ttk.Label(d,text="指示書JSONの相対パス").pack(anchor="w")
         path=tk.StringVar(value=acceptance_target["path"] if acceptance else "chappy-jobs.json");pathentry=ttk.Entry(d,textvariable=path);pathentry.pack(fill="x")
@@ -1410,8 +1423,10 @@ class IntegratedApp(FoundationApp):
         image=tk.StringVar(value=sandbox.get("image",""))
         isolation=ttk.LabelFrame(d,text="Python実行判定を含む場合のみ（固定隔離検証を実行前に自動実施）")
         isolation.pack(fill="x")
-        for var in (docker,image):
-            entry=ttk.Entry(isolation,textvariable=var);entry.pack(fill="x")
+        for label,var in (("Docker CLI",docker),("ローカルイメージID (sha256:...)",image)):
+            row=ttk.Frame(isolation);row.pack(fill="x")
+            ttk.Label(row,text=label,width=30).pack(side="left")
+            entry=ttk.Entry(row,textvariable=var);entry.pack(side="left",fill="x",expand=True)
             if auto_docker_settings is not None:entry.configure(state="readonly")
         def check_auto_docker(state):
             if auto_docker_settings is None:return
@@ -1477,7 +1492,7 @@ class IntegratedApp(FoundationApp):
             stop_watch("停止")
             control.stop.set()
         watch_status=tk.StringVar(value="追加指示の確認：OFF")
-        ttk.Label(d,textvariable=watch_status).pack(anchor="w")
+        ttk.Label(d,textvariable=watch_status).pack(anchor="w",before=tabs)
         def stop_watch(reason="OFF"):
             watcher["enabled"]=False
             watch_status.set("追加指示の確認："+reason)
@@ -1922,6 +1937,7 @@ class IntegratedApp(FoundationApp):
                     if runner:
                         messages.append(("progress","固定Docker隔離検証中（AIコードは未実行）"))
                         qualified=qualification.qualify(runner,stopped=control.stop.is_set)
+                        if docker_test:self.save_qualified_docker(runner,qualified,stopped=control.stop.is_set)
                         runtime.data["batch_isolation_qualification"]=qualified
                         runtime.data["batch_isolation_host_os"]=os.name
                         runtime.save()
@@ -1986,7 +2002,7 @@ class IntegratedApp(FoundationApp):
             self.root.clipboard_clear();self.root.clipboard_append(json.dumps(shown[0],ensure_ascii=False,indent=2))
         def copy_log():
             self.root.clipboard_clear();self.root.clipboard_append(log.get("1.0","end-1c"))
-        bar=ttk.Frame(d);bar.pack(fill="x")
+        bar=ttk.Frame(d);bar.pack(fill="x",before=tabs)
         fetchbutton=ttk.Button(bar,text="指示書取得",command=lambda:self.safe(fetch_plan));fetchbutton.pack(side="left")
         startbutton=ttk.Button(bar,text="承認して連続実行",state="disabled",command=lambda:self.safe(start_batch));startbutton.pack(side="left")
         ttk.Button(bar,text="停止",command=stop_all_batch).pack(side="left")
@@ -1995,7 +2011,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(bar,text="会話コピー",command=copy_log).pack(side="left")
         historybutton=ttk.Button(bar,text="過去の実行",command=lambda:self.safe(restore_history));historybutton.pack(side="left")
         ttk.Button(bar,text="閉じる",command=close).pack(side="right")
-        watchbar=ttk.Frame(d);watchbar.pack(fill="x",pady=3)
+        watchbar=ttk.Frame(d);watchbar.pack(fill="x",pady=3,before=tabs)
         watchbutton=ttk.Button(watchbar,text="追加指示を自動確認（最大10回）",command=lambda:self.safe(start_watch));watchbutton.pack(side="left")
         ttk.Button(watchbar,text="自動確認を停止",command=stop_watch).pack(side="left")
         ttk.Button(watchbar,text="取得済み指示を閉じる",command=lambda:(loaded.clear(),resume_data.clear(),status.set("未取得")) if not (confirming[0] or active.is_set()) else None).pack(side="left")
@@ -2280,7 +2296,7 @@ class IntegratedApp(FoundationApp):
         from app.foundation_python import (IsolatedPython,IsolationSession,run_debug_loop,debug_acceptance_receipt,
             DEBUG_ACCEPTANCE_SOURCE,DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,FixedDebugApproval)
         if not self.update_idle():raise ProtocolError("全タスクと他の画面を終了してください")
-        d=tk.Toplevel(self.root);d.title("隔離Python・自動デバッグ候補");d.geometry("940x840")
+        d=tk.Toplevel(self.root);d.title("隔離Python・自動デバッグ候補");self.fit_dialog(d,940,840)
         d.transient(self.root);d.grab_set()
         cfg=self.store.read().get("sandbox_settings",{})
         docker=tk.StringVar(value=cfg.get("docker",shutil.which("docker") or ""))
@@ -2379,7 +2395,7 @@ class IntegratedApp(FoundationApp):
             def work():
                 try:
                     result=qualification.qualify(runner,stopped=stop.is_set)
-                    self.store.change(lambda s:s.__setitem__("sandbox_last_qualification",result))
+                    self.save_qualified_docker(runner,result,stopped=stop.is_set)
                     results.append(result)
                 except Exception as e:
                     qualification.invalidate()
@@ -2392,7 +2408,6 @@ class IntegratedApp(FoundationApp):
             if not confirm("隔離Python（候補・Docker信頼境界）",
                 {"source":code,"image":image.get(),"docker":docker.get(),"timeout":20}):return
             if not qualification.ready(runner) or stop.is_set():return
-            self.store.change(lambda s:s.__setitem__("sandbox_settings",{"docker":docker.get(),"image":image.get()}))
             active.set();set_active(True)
             def work():
                 try:
@@ -2492,15 +2507,16 @@ class IntegratedApp(FoundationApp):
         def close():
             if active.is_set() or confirming[0]:stop.set();return
             d.destroy()
-        bar=ttk.Frame(d);bar.pack(fill="x")
+        bar=ttk.Frame(d);bar.pack(fill="x",before=source)
         verifybutton=ttk.Button(bar,text="固定隔離検証",command=lambda:self.safe(verify));verifybutton.pack(side="left")
         runbutton=ttk.Button(bar,text="承認して隔離実行",state="disabled",command=lambda:self.safe(run));runbutton.pack(side="left")
         debugbutton=ttk.Button(bar,text="自動デバッグ",state="disabled",command=lambda:self.safe(debug));debugbutton.pack(side="left")
         acceptancebutton=ttk.Button(bar,text="固定修正受入",state="disabled",command=lambda:self.safe(lambda:debug(True)));acceptancebutton.pack(side="left")
         ttk.Button(bar,text="停止",command=stop.set).pack(side="left")
-        ttk.Button(bar,text="ログをコピー",command=copy).pack(side="left")
-        ttk.Button(bar,text="修正版をコピー",command=copy_source).pack(side="left")
-        ttk.Button(bar,text="閉じる",command=close).pack(side="right")
+        secondary=ttk.Frame(d);secondary.pack(fill="x",before=source)
+        ttk.Button(secondary,text="ログをコピー",command=copy).pack(side="left")
+        ttk.Button(secondary,text="修正版をコピー",command=copy_source).pack(side="left")
+        ttk.Button(secondary,text="閉じる",command=close).pack(side="right")
         d.protocol("WM_DELETE_WINDOW",close);render()
 
     def update_idle(self):

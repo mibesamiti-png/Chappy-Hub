@@ -655,6 +655,51 @@ def validate_development_acceptance(snapshot):
         raise ProtocolError("固定受入試験の範囲が異なります")
     return plan
 
+# Public maintenance task, separate from the artificial acceptance fixtures.
+MANIFEST_AUDIT_TARGET={"repository":"mibesamiti-png/Chappy-Hub",
+    "branch":"chappy-work/project-manifest-audit-20261206",
+    "commit":"431a072540754a7867e157dbde259bc72e511388",
+    "path":"chappy-jobs-project-audit.json","blob_sha":"63e7b02e08d6c02002d6ec55302e132e6b4ffa1e"}
+
+def validate_manifest_audit_target(snapshot):
+    from app.siwc_protocol import ProtocolError
+    if any(snapshot.get(k)!=v for k,v in MANIFEST_AUDIT_TARGET.items()):
+        raise ProtocolError("公開保守指示の固定コミット・blobが一致しません")
+    plan=validate_batch_plan(json.dumps(snapshot["plan"],ensure_ascii=False))
+    if plan["schema"]!="chappy-jobs-v2" or plan["id"]!="hub-manifest-audit-20261206" or len(plan["jobs"])!=1:
+        raise ProtocolError("公開保守指示の形式が異なります")
+    j=plan["jobs"][0]
+    if j["id"]!="audit" or j["objective_path"]!="audit_candidate_manifest.py" or j["before_sha256"] is not None or j["read_files"] or j["objective"]!={"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"}:
+        raise ProtocolError("公開保守指示の範囲が異なります")
+    return plan
+
+def create_manifest_audit_project(store,parent):
+    """Only a dedicated empty child; called after explicit preparation approval."""
+    from tempfile import mkdtemp
+    from pathlib import Path
+    from app.foundation_projects import register_project,validate_root
+    from app.siwc_protocol import ProtocolError
+    parent=validate_root(parent)
+    with store.lock:
+        state=store.read()
+        matches=[(pid,p) for pid,p in state.get("projects",{}).items() if p.get("prepared_public_job")==MANIFEST_AUDIT_TARGET["commit"]]
+        if matches:
+            if len(matches)!=1:raise ProtocolError("専用プロジェクトの重複")
+            pid,p=matches[0]
+            root=validate_root(p["root"])
+            if (root.parent!=parent or not root.name.startswith("chappy-manifest-audit-") or
+                p.get("permissions")!={"send_files":True,"write":True} or p.get("acceptance_fixture") or
+                any(root.iterdir()) or any(r.get("project")==pid for r in state.get("runs",{}).values())):
+                raise ProtocolError("既存の保守作業・実行記録を確認してください。再作成しません")
+            return pid
+        root=Path(mkdtemp(prefix="chappy-manifest-audit-",dir=parent))
+        try:pid=register_project(store,root,"Hub公開配信の差分検査")
+        except Exception:
+            root.rmdir();raise
+        store.change(lambda s:s["projects"][pid].update(permissions={"send_files":True,"write":True},
+            prepared_public_job=MANIFEST_AUDIT_TARGET["commit"]))
+        return pid
+
 def create_development_acceptance_project(store,parent):
     from tempfile import mkdtemp
     from pathlib import Path

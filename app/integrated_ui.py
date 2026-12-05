@@ -177,6 +177,7 @@ class IntegratedApp(FoundationApp):
         ttk.Checkbutton(reportbar,text="固定受入の共有用報告をGitHubへ自動送信（公開・任意）",variable=self.diagnostic_enabled).pack(side="left")
         self.diagnostic_key_button=ttk.Button(reportbar,text="報告専用トークン設定",command=lambda:self.safe(self.configure_diagnostic_token))
         self.diagnostic_key_button.pack(side="left",padx=4)
+        ttk.Button(reportbar,text="公開配信の差分検査ツール開発",command=lambda:self.safe(self.prepare_manifest_audit)).pack(side="left",padx=4)
         self.capability_label=tk.StringVar(value="")
         ttk.Label(root,textvariable=self.capability_label,padding=(8,2)).pack(fill="x",before=left.master)
         self.restore_key()
@@ -1373,10 +1374,35 @@ class IntegratedApp(FoundationApp):
         if automatic:self.batch_dialog(acceptance=pid,docker_test=docker_test,automatic=True)
         else:self.batch_dialog(acceptance=pid,docker_test=docker_test)
 
-    def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False):
+    def prepare_manifest_audit(self):
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,create_manifest_audit_project
+        from app.foundation_python import IsolatedPython
+        def current():
+            if not self.update_idle() or getattr(self,"acceptance_preparing",False):raise ProtocolError("全タスク終了後に準備してください")
+            if self.repo.get().strip()!=MANIFEST_AUDIT_TARGET["repository"] or not self.enabled.get() or not self.token or not self.catalog or not self.deepseek_key:
+                raise ProtocolError("HubのGitHub読取・GPT・DeepSeek接続設定が必要です")
+            cfg=self.store.read().get("sandbox_settings",{})
+            docker,image=cfg.get("docker"),cfg.get("image")
+            if not docker or not image:raise ProtocolError("保存済みDocker設定が必要です")
+            IsolatedPython(docker,image)
+            return (self.token,self.deepseek_key,self.acceptance_models(),tuple((m["slug"],m["display_name"]) for m in self.catalog),docker,image)
+        initial=current();parent=str(self.store.vault.path.parent)
+        self.acceptance_preparing=True
+        try:
+            approved=self.approve_dialog("公開保守作業の準備",{"target":MANIFEST_AUDIT_TARGET,"parent":parent,
+                "models":list(initial[2]),"note":"公開済み配信情報だけを扱う専用空フォルダを登録（送信・書込許可はこのフォルダのみ）。固定指示を取得。AI送信・Docker実行は次の有限承認まで行いません。外部報告なし。"})
+        finally:self.acceptance_preparing=False
+        if not approved:return
+        if current()!=initial:raise ProtocolError("準備中に設定が変更されました")
+        pid=create_manifest_audit_project(self.store,parent)
+        self.batch_dialog(automatic=True,prepared_project=pid)
+
+    def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False,prepared_project=None):
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan,fetch_docker_acceptance_plan
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance
-        if automatic and not acceptance:raise ProtocolError("自動受入は固定人工試験のみです")
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target
+        if prepared_project and (acceptance or docker_test or not automatic):raise ProtocolError("専用保守作業の設定が不正です")
+        if automatic and not (acceptance or prepared_project):raise ProtocolError("自動準備は固定受入・指定公開保守作業のみです")
         if docker_test and not acceptance:raise ProtocolError("専用人工フォルダが必要です")
         acceptance_target=DOCKER_ACCEPTANCE_TARGET if docker_test else DEVELOPMENT_ACCEPTANCE_TARGET
         from app.github_mcp_bridge import GitHubReadBridge
@@ -1388,18 +1414,21 @@ class IntegratedApp(FoundationApp):
         if missing:raise ProtocolError("不足している設定："+"、".join(missing))
         parts=self.repo.get().strip().split("/")
         if len(parts)!=2:raise ProtocolError("リポジトリを指定してください")
-        owner,repo=parts;branch=DEVELOPMENT_ACCEPTANCE_TARGET["branch"] if acceptance else self.branch.get().strip();token=self.token
+        owner,repo=parts;branch=MANIFEST_AUDIT_TARGET["branch"] if prepared_project else DEVELOPMENT_ACCEPTANCE_TARGET["branch"] if acceptance else self.branch.get().strip();token=self.token
+        if prepared_project and owner+"/"+repo!=MANIFEST_AUDIT_TARGET["repository"]:raise ProtocolError("公開保守作業の対象が違います")
         if acceptance and owner+"/"+repo!=DEVELOPMENT_ACCEPTANCE_TARGET["repository"]:raise ProtocolError("受入試験の対象が違います")
         GitHubReadBridge(owner,repo,"refs/heads/"+branch)
         projects=self.store.read().get("projects",{})
         allowed={k:p for k,p in projects.items() if p["permissions"].get("send_files") and p["permissions"].get("write")}
         if acceptance:
             allowed={k:p for k,p in allowed.items() if k==acceptance and p.get("acceptance_fixture") is True}
+        if prepared_project:
+            allowed={k:p for k,p in allowed.items() if k==prepared_project and p.get("prepared_public_job")==MANIFEST_AUDIT_TARGET["commit"] and not p.get("acceptance_fixture")}
         if not allowed:raise ProtocolError("外部送信・書込が許可された登録済みローカルプロジェクトが必要です")
         d=tk.Toplevel(self.root);self.batch_window=d;d.title("GitHub指示書・連続ジョブ");self.fit_dialog(d,940,760);d.transient(self.root);d.grab_set()
         ttk.Label(d,text=owner+"/"+repo+" / "+branch).pack(anchor="w")
         ttk.Label(d,text="指示書JSONの相対パス").pack(anchor="w")
-        path=tk.StringVar(value=acceptance_target["path"] if acceptance else "chappy-jobs.json");pathentry=ttk.Entry(d,textvariable=path);pathentry.pack(fill="x")
+        path=tk.StringVar(value=MANIFEST_AUDIT_TARGET["path"] if prepared_project else acceptance_target["path"] if acceptance else "chappy-jobs.json");pathentry=ttk.Entry(d,textvariable=path);pathentry.pack(fill="x")
         pids=list(allowed);pidvar=ttk.Combobox(d,values=[allowed[k]["name"]+" / "+k for k in pids],state="readonly");pidvar.pack(fill="x");pidvar.current(0)
         modelbar=ttk.Frame(d);modelbar.pack(fill="x")
         opening_catalog=tuple((m["slug"],m["display_name"]) for m in self.catalog)
@@ -1411,14 +1440,14 @@ class IntegratedApp(FoundationApp):
             g,dmodel=self.acceptance_models();gm.current([m[0] for m in opening_catalog].index(g));dm.set(dmodel)
         scoped=tk.BooleanVar(value=False)
         scoped_check=ttk.Checkbutton(d,text="限定自動実行：指示書で指定したファイル操作とAPI送信を一括承認",variable=scoped);scoped_check.pack(anchor="w")
-        if acceptance:
+        if acceptance or prepared_project:
             scoped.set(True);scoped_check.configure(state="disabled");pathentry.configure(state="disabled");pidvar.configure(state="disabled")
         ttk.Label(d,text="v1は新規ハッシュ一致のみ。v2は明示パス・編集前SHA固定・独立測定。範囲外は停止。").pack(anchor="w")
         boundary=threading.Event();resume_data=[];auto_pending=[bool(automatic)]
         from app.foundation_python import IsolatedPython,IsolationSession
         import shutil
         sandbox=self.store.read().get("sandbox_settings",{})
-        auto_docker_settings=(sandbox.get("docker"),sandbox.get("image")) if automatic and docker_test else None
+        auto_docker_settings=(sandbox.get("docker"),sandbox.get("image")) if automatic and (docker_test or prepared_project) else None
         docker=tk.StringVar(value=sandbox.get("docker",shutil.which("docker") or ""))
         image=tk.StringVar(value=sandbox.get("image",""))
         isolation=ttk.LabelFrame(d,text="Python実行判定を含む場合のみ（固定隔離検証を実行前に自動実施）")
@@ -1435,7 +1464,7 @@ class IntegratedApp(FoundationApp):
                 raise ProtocolError("保存済みDocker設定が変化しました。自動受入を終了して設定を確認してください")
         publish=tk.BooleanVar(value=False)
         publish_check=ttk.Checkbutton(d,text="終了後にGitHubへ最小測定結果を報告（私有ログなし・別途承認）",variable=publish);publish_check.pack(anchor="w")
-        if acceptance:publish_check.configure(state="disabled")
+        if acceptance or prepared_project:publish_check.configure(state="disabled")
         # Keep operational status visible independently of the selected detail tab.
         overview=ttk.LabelFrame(d,text="現在の実行状況");overview.pack(fill="x",padx=4,pady=4)
         status=tk.StringVar(value="未取得")
@@ -1484,7 +1513,7 @@ class IntegratedApp(FoundationApp):
         loaded_project=[None];confirming=[False]
         def connection_current():
             return (self.enabled.get() and self.repo.get().strip()==owner+"/"+repo and
-                    (bool(acceptance) or self.branch.get().strip()==branch) and self.token==token)
+                    (bool(acceptance or prepared_project) or self.branch.get().strip()==branch) and self.token==token)
         def watch_current():
             return discovery_result_current(watcher,path.get().strip(),selected_pid(),
                 self.repo.get().strip(),self.branch.get().strip(),connection_current())
@@ -1673,7 +1702,7 @@ class IntegratedApp(FoundationApp):
             fetchbutton.configure(state="disabled" if locked else "normal")
             startbutton.configure(state="normal" if loaded and not locked else "disabled")
             historybutton.configure(state="disabled" if locked else "normal")
-            watchbutton.configure(state="disabled" if acceptance or locked or loaded or watcher["enabled"] else "normal")
+            watchbutton.configure(state="disabled" if acceptance or prepared_project or locked or loaded or watcher["enabled"] else "normal")
             watch_tick()
             d.after(150,poll)
         def fetch_plan(preapproved=False):
@@ -1689,7 +1718,10 @@ class IntegratedApp(FoundationApp):
             running_models.set("実行モデル：未承認")
             advice.set("");counts.set("完了工程：0 / 未確定　｜　API要求：0");progress.configure(maximum=1,value=0)
             def work():
-                try:messages.append(("plan",((fetch_docker_acceptance_plan(token) if docker_test else fetch_development_acceptance_plan(token) if acceptance else fetch_batch_plan(token,owner,repo,branch,name)),pid,name)))
+                try:
+                    snap=fetch_docker_acceptance_plan(token) if docker_test else fetch_development_acceptance_plan(token) if acceptance else fetch_batch_plan(token,owner,repo,branch,name)
+                    if prepared_project:validate_manifest_audit_target(snap)
+                    messages.append(("plan",(snap,pid,name)))
                 except Exception as e:messages.append(("error",str(e) if isinstance(e,ProtocolError) else "指示書取得エラー"))
             threading.Thread(target=work,daemon=True).start()
         def start_batch():
@@ -1703,6 +1735,9 @@ class IntegratedApp(FoundationApp):
                 from app.ai_collaboration import validate_development_acceptance
                 (validate_docker_acceptance if docker_test else validate_development_acceptance)(snap)
                 if pid!=acceptance or not scoped.get() or publish.get():raise ProtocolError("受入試験の範囲変更")
+            if prepared_project:
+                validate_manifest_audit_target(snap)
+                if pid!=prepared_project or not scoped.get() or publish.get() or resume_data:raise ProtocolError("公開保守作業の範囲変更")
             if not connection_current() or loaded_project[0]!=pid:
                 raise ProtocolError("取得時と対象が異なります。指示書を取り直してください")
             project=self.store.read()["projects"][pid];perms=project["permissions"]
@@ -2021,7 +2056,7 @@ class IntegratedApp(FoundationApp):
         ttk.Button(watchbar,text="自動確認を停止",command=stop_watch).pack(side="left")
         ttk.Button(watchbar,text="取得済み指示を閉じる",command=lambda:(loaded.clear(),resume_data.clear(),status.set("未取得")) if not (confirming[0] or active.is_set()) else None).pack(side="left")
         d.protocol("WM_DELETE_WINDOW",close);poll()
-        if acceptance:fetch_plan(preapproved=True)
+        if acceptance or prepared_project:fetch_plan(preapproved=True)
 
     def prepare_live_fixture(self):
         from pathlib import Path

@@ -168,7 +168,7 @@ async def turn(history,prompt,model,catalog,infer,readers=(),approve=lambda *_:F
             request.pop("tools",None)
     raise ProtocolError("tool budget exhausted")
 
-async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,write_base=None,*,local_tools=None,before_request=lambda:None,on_response=lambda _:None,on_delta=lambda _:None,on_tool=lambda:None,approve_request=None,memory_scope=None,memory_runtime=None,structured_answer=False):
+async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,write_base=None,*,local_tools=None,before_request=lambda:None,on_response=lambda _:None,on_delta=lambda _:None,on_tool=lambda:None,approve_request=None,memory_scope=None,memory_runtime=None,structured_answer=False,write_store=None):
     # Optional, single-request policy-only GPT route. No legacy evidence,
     # DeepSeek, tool loops or automatic resends. Normal callers unchanged.
     packet=None
@@ -220,7 +220,7 @@ async def live_turn(vault,history,prompt,model,catalog,github,approve,stopped,wr
             readers.append(await stack.enter_async_context(open_read_bridge(exe,owner,repo,ref,token)))
             readers.append(await stack.enter_async_context(open_repository_tools(exe,owner,repo,token)))
             if write_base is not None:
-                readers.append(await stack.enter_async_context(open_project_write_tools(exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token)))
+                readers.append(await stack.enter_async_context(open_project_write_tools(exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token,store=write_store)))
         return await turn(history,prompt,model,catalog,infer,readers,approve,stopped,max_calls=0 if packet is not None else 3,local_tools=local_tools,on_tool=on_tool,structured_answer=structured_answer)
 
 

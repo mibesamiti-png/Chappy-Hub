@@ -240,7 +240,9 @@ class App:
         def work():
             completed=0
             def execute(current):
-                return asyncio.run(live_turn(self.vault,book.history(cid),current,model,catalog,github,approve,self.stop.is_set,write_base))
+                from app.foundation_store import Store
+                return asyncio.run(live_turn(self.vault,book.history(cid),current,model,catalog,github,approve,self.stop.is_set,write_base,
+                    write_store=Store(self.history_vault)))
             def save(current,answer):
                 nonlocal completed
                 book.commit(cid,current,answer)

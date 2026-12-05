@@ -193,7 +193,7 @@ def public_report_file(h,record):
 
 
 async def publish_public_evidence(h,record,config,*,approved_path,approved_content,
-                                  allowed,opener=None):
+                                  allowed,opener=None,store=None):
     """One exact separately-approved report, existing bridge, create-only, readback.
     No model call, grant, raw evidence transfer, branch creation, or auto retry.
     """
@@ -203,7 +203,9 @@ async def publish_public_evidence(h,record,config,*,approved_path,approved_conte
         'HLT_REPORT_TARGET')
     h.require(path==approved_path and content==approved_content and allowed() is True,
         'HLT_REPORT_APPROVAL')
-    opener=opener or open_project_write_tools
+    if opener is None:
+        h.require(store is not None,'HLT_REPORT_STORE')
+        opener=lambda *args:open_project_write_tools(*args,store=store)
     async with opener(*config) as (bridge,invoke):
         before=await invoke('read_before',{'path':path})
         expected={'sha':blob_sha(content),'content':content}
@@ -539,7 +541,7 @@ class DesktopLink:
                     import asyncio
                     try:
                         receipt=asyncio.run(publish_public_evidence(h,record,config,approved_path=path,
-                            approved_content=content,allowed=lambda:not self.report_cancel.is_set()))
+                            approved_content=content,allowed=lambda:not self.report_cancel.is_set(),store=o.store))
                         results.put(receipt['state'])
                     except Exception:results.put('NEEDS_REVIEW')
                 self.report_worker=threading.Thread(target=worker,daemon=False)

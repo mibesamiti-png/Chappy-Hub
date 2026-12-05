@@ -277,7 +277,7 @@ async def tool_turn(history,prompt,model,local_tools,send,approve,*,readers=(),
 def local_turn(history,prompt,model,local_tools,send,approve,**kwargs):
     return asyncio.run(tool_turn(history,prompt,model,local_tools,send,approve,**kwargs))
 
-async def github_turn(history,prompt,model,local_tools,send,approve,github,write_base,**kwargs):
+async def github_turn(history,prompt,model,local_tools,send,approve,github,write_base,*,write_store=None,**kwargs):
     from contextlib import AsyncExitStack
     from app.github_mcp_bridge import open_read_bridge
     from app.github_repository_tools import open_repository_tools
@@ -288,7 +288,7 @@ async def github_turn(history,prompt,model,local_tools,send,approve,github,write
                  await stack.enter_async_context(open_repository_tools(exe,owner,repo,token))]
         if write_base is not None:
             readers.append(await stack.enter_async_context(open_project_write_tools(
-                exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token)))
+                exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token,store=write_store)))
         return await tool_turn(history,prompt,model,local_tools,send,approve,readers=readers,**kwargs)
 
 def estimate_usd(model,usage):

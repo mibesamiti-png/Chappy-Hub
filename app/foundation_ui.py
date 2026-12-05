@@ -309,7 +309,7 @@ class FoundationApp(BaseApp):
             if project and project.get('instructions'):context=[{'role':'developer','content':project['instructions']}]+context
             return asyncio.run(live_turn(self.vault,context,current,model,catalog,github,approve,control.stop.is_set,write_base,
                 local_tools=local,before_request=r.before_request,on_response=r.on_response,
-                on_delta=lambda delta:self.events.put(('delta',(cid,delta))),on_tool=r.on_tool))
+                on_delta=lambda delta:self.events.put(('delta',(cid,delta))),on_tool=r.on_tool,write_store=self.store))
         def commit(current,answer):book.commit(cid,current,answer);self.events.put(('history',cid))
         objective=None
         if b.objective_path:

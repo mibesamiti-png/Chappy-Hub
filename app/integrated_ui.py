@@ -647,7 +647,7 @@ class IntegratedApp(FoundationApp):
             try:
                 if github:
                     return asyncio.run(github_turn(context,current,model,local,send,approve_local,
-                        github,write_base,approve_github=approve_remote,on_tool=r.on_tool,stopped=control.stop.is_set))
+                        github,write_base,approve_github=approve_remote,on_tool=r.on_tool,stopped=control.stop.is_set,write_store=self.store))
                 if local:
                     return local_turn(context,current,model,local,send,approve_local,
                         on_tool=r.on_tool,stopped=control.stop.is_set)
@@ -1587,7 +1587,7 @@ class IntegratedApp(FoundationApp):
                 report_path="chappy-reports/"+plan["id"]+"-"+runtime.id+".json"
                 from app.ai_collaboration import batch_public_measurement
                 content=json.dumps(batch_public_measurement(snap,result),ensure_ascii=False,indent=2)
-                async with open_project_write_tools(*report_config) as (bridge,invoke):
+                async with open_project_write_tools(*report_config,store=self.store) as (bridge,invoke):
                     if await invoke("read_before",{"path":report_path}) is not None:raise ProtocolError("報告先が既に存在します")
                     call={"type":"function_call","namespace":"github","name":"write_project_file","status":"completed","call_id":"batch_report",
                           "arguments":json.dumps({"path":report_path,"content":content,"message":"Chappy Hub measured job report"})}
@@ -1872,11 +1872,11 @@ class IntegratedApp(FoundationApp):
                         if name=="GPT":
                             return await live_turn(self.vault,history,prompt,model,catalog,github,approve_operation,
                                 control.stop.is_set,base,local_tools=local,before_request=before,
-                                on_response=report,on_tool=runtime.on_tool,approve_request=approve_body)
+                                on_response=report,on_tool=runtime.on_tool,approve_request=approve_body,write_store=self.store)
                         from app.deepseek_provider import tool_turn
                         if github:
                             return await github_turn(history,prompt,model,local,send,approve_operation,
-                                github,base,approve_github=approve_operation,on_tool=runtime.on_tool,stopped=control.stop.is_set)
+                                github,base,approve_github=approve_operation,on_tool=runtime.on_tool,stopped=control.stop.is_set,write_store=self.store)
                         return await tool_turn(history,prompt,model,local,send,approve_operation,
                                 on_tool=runtime.on_tool,stopped=control.stop.is_set)
                     return await provider.complete(history,prompt,model,**kwargs)

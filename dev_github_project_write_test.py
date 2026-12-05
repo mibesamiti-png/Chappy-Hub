@@ -3,8 +3,8 @@ import unittest
 from app.github_project_write_tools import ProjectWriteTools,blob_sha,FILE_KEYS,PR_KEYS
 from app.siwc_protocol import ProtocolError
 
-def bridge():
-    b=ProjectWriteTools("owner","repo","chappy-work/test","main")
+def bridge(store=None,owner="owner",repo="repo",branch="chappy-work/test"):
+    b=ProjectWriteTools(owner,repo,branch,"main",store=store)
     b.bind([{"name":n,"inputSchema":{"type":"object","properties":{k:{} for k in keys},"required":[]}}
         for n,keys in [("create_or_update_file",FILE_KEYS),("create_pull_request",PR_KEYS)]])
     return b
@@ -116,3 +116,79 @@ class ProjectWriteTests(unittest.IsolatedAsyncioTestCase):
             result=await task
         self.assertTrue(json.loads(result["output"])["verified"])
         self.assertFalse(b._write_uncertain)
+
+    async def test_durable_uncertain_write_survives_reopen(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from os import replace
+        class FileFixtureVault:
+            def __init__(self,path):self.path=path
+            def load(self):return json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
+            def save(self,state):
+                tmp=self.path.with_suffix('.tmp')
+                tmp.write_text(json.dumps(state),encoding='utf-8')
+                replace(tmp,self.path)
+        from app.foundation_store import Store
+        from app.github_project_write_tools import WRITE_HOLDS
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/"fixture.json"
+            store=Store(FileFixtureVault(path));b=bridge(store)
+            args={"path":"test.txt","content":"fixture private text","message":"test"}
+            async def lost(name,actual):
+                if name=="read_before":return None
+                row=store.read()[WRITE_HOLDS][b.scope]
+                self.assertEqual(row["state"],"OUTCOME_UNVERIFIED")
+                self.assertNotIn(args["content"],json.dumps(row))
+                raise OSError("lost reply")
+            with self.assertRaises(OSError):
+                await b.execute(call("write_project_file",args),lost,lambda *_:True)
+            reopened=Store(FileFixtureVault(path))
+            async def blocked(*_):self.fail("reopened hold reached transport")
+            b2=bridge(reopened,owner="OWNER",repo="REPO")
+            with self.assertRaisesRegex(ProtocolError,"saved GitHub write outcome uncertain"):
+                await b2.execute(call("create_draft_pr",{"title":"x","body":"x"},"fresh"),blocked,lambda *_:True)
+            other=bridge(reopened,branch="chappy-work/other")
+            state=None
+            async def success(name,actual):
+                nonlocal state
+                if name=="read_before":return state
+                self.assertIn(other.scope,reopened.read()[WRITE_HOLDS])
+                state={"content":actual["content"],"sha":blob_sha(actual["content"])}
+                return {}
+            self.assertTrue(json.loads((await other.execute(call("write_project_file",args),success,lambda *_:True))["output"])["verified"])
+            self.assertEqual(set(reopened.read()[WRITE_HOLDS]),{b.scope})
+
+    async def test_durable_reservation_failure_never_dispatches(self):
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        class BrokenVault(Vault):
+            def save(self,state):raise OSError("fixture disk failure")
+        b=bridge(Store(BrokenVault()))
+        async def invoke(name,args):
+            if name=="read_before":return None
+            self.fail("write without saved intent")
+        with self.assertRaises(OSError):
+            await b.execute(call("write_project_file",{"path":"test.txt","content":"x","message":"x"}),invoke,lambda *_:True)
+
+    async def test_durable_reservation_serializes_two_bridges(self):
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        import asyncio
+        store=Store(Vault());a=bridge(store);b=bridge(store)
+        entered=asyncio.Event();release=asyncio.Event();state=None
+        async def invoke(name,args):
+            nonlocal state
+            if name=="read_before":return state
+            entered.set();await release.wait()
+            state={"content":args["content"],"sha":blob_sha(args["content"])}
+            return {}
+        args={"path":"test.txt","content":"x","message":"test"}
+        task=asyncio.create_task(a.execute(call("write_project_file",args),invoke,lambda *_:True))
+        try:
+            await asyncio.wait_for(entered.wait(),2)
+            with self.assertRaisesRegex(ProtocolError,"saved GitHub write outcome uncertain"):
+                await b.execute(call("write_project_file",args,"2"),invoke,lambda *_:True)
+        finally:
+            release.set()
+            await task
+        self.assertEqual(store.read().get("github_project_write_holds_v1"),{})

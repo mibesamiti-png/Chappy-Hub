@@ -20,8 +20,10 @@ def blob_sha(content):
     raw=content.encode("utf-8")
     return hashlib.sha1(("blob %d\0"%len(raw)).encode()+raw).hexdigest()
 
+WRITE_HOLDS="github_project_write_holds_v1"
+
 class ProjectWriteTools:
-    def __init__(self,owner,repo,branch,base="main"):
+    def __init__(self,owner,repo,branch,base="main",*,store=None):
         for value in (owner,repo):
             if not re.fullmatch(r"[A-Za-z0-9_.-]+",value) or value in (".",".."):
                 raise ProtocolError("invalid repository")
@@ -32,6 +34,48 @@ class ProjectWriteTools:
         self.owner,self.repo,self.branch,self.base=owner,repo,branch,base
         self.used=set();self.bound=False
         self._executing=False;self._write_uncertain=False
+        self.store=store
+        self.scope=owner.lower()+"/"+repo.lower()+":"+branch
+        self._intent=None
+
+    def _assert_clear(self):
+        if self.store is not None:
+            rows=self.store.read().get(WRITE_HOLDS,{})
+            if not isinstance(rows,dict) or self.scope in rows:
+                raise ProtocolError("saved GitHub write outcome uncertain; inspect branch before further writes")
+
+    def _reserve_write(self,name,actual):
+        # Save before dispatch; an interruption at this boundary is uncertain,
+        # even if transport was never reached. No authority survives restart.
+        self._write_uncertain=True
+        if self.store is None:return
+        from uuid import uuid4
+        intent={"schema":1,"id":uuid4().hex,"operation":name,
+            "scope":self.scope,"state":"OUTCOME_UNVERIFIED",
+            "request_sha256":hashlib.sha256(json.dumps(actual,sort_keys=True,
+                ensure_ascii=True,separators=(",",":")).encode("ascii")).hexdigest()}
+        def reserve(state):
+            rows=state.setdefault(WRITE_HOLDS,{})
+            if not isinstance(rows,dict) or self.scope in rows:
+                raise ProtocolError("saved GitHub write outcome uncertain; inspect branch")
+            rows[self.scope]=intent
+        self.store.change(reserve)
+        if self.store.read().get(WRITE_HOLDS,{}).get(self.scope)!=intent:
+            raise ProtocolError("GitHub write intent readback failed")
+        self._intent=intent
+
+    def _settle_write(self):
+        if self.store is not None:
+            def settle(state):
+                rows=state.get(WRITE_HOLDS,{})
+                if self._intent is None or rows.get(self.scope)!=self._intent:
+                    raise ProtocolError("GitHub write intent changed")
+                del rows[self.scope]
+            self.store.change(settle)
+            self._assert_clear()
+            self._intent=None
+        self._write_uncertain=False
+
     def bind(self,catalog):
         self.bound=False
         for name,keys,optional in [("create_or_update_file",FILE_KEYS,{"sha"}),
@@ -60,6 +104,7 @@ class ProjectWriteTools:
         if self._executing:raise ProtocolError("write already in progress")
         self._executing=True
         try:
+            self._assert_clear()
             return await self._execute(call,invoke,approve)
         finally:
             self._executing=False
@@ -98,7 +143,7 @@ class ProjectWriteTools:
             if not approve("WRITE FILE",dict(actual)):raise ProtocolError("write not approved")
             if await invoke("read_before",{"path":path})!=before:
                 raise ProtocolError("file changed during approval; request a new approval")
-            self._write_uncertain=True
+            self._reserve_write(name,actual)
             result=await invoke(NAMES[name],actual)
             if not isinstance(result,dict) or result.get("isError") is True:
                 raise ProtocolError("write failed; inspect branch before retry")
@@ -114,7 +159,7 @@ class ProjectWriteTools:
             if await invoke("find_pr",{}):raise ProtocolError("open PR already exists")
             if not approve("CREATE DRAFT PR",dict(actual)):raise ProtocolError("PR not approved")
             if await invoke("find_pr",{}):raise ProtocolError("open PR appeared during approval")
-            self._write_uncertain=True
+            self._reserve_write(name,actual)
             result=await invoke(NAMES[name],actual)
             if not isinstance(result,dict) or result.get("isError") is True:
                 raise ProtocolError("PR creation failed; inspect GitHub before retry")
@@ -126,7 +171,7 @@ class ProjectWriteTools:
                     row.get("base",{}).get("ref")!=self.base or type(row.get("number")) is not int):
                 raise ProtocolError("PR verification failed")
             output={"verified":True,"number":row["number"],"draft":True}
-        self._write_uncertain=False
+        self._settle_write()
         return {"type":"function_call_output","call_id":cid,"output":json.dumps(output)}
 
 def rest_json(token,url,missing=False):
@@ -143,11 +188,13 @@ def rest_json(token,url,missing=False):
     except ValueError:raise ProtocolError("invalid GitHub response") from None
 
 @asynccontextmanager
-async def open_project_write_tools(executable,owner,repo,branch,base,token):
+async def open_project_write_tools(executable,owner,repo,branch,base,token,*,store):
+    if store is None:raise ProtocolError("protected GitHub write intent store required")
     from mcp import ClientSession,StdioServerParameters
     from mcp.client.stdio import stdio_client
     import anyio,asyncio
-    bridge=ProjectWriteTools(owner,repo,branch,base)
+    bridge=ProjectWriteTools(owner,repo,branch,base,store=store)
+    bridge._assert_clear()
     exe=Path(executable).resolve()
     if not exe.is_file() or not token:raise ProtocolError("native MCP and explicit token required")
     api="https://api.github.com/repos/"+owner+"/"+repo

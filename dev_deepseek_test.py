@@ -2008,6 +2008,25 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             self.assertEqual(development_usage_evidence(bad,rows)["state"],"NOT_VERIFIED")
         rows[ids[0]]["state"]="unknown"
         self.assertEqual(development_usage_evidence(run,rows)["state"],"NOT_VERIFIED")
+    def test_manifest_audit_preparation_is_not_a_fixed_fixture(self):
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target,create_manifest_audit_project
+        from app.foundation_store import Store
+        from app.siwc_protocol import ProtocolError
+        from dev_foundation_test import Vault
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        job={"id":"audit","task":"public maintenance","objective_path":"audit_candidate_manifest.py","before_sha256":None,
+             "read_files":[],"objective":{"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"}}
+        snap=dict(MANIFEST_AUDIT_TARGET,plan={"schema":"chappy-jobs-v2","id":"hub-manifest-audit-20261206","jobs":[job]})
+        self.assertEqual(validate_manifest_audit_target(snap),snap["plan"])
+        with self.assertRaises(ProtocolError):validate_manifest_audit_target(dict(snap,commit="0"*40))
+        with TemporaryDirectory() as tmp:
+            store=Store(Vault());pid=create_manifest_audit_project(store,tmp)
+            p=store.read()["projects"][pid]
+            self.assertFalse(p.get("acceptance_fixture"))
+            self.assertEqual(pid,create_manifest_audit_project(store,tmp))
+            (Path(p["root"])/"audit_candidate_manifest.py").write_text("existing")
+            with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp)
     def test_general_project_evidence_reuses_ledger_and_requires_review(self):
         from app.ai_collaboration import project_batch_evidence
         import copy

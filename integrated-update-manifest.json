@@ -1,13 +1,13 @@
 {
   "channel": "chappy-work/acceptance-candidates",
-  "commit": "d9089a8baffba526bc72b45e38980d8eab1e0709",
-  "revision": 42,
-  "notes": "Acceptance-only Rev.42: local acceptance overview reconciles saved general project evidence, registered project identity and usage ledger; fixed fixtures and legacy unverified runs remain separate. Read-only, no re-execution.",
+  "commit": "901de600a1b98642611d82914718fdc2e5679d42",
+  "revision": 43,
+  "notes": "Acceptance-only Rev.43: pinned public Hub manifest audit task preparation via ordinary scoped v2 engine. Separate empty project, saved Docker/model settings, explicit preparation and execution approvals, no external publication or automatic replay.",
   "files": {
-    "app/integrated_ui.py": "08e9658e3782af422ccc6fbdd581c18c558dbd5a015b64ba00ce57dff2540723",
+    "app/integrated_ui.py": "460281828902c7070f304789f4ca31e19de531c225e61331b211cea68ceb39bf",
     "app/deepseek_provider.py": "4454776a457d470b0c3879b26c32fec2e4c6357de49f4e692986f64a347a5e2d",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
-    "app/ai_collaboration.py": "b4b34ae49dc3fcd01a95f1220058d7f3f98ac49422a6f8a4fe7552f523d8b931",
+    "app/ai_collaboration.py": "75dcc456c2a6299cbf5c3d0524c7bdfc71afa61456862d8badf70443eda64f2c",
     "app/collaboration_ledger.py": "567649cfc8c91abb000bf448219e0988a08ea8e15325e0f07eb5aad817d576aa",
     "app/collaboration_chats.py": "116b2f44412df23b894ba080a0d9c1502869cd55fd97bb33ca3c9e87bd8cecca",
     "app/siwc_desktop_core.py": "5497344e5beaea479afbd69872e154f29012a82d40810c5ac2147a209a7acc98",

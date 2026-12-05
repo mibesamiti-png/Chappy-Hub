@@ -1,13 +1,13 @@
 {
   "channel": "chappy-work/acceptance-candidates",
-  "commit": "8792051199c6304364f1096a9a95893b985dae1a",
-  "revision": 40,
-  "notes": "Acceptance-only Rev.40: include saved fixed Python repair receipts in local acceptance summary, rechecked against the usage ledger. No new AI execution, permission or external report. Packaging validation improved in source; no bootstrap replacement needed.",
+  "commit": "bc689c884a3247cd7b81a84d54cc80c408a55334",
+  "revision": 41,
+  "notes": "Acceptance-only Rev.41: ordinary scoped v2 project jobs save separate historical evidence for measured writes, review reads, ordered stages and reconciled usage. Existing completion rules and permissions unchanged.",
   "files": {
-    "app/integrated_ui.py": "3fe6c061a10137dab81de2ffdea090cf6aa0f5ae1d4cfe7eebefb452b72b8c26",
+    "app/integrated_ui.py": "08e9658e3782af422ccc6fbdd581c18c558dbd5a015b64ba00ce57dff2540723",
     "app/deepseek_provider.py": "4454776a457d470b0c3879b26c32fec2e4c6357de49f4e692986f64a347a5e2d",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
-    "app/ai_collaboration.py": "f60f6d4bd448d4399d7e42c4e2e5f68bafdab45a3e892fbee422ba5559e62058",
+    "app/ai_collaboration.py": "b4b34ae49dc3fcd01a95f1220058d7f3f98ac49422a6f8a4fe7552f523d8b931",
     "app/collaboration_ledger.py": "567649cfc8c91abb000bf448219e0988a08ea8e15325e0f07eb5aad817d576aa",
     "app/collaboration_chats.py": "116b2f44412df23b894ba080a0d9c1502869cd55fd97bb33ca3c9e87bd8cecca",
     "app/siwc_desktop_core.py": "5497344e5beaea479afbd69872e154f29012a82d40810c5ac2147a209a7acc98",

@@ -112,7 +112,7 @@ class Workspace:
         old=self.read(name) if p.exists() else ''
         return ''.join(difflib.unified_diff(old.splitlines(True),content.splitlines(True),fromfile=name,tofile=name))
 
-    def write(self, name, content, approve):
+    def write(self, name, content, approve, *, guard=lambda:None):
         if not isinstance(content,str) or len(content.encode('utf-8'))>MAX_FILE:raise ProtocolError('内容が大きすぎます')
         with self.lock:
             p=self.path(name)
@@ -120,27 +120,34 @@ class Workspace:
             before=file_bytes(p)
             digest=hashlib.sha256(before).hexdigest() if before is not None else None
             if not approve('LOCAL WRITE',{'path':name,'content':content,'diff':self.diff(name,content)}):raise ProtocolError('変更は承認されませんでした')
-            self.path(name)
-            if file_bytes(p)!=before:raise ProtocolError('承認中にファイルが変更されました')
-            bid=uuid.uuid4().hex
-            backup={'project':self.project_id,'path':name,'before':base64.b64encode(before).decode() if before is not None else None,
-                    'after':hashlib.sha256(content.encode()).hexdigest(),'before_hash':digest}
-            self.store.change(lambda s:s.setdefault('file_backups',{}).__setitem__(bid,backup))
-            # Preserve exact backup bytes and verify persistence before mutation.
-            if self.store.read().get('file_backups',{}).get(bid)!=backup:
-                raise ProtocolError('バックアップの保存を確認できません')
-            self.path(name)
-            if file_bytes(p)!=before:raise ProtocolError('保存中にファイルが変更されました')
-            # Exclusive create or truncate a verified regular file. External writers
-            # must be stopped. No automatic rollback of an uncertain partial write.
-            write_verified_bytes(p,content.encode('utf-8'),'wb' if before is not None else 'xb')
-            return bid
+            # Do not hold the Store lock while waiting for the approval GUI.
+            # Serialize saved-grant changes only during local mutation admission.
+            with self.store.lock:
+                guard()
+                self.path(name)
+                if file_bytes(p)!=before:raise ProtocolError('承認中にファイルが変更されました')
+                bid=uuid.uuid4().hex
+                backup={'project':self.project_id,'path':name,'before':base64.b64encode(before).decode() if before is not None else None,
+                        'after':hashlib.sha256(content.encode()).hexdigest(),'before_hash':digest}
+                self.store.change(lambda s:s.setdefault('file_backups',{}).__setitem__(bid,backup))
+                # Preserve exact backup bytes and verify persistence before mutation.
+                if self.store.read().get('file_backups',{}).get(bid)!=backup:
+                    raise ProtocolError('バックアップの保存を確認できません')
+                guard()
+                self.path(name)
+                if file_bytes(p)!=before:raise ProtocolError('保存中にファイルが変更されました')
+                # Exclusive create or truncate a verified regular file. External writers
+                # must be stopped. No automatic rollback of an uncertain partial write.
+                write_verified_bytes(p,content.encode('utf-8'),'wb' if before is not None else 'xb')
+                return bid
 
-    def mkdir(self, name, approve):
+    def mkdir(self, name, approve, *, guard=lambda:None):
         with self.lock:
             p=self.path(name)
             if not approve('LOCAL MKDIR',{'path':name}):raise ProtocolError('承認されませんでした')
-            self.path(name).mkdir()
+            with self.store.lock:
+                guard()
+                self.path(name).mkdir()
 
     def undo(self, bid, approve):
         with self.lock:
@@ -225,7 +232,7 @@ class LocalTools:
             result=w.listing(args['query']) if name=='local_list' else w.read(args['path'])
         else:
             if not self.permissions.get('write'):raise ProtocolError('書き込み権限がありません')
-            result=w.write(args['path'],args['content'],checked_approval) if name=='local_write' else w.mkdir(args['path'],checked_approval)
+            result=w.write(args['path'],args['content'],checked_approval,guard=self.assert_current) if name=='local_write' else w.mkdir(args['path'],checked_approval,guard=self.assert_current)
         self.assert_current()
         output=json.dumps({'untrusted_local_data':result},ensure_ascii=False)
         if len(output)>60000:raise ProtocolError('ツール結果が大きすぎます')

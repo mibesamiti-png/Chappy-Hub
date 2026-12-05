@@ -1264,6 +1264,22 @@ class FoundationTests(unittest.TestCase):
         self.store.change(lambda s:s["projects"][self.pid].update(root=str(self.root/"other")))
         with self.assertRaises(ProtocolError):assert_project_scope(self.w,{"send_files":True})
 
+    def test_registered_scope_rechecked_after_backup_save(self):
+        self.store.change(lambda s:s["projects"][self.pid]["permissions"].update(send_files=True,write=True))
+        path=self.root/"a.py";path.write_bytes(b"original")
+        local=LocalTools(self.w,{"send_files":True,"write":True},registered=True)
+        change=self.store.change
+        def revoke_after_save(action):
+            result=change(action)
+            if self.store.read().get("file_backups"):
+                change(lambda s:s["projects"][self.pid]["permissions"].update(write=False))
+            return result
+        with patch.object(self.store,"change",side_effect=revoke_after_save):
+            with self.assertRaisesRegex(ProtocolError,"承認範囲"):
+                local.execute({"name":"local_write","arguments":json.dumps({"path":"a.py","content":"modified"}),"call_id":"fixture"},lambda *_:True)
+        self.assertEqual(path.read_bytes(),b"original")
+        self.assertEqual(len(self.store.read()["file_backups"]),1)
+
     def test_local_send_permission_denied(self):
         t=LocalTools(self.w,{'send_files':False,'write':True})
         with self.assertRaises(ProtocolError):t.execute({'name':'local_read','call_id':'x','arguments':'{"path":"a"}'},lambda *_:True)

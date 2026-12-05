@@ -49,6 +49,9 @@ jobs:
       - name: Required Windows integrated batch and boundary acceptance
         if: runner.os == 'Windows'
         run: python -m unittest -v dev_integrated_batch_acceptance_test
+      - name: Required Windows workspace DPAPI persistence
+        if: runner.os == 'Windows'
+        run: python -m unittest -v dev_workspace_persistence_test
       - name: Linux Docker isolation fixture
         if: runner.os == 'Linux'
         timeout-minutes: 5

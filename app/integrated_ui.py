@@ -1344,6 +1344,18 @@ class IntegratedApp(FoundationApp):
         publish=tk.BooleanVar(value=False)
         publish_check=ttk.Checkbutton(d,text="終了後にGitHubへ最小測定結果を報告（私有ログなし・別途承認）",variable=publish);publish_check.pack(anchor="w")
         if acceptance:publish_check.configure(state="disabled")
+        # Keep operational status visible independently of the selected detail tab.
+        overview=ttk.LabelFrame(d,text="現在の実行状況");overview.pack(fill="x",padx=4,pady=4)
+        status=tk.StringVar(value="未取得")
+        ttk.Label(overview,textvariable=status,wraplength=880).pack(anchor="w",padx=4)
+        counts=tk.StringVar(value="完了工程：0 / 未確定　｜　API要求：0")
+        ttk.Label(overview,textvariable=counts).pack(anchor="w",padx=4)
+        advice=tk.StringVar(value="")
+        ttk.Label(overview,textvariable=advice,wraplength=880).pack(anchor="w",padx=4)
+        progress=ttk.Progressbar(overview,mode="determinate",maximum=1);progress.pack(fill="x",padx=4,pady=3)
+        def show_counts(turns,total,requests):
+            progress.configure(maximum=max(1,total),value=turns)
+            counts.set("完了工程："+str(turns)+" / "+str(total)+"（"+str(100*turns//max(1,total))+"%）　｜　API要求："+str(requests))
         tabs=ttk.Notebook(d);tabs.pack(fill="both",expand=True,pady=4)
         def pane(label,font):
             frame=ttk.Frame(tabs);tabs.add(frame,text=label)
@@ -1361,8 +1373,6 @@ class IntegratedApp(FoundationApp):
         log.tag_configure("GPT",foreground="#185a9d",font=("TkDefaultFont",11,"bold"))
         log.tag_configure("DeepSeek",foreground="#6a3d9a",font=("TkDefaultFont",11,"bold"))
         log.tag_configure("system",foreground="#555555",font=("TkDefaultFont",10,"bold"))
-        status=tk.StringVar(value="未取得");ttk.Label(d,textvariable=status).pack(anchor="w")
-        progress=ttk.Progressbar(d,mode="determinate",maximum=1);progress.pack(fill="x",padx=4)
         loaded=[];messages=[];active=threading.Event();control=Control();shown=[{}];records=[]
         watcher={"enabled":False,"remaining":0,"due":0,"path":None,"project":None,"previous":None,
                  "repository":owner+"/"+repo,"branch":branch}
@@ -1437,7 +1447,7 @@ class IntegratedApp(FoundationApp):
             records.append(record)
             log_line(record["job"]+" / "+record["participant"]+" / "+record["role"],
                      readable_message(record["output"]),record["participant"])
-            progress.configure(value=len(records));update_raw()
+            update_raw()
         def restore_history():
             if confirming[0] or active.is_set():return
             stop_watch()
@@ -1454,6 +1464,7 @@ class IntegratedApp(FoundationApp):
                 rid,run=saved[listing.curselection()[0]]
                 records.clear();fill(log,"");progress.configure(maximum=max(1,run.get("budget",{}).get("turns",len(run.get("batch_records",[])))),value=0)
                 for record in run.get("batch_records",[]):log_record(record)
+                show_counts(run.get("turns",0),run.get("budget",{}).get("turns",0),run.get("requests",0));advice.set("")
                 show(run.get("batch_summary") or {"run_id":rid,"state":run.get("state"),"results":run.get("batch_results",[])})
                 stop_watch()
                 loaded.clear();loaded_project[0]=None;resume_data.clear();status.set("保存済み履歴（読み取り専用）");tabs.select(1);chooser.destroy()
@@ -1490,7 +1501,8 @@ class IntegratedApp(FoundationApp):
                         status.set("取得結果を破棄：停止または対象変更");continue
                     data=snap;loaded_project[0]=pid
                     loaded[:]=[data];resume_data.clear();records.clear();fill(log,"");show(data);progress.configure(maximum=3*len(data["plan"]["jobs"]),value=0)
-                    tabs.select(0);status.set("取得済み・指示を確認して開始");active.clear()
+                    show_counts(0,3*len(data["plan"]["jobs"]),0);advice.set("")
+                    tabs.select(0);status.set("取得済み・実行承認待ち");active.clear()
                     if auto_pending[0]:
                         # One-shot transition to the existing finite execution
                         # confirmation. No saved consent, retry, or bypass.
@@ -1519,12 +1531,23 @@ class IntegratedApp(FoundationApp):
                     if watcher["enabled"]:stop_watch("取得エラー");show({"error":data})
                 elif kind=="progress":
                     status.set(data);log_line(data,"")
+                elif kind=="counts":
+                    show_counts(*data)
                 elif kind=="record":
                     log_record(data)
                 elif kind=="done":
-                    show(data);log_line("実行終了",readable_details(data));status.set("終了："+data.get("state",data.get("status","")));active.clear()
+                    show(data);log_line("実行終了",readable_details(data));active.clear()
+                    terminal=data.get("state",data.get("status",""))
+                    status.set({"completed":"実行終了：測定完了","stopped":"停止：自動再実行なし",
+                        "needs_review":"異常停止：確認が必要（実行は終了）","budget_reached":"上限到達：実行終了"}.get(terminal,"実行終了：状態を確認してください"))
+                    error=data.get("error","")
+                    if error=="v2未承認・変更済みファイルの読み取り":
+                        advice.set("許可外または変更済みのファイル読み取りを拒否しました。再実行せず、開発担当に停止結果を共有してください。")
+                    elif terminal=="completed":advice.set("固定測定は終了しました。受入集約の判定と未検証項目を確認してください。" if acceptance else "測定結果を確認してください。")
+                    elif terminal=="stopped":advice.set("完了済みの記録は保持されます。自動再開は行いません。")
+                    else:advice.set("停止理由は測定結果に記録されています。権限を緩めたり、同じ試験を繰り返したりせず確認してください。")
                     show_acceptance_summary(data)
-                else:auto_pending[0]=False;show({"error":data});status.set("停止");active.clear()
+                else:auto_pending[0]=False;show({"error":data});status.set("指示書取得停止：実行していません");advice.set("接続設定と取得エラーを確認してください。自動再試行は行いません。");active.clear()
             locked=confirming[0] or active.is_set()
             fetchbutton.configure(state="disabled" if locked else "normal")
             startbutton.configure(state="normal" if loaded and not locked else "disabled")
@@ -1540,6 +1563,7 @@ class IntegratedApp(FoundationApp):
             if not preapproved and not self.approve_dialog("GitHub指示書取得",{"repository":owner+"/"+repo,"branch":branch,"path":name,"project":allowed[pid]["root"]}):return
             if summaryview is not None:fill(summaryview,"")
             d.grab_set();loaded.clear();loaded_project[0]=None;control.stop.clear();active.set();status.set("固定コミット取得中")
+            advice.set("");counts.set("完了工程：0 / 未確定　｜　API要求：0");progress.configure(maximum=1,value=0)
             def work():
                 try:messages.append(("plan",((fetch_docker_acceptance_plan(token) if docker_test else fetch_development_acceptance_plan(token) if acceptance else fetch_batch_plan(token,owner,repo,branch,name)),pid,name)))
                 except Exception as e:messages.append(("error",str(e) if isinstance(e,ProtocolError) else "指示書取得エラー"))
@@ -1664,7 +1688,8 @@ class IntegratedApp(FoundationApp):
                     runtime=Runtime(self.store,old["conversation"] if old else "batch:"+uuid.uuid4().hex,pid,budget,control,lambda k,v:self.events.put((k,v)),run_id=resume_id)
             except Exception:active.clear();raise
             loaded.clear();resume_data.clear();records.clear();fill(log,"")
-            progress.configure(maximum=3*len(plan["jobs"]),value=0);tabs.select(1)
+            show_counts(runtime.data["turns"],3*len(plan["jobs"]),runtime.data["requests"]);advice.set("")
+            status.set("実行準備完了：承認済み範囲で開始");tabs.select(1)
             budget=runtime.budget
             runtime.github_write=bool(report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited,
                 batch_root=project["root"],batch_models=[gm_id,dm_id]);runtime.save()
@@ -1682,7 +1707,9 @@ class IntegratedApp(FoundationApp):
                     raise ProtocolError("プロジェクトの承認範囲が変更されました")
             def stage_approve(name,model,prompt):
                 check_scope()
-                messages.append(("progress",runtime.data["batch_job"]+" / "+name+" 実行中（工程 "+str(runtime.data["turns"]+1)+"/"+str(budget.turns)+"）"))
+                role=("設計","実装","レビュー")[runtime.data["batch_stage"]]
+                messages.append(("progress",runtime.data["batch_job"]+" / "+name+" "+role+" 実行中（工程 "+str(runtime.data["turns"]+1)+"/"+str(budget.turns)+"）"))
+                messages.append(("counts",(runtime.data["turns"],budget.turns,runtime.data["requests"])))
                 return not control.stop.is_set()
             client=DeepSeekClient(self.deepseek_key)
             def approve(name,model,prompt):
@@ -1697,6 +1724,7 @@ class IntegratedApp(FoundationApp):
                 def before():
                     nonlocal rid
                     runtime.before_request()
+                    messages.append(("counts",(runtime.data["turns"],budget.turns,runtime.data["requests"])))
                     with self.ledger_lock:rid=self.ledger.begin(name,model)
                     if acceptance:
                         runtime.data.setdefault("development_request_ids",[]).append(rid)
@@ -1770,6 +1798,8 @@ class IntegratedApp(FoundationApp):
             def record_stage(rec):
                 runtime.data["batch_operations"]=list(scoped_events);runtime.save()
                 messages.append(("record",rec))
+                # Runtime increments durable turns after commit; show_counts is
+                # updated by the next stage or terminal result, not prediction.
             def work():
                 nonlocal runtime
                 try:
@@ -1794,6 +1824,7 @@ class IntegratedApp(FoundationApp):
                     if runtime.data["state"]=="queued":runtime.state("needs_review")
                     result={"id":plan["id"],"run_id":runtime.id,"state":runtime.data["state"],
                             "results":runtime.data.get("batch_results",[]),"error":str(e) if isinstance(e,ProtocolError) else "ジョブ処理エラー"}
+                messages.append(("counts",(runtime.data["turns"],budget.turns,runtime.data["requests"])))
                 result["limited_auto"]=limited;result["observed_operations"]=list(scoped_events)
                 result["report_status"]="NOT_REQUESTED"
                 if report_config:

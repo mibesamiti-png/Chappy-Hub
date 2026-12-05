@@ -406,6 +406,11 @@ with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected
             assert route["not_verified"]==(1 if boundary_case else 0),report
             assert report["current_installation_acceptance"]=="NOT_VERIFIED"
             assert str(project["root"]) not in json.dumps(report,ensure_ascii=False)
+            labels=[str(w.cget("text")) for w in descendants(view) if isinstance(w,ttk.Label)]
+            assert any(("完了工程：3 / 6（50%）" if boundary_case else "完了工程：6 / 6（100%）") in x for x in labels),labels
+            assert any(("API要求：5" if boundary_case else "API要求：11") in x for x in labels),labels
+            assert any(("停止：自動再実行なし" if boundary_case else "実行終了：測定完了") in x for x in labels),labels
+            print("H12_VISIBLE_PROGRESS PASS",phase,flush=True)
             print("H12_AUTO_SUMMARY PASS",phase,flush=True)
             view.tk.call(view.protocol("WM_DELETE_WINDOW"))
             assert not view.winfo_exists()
@@ -461,6 +466,7 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                     self.assertIn("H05_BATCH_MODAL_RECHECK PASS",run.stdout)
                     self.assertIn("H05_BATCH_GUI_COMPLETE PASS",run.stdout)
                     self.assertIn("H12_AUTO_SUMMARY PASS clean",run.stdout)
+                    self.assertIn("H12_VISIBLE_PROGRESS PASS clean",run.stdout)
                     self.assertIn("H12_AUTO_DOCKER_PREPARATION PASS",run.stdout)
                 else:self.assertIn("H05_BATCH_REOPEN PASS saved run ledger outputs "+phase,run.stdout)
                 print(run.stdout.strip())
@@ -475,7 +481,9 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                 self.assertEqual(run.returncode,0,run.stdout+run.stderr)
                 self.assertIn("INTEGRATED_BATCH_LIFECYCLE PASS "+phase,run.stdout)
                 self.assertIn(marker,run.stdout)
-                if phase=="boundary":self.assertIn("H12_AUTO_SUMMARY PASS boundary",run.stdout)
+                if phase=="boundary":
+                    self.assertIn("H12_AUTO_SUMMARY PASS boundary",run.stdout)
+                    self.assertIn("H12_VISIBLE_PROGRESS PASS boundary",run.stdout)
                 print(run.stdout.strip())
 
             # Same fixed flow, new private profile; no manual start or folder selection.
@@ -487,5 +495,7 @@ print("INTEGRATED_BATCH_LIFECYCLE PASS",phase)
                 self.assertEqual(run.returncode,0,run.stdout+run.stderr)
                 self.assertIn("INTEGRATED_BATCH_LIFECYCLE PASS "+phase,run.stdout)
                 self.assertIn(marker,run.stdout)
-                if phase=="automatic":self.assertIn("H12_AUTO_SUMMARY PASS automatic",run.stdout)
+                if phase=="automatic":
+                    self.assertIn("H12_AUTO_SUMMARY PASS automatic",run.stdout)
+                    self.assertIn("H12_VISIBLE_PROGRESS PASS automatic",run.stdout)
                 print(run.stdout.strip())

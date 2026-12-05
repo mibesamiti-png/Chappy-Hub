@@ -46,6 +46,9 @@ jobs:
           $image = & $docker.Source --host 'npipe:////./pipe/docker_engine' image inspect --format '{{.Id}}' python:3.13-slim 2>$null
           if ($LASTEXITCODE -ne 0 -or $image -notmatch '^sha256:[0-9a-f]{64}$') { Write-Host "H06_WINDOWS_DOCKER NOT_VERIFIED local fixture image unavailable"; exit 0 }
           Write-Host "H06_WINDOWS_DOCKER AVAILABLE local engine and image; provenance not established, no execution"
+      - name: Required Windows integrated batch and boundary acceptance
+        if: runner.os == 'Windows'
+        run: python -m unittest -v dev_integrated_batch_acceptance_test
       - name: Linux Docker isolation fixture
         if: runner.os == 'Linux'
         timeout-minutes: 5

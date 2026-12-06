@@ -2184,6 +2184,34 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             next_tools.execute(call("local_read",dict(path=path)),lambda *_:True)
             with self.assertRaises(ProtocolError):next_tools.execute(call("local_write",dict(path=path,content=source)),lambda *_:True)
             self.assertIsNone(manifest_audit_repair_snapshot(dict(r=run,r2=second,r3={"project":pid},r4={"project":pid}),ws,ledger))
+    def test_manifest_audit_independent_cli_oracle(self):
+        from app.ai_collaboration import (MANIFEST_AUDIT_CLI_FIXTURES,MANIFEST_AUDIT_CLI_CASES,
+            build_manifest_audit_cli_harness,manifest_audit_cli_receipt)
+        import hashlib
+        a,b=MANIFEST_AUDIT_CLI_FIXTURES
+        self.assertEqual((a["revision"],b["revision"],len(a["files"])),(42,43,21))
+        self.assertEqual(sorted(k for k in a["files"] if a["files"][k]!=b["files"][k]),["app/ai_collaboration.py","app/integrated_ui.py"])
+        source=build_manifest_audit_cli_harness(b"raise Exception('candidate must not run on host')")
+        compile(source,"<fixed-cli-harness>","exec")
+        meta=dict(artifact_sha256="a"*64,source_run_id="r")
+        rows=[]
+        for name in MANIFEST_AUDIT_CLI_CASES:
+            row=dict(case=name,exit_code=2,stdout="",stderr="new manifest invalid",output_bounded=True,input_unchanged=True)
+            if name=="missing_old":row["stderr"]="old manifest invalid"
+            if name=="self_check":row.update(exit_code=0,stdout="candidate rev41->42 changed=1 app/foundation_interfaces.py\n",stderr="")
+            if name=="held_out_42_43":row.update(exit_code=0,stdout="candidate rev42->43\ntotal=21 changed=2 unchanged=19\napp/ai_collaboration.py\napp/integrated_ui.py\n",stderr="")
+            if name=="no_changes":row.update(exit_code=0,stdout="candidate rev42->43\ntotal=21 changed=0 unchanged=21\n",stderr="")
+            rows.append(row)
+        result=dict(exit_code=0,reason="exit",source_sha256=hashlib.sha256(source.encode()).hexdigest(),stdout=json.dumps(rows))
+        self.assertEqual(manifest_audit_cli_receipt(result,source,meta)["state"],"PASS_CLI_CASES")
+        rows[1]["stdout"]=rows[1]["stdout"].replace("unchanged=19","unchanged=20")
+        result["stdout"]=json.dumps(rows)
+        self.assertEqual(manifest_audit_cli_receipt(result,source,meta)["cases_passed"],len(rows)-1)
+        rows[1]["input_unchanged"]=False
+        rows[2]["stderr"]="unexpected"
+        result["stdout"]=json.dumps(rows)
+        self.assertEqual(manifest_audit_cli_receipt(result,source,meta)["state"],"NOT_VERIFIED")
+        self.assertEqual(manifest_audit_cli_receipt(dict(result,source_sha256="b"*64),source,meta)["cases_passed"],0)
     def test_general_project_evidence_reuses_ledger_and_requires_review(self):
         from app.ai_collaboration import project_batch_evidence
         import copy

@@ -879,6 +879,152 @@ def manifest_audit_repair_snapshot(runs,workspace,ledger_rows):
             rid,r=children[0];snapshot=nxt
     except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError,OSError):return None
 
+
+# Independent normal-CLI acceptance, not model-generated tests. Public held-out
+# inputs pinned to Rev42 delivery b838544b... and Rev43 delivery 0f90c736....
+MANIFEST_AUDIT_CLI_FIXTURES=json.loads("[{\"channel\":\"chappy-work/acceptance-candidates\",\"revision\":42,\"commit\":\"d9089a8baffba526bc72b45e38980d8eab1e0709\",\"files\":{\"app/integrated_ui.py\":\"08e9658e3782af422ccc6fbdd581c18c558dbd5a015b64ba00ce57dff2540723\",\"app/deepseek_provider.py\":\"4454776a457d470b0c3879b26c32fec2e4c6357de49f4e692986f64a347a5e2d\",\"app/gpt_collaboration_provider.py\":\"6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21\",\"app/ai_collaboration.py\":\"b4b34ae49dc3fcd01a95f1220058d7f3f98ac49422a6f8a4fe7552f523d8b931\",\"app/collaboration_ledger.py\":\"567649cfc8c91abb000bf448219e0988a08ea8e15325e0f07eb5aad817d576aa\",\"app/collaboration_chats.py\":\"116b2f44412df23b894ba080a0d9c1502869cd55fd97bb33ca3c9e87bd8cecca\",\"app/siwc_desktop_core.py\":\"5497344e5beaea479afbd69872e154f29012a82d40810c5ac2147a209a7acc98\",\"app/siwc_transport.py\":\"21b27a814465619ea2b07cc3acf42b01536eba5d74f411f7a9ff126f85019b34\",\"app/siwc_protocol.py\":\"1427ec617091f081ebe001a4fa10b53d7239539ea204b19ee68c75d31fe481c5\",\"app/github_mcp_bridge.py\":\"ea294f8697e87f75abaeaa8629daadfa10c061d25bc250fb36b8d19b2675f178\",\"app/github_repository_tools.py\":\"2f14e62ca4e057f7e9b00f53804ce1e131ebb77c28bc7a18cf85b682aa075f13\",\"app/github_project_write_tools.py\":\"29ca942ad93495d85e3bf4682bd91ebc498288f5013a79baaa09dd6b3ddbcc7f\",\"app/foundation_store.py\":\"62b61afe7a18d9e4b54c2fcab7153bf75237d680ba482ba72ab141be97ec7500\",\"app/foundation_conversations.py\":\"42af9815bc7cd815608b915a79aaa0a23145e5a0e0241b72b2443611b6ebdf7b\",\"app/foundation_projects.py\":\"cb1cbf302409a07bafe6c8e2f6b9304a7afcb990bbea2acb9e07223c42692ba1\",\"app/foundation_python.py\":\"dcee9516c745788855c484b869c39d12357c5d08015965a402aa1356607e94b8\",\"app/foundation_runtime.py\":\"ac01a94c3354c16e236358b54eb54c5a8a1d5d11740373b92e272aedd8568e47\",\"app/foundation_interfaces.py\":\"7bed3adc230fb4f34bddaca1b8af2231bdbe80eaa9ed8a6e66af315b0481a330\",\"app/foundation_ui.py\":\"b9f79a5fa671d48e4b815e4a2b6eefc9c8ac5d3108f9fb9ae56153a75a16f04f\",\"dev_siwc_desktop.py\":\"cac994f4c196fceb76679acc3a690d5e2387eec97136338bea7cae90152d1664\",\"dev_ai_collaboration_lab.py\":\"ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d\"}},{\"channel\":\"chappy-work/acceptance-candidates\",\"revision\":43,\"commit\":\"901de600a1b98642611d82914718fdc2e5679d42\",\"files\":{\"app/integrated_ui.py\":\"460281828902c7070f304789f4ca31e19de531c225e61331b211cea68ceb39bf\",\"app/deepseek_provider.py\":\"4454776a457d470b0c3879b26c32fec2e4c6357de49f4e692986f64a347a5e2d\",\"app/gpt_collaboration_provider.py\":\"6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21\",\"app/ai_collaboration.py\":\"75dcc456c2a6299cbf5c3d0524c7bdfc71afa61456862d8badf70443eda64f2c\",\"app/collaboration_ledger.py\":\"567649cfc8c91abb000bf448219e0988a08ea8e15325e0f07eb5aad817d576aa\",\"app/collaboration_chats.py\":\"116b2f44412df23b894ba080a0d9c1502869cd55fd97bb33ca3c9e87bd8cecca\",\"app/siwc_desktop_core.py\":\"5497344e5beaea479afbd69872e154f29012a82d40810c5ac2147a209a7acc98\",\"app/siwc_transport.py\":\"21b27a814465619ea2b07cc3acf42b01536eba5d74f411f7a9ff126f85019b34\",\"app/siwc_protocol.py\":\"1427ec617091f081ebe001a4fa10b53d7239539ea204b19ee68c75d31fe481c5\",\"app/github_mcp_bridge.py\":\"ea294f8697e87f75abaeaa8629daadfa10c061d25bc250fb36b8d19b2675f178\",\"app/github_repository_tools.py\":\"2f14e62ca4e057f7e9b00f53804ce1e131ebb77c28bc7a18cf85b682aa075f13\",\"app/github_project_write_tools.py\":\"29ca942ad93495d85e3bf4682bd91ebc498288f5013a79baaa09dd6b3ddbcc7f\",\"app/foundation_store.py\":\"62b61afe7a18d9e4b54c2fcab7153bf75237d680ba482ba72ab141be97ec7500\",\"app/foundation_conversations.py\":\"42af9815bc7cd815608b915a79aaa0a23145e5a0e0241b72b2443611b6ebdf7b\",\"app/foundation_projects.py\":\"cb1cbf302409a07bafe6c8e2f6b9304a7afcb990bbea2acb9e07223c42692ba1\",\"app/foundation_python.py\":\"dcee9516c745788855c484b869c39d12357c5d08015965a402aa1356607e94b8\",\"app/foundation_runtime.py\":\"ac01a94c3354c16e236358b54eb54c5a8a1d5d11740373b92e272aedd8568e47\",\"app/foundation_interfaces.py\":\"7bed3adc230fb4f34bddaca1b8af2231bdbe80eaa9ed8a6e66af315b0481a330\",\"app/foundation_ui.py\":\"b9f79a5fa671d48e4b815e4a2b6eefc9c8ac5d3108f9fb9ae56153a75a16f04f\",\"dev_siwc_desktop.py\":\"cac994f4c196fceb76679acc3a690d5e2387eec97136338bea7cae90152d1664\",\"dev_ai_collaboration_lab.py\":\"ab14728bb78d238e6df36049050e619cd89aaa2191f15e5abe3bf656cc01fc3d\"}}]")
+MANIFEST_AUDIT_CLI_CASES=("self_check","held_out_42_43","no_changes","reverse","missing_new","missing_old",
+                         "invalid_utf8","malformed_json","duplicate_key","invalid_channel","bool_revision",
+                         "missing_path","extra_path","invalid_digest","invalid_commit")
+
+def manifest_audit_cli_target(store,ledger_rows):
+    """Select only the dedicated public-maintenance completed, measured artifact.
+    No arbitrary path chooser, model egress, repair or mutation.
+    """
+    from app.foundation_projects import Workspace,file_bytes
+    from app.siwc_protocol import ProtocolError
+    import hashlib
+    state=store.read()
+    projects=[(pid,p) for pid,p in state.get("projects",{}).items() if p.get("prepared_public_job")==MANIFEST_AUDIT_TARGET["commit"]]
+    if not projects:return None
+    if len(projects)!=1:raise ProtocolError("保守作業の登録先を特定できません")
+    pid,project=projects[0]
+    completed=[(rid,r) for rid,r in state.get("runs",{}).items() if r.get("project")==pid and r.get("provider")=="Batch" and r.get("state")=="completed"]
+    if not completed:return None
+    if len(completed)!=1:raise ProtocolError("合格済み成果を特定できません")
+    rid,r=completed[0];snap=r.get("batch_snapshot",{});plan=r.get("batch_plan",{});path="audit_candidate_manifest.py"
+    try:
+        jobs=plan["jobs"];job=jobs[0];result=r["batch_results"][0];digest=result["measured_sha256"]
+        if (r.get("id")!=rid or r.get("batch_root")!=project["root"] or r.get("phase")!="checkpoint" or
+            any(snap.get(k)!=v for k,v in MANIFEST_AUDIT_TARGET.items()) or snap.get("plan")!=plan or
+            plan["id"] not in ("hub-manifest-audit-20261206","hub-manifest-audit-repair-01","hub-manifest-audit-repair-02","hub-manifest-audit-repair-03") or
+            len(jobs)!=1 or job["id"]!="audit" or job["objective_path"]!=path or
+            job["objective"]!={"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"} or
+            project.get("acceptance_fixture") or project.get("permissions")!={"send_files":True,"write":True} or
+            r.get("batch_summary",{}).get("report_status")!="NOT_REQUESTED" or
+            project_batch_evidence(r,ledger_rows)["state"]!="LOCAL_PROJECT_EVIDENCE_MATCHED"):
+            raise ProtocolError("保存済み合格証拠を照合できません")
+        ws=Workspace(project["root"],store,pid)
+        with ws.lock:
+            if {p.name for p in ws.root.iterdir()}!={path}:raise ProtocolError("専用成果フォルダに予期しない項目があります")
+            raw=file_bytes(ws.path(path))
+            if raw is None or len(raw)>65536 or hashlib.sha256(raw).hexdigest()!=digest:
+                raise ProtocolError("合格済み成果のSHA256が変化しました")
+        return {"project":pid,"root":project["root"],"source_run_id":rid,"artifact_sha256":digest,"artifact_path":path},raw
+    except (KeyError,TypeError,IndexError,AttributeError,OSError):
+        raise ProtocolError("保存済み成果を確認できません") from None
+
+_MANIFEST_AUDIT_CLI_HARNESS = r"""
+import base64, copy, hashlib, json, pathlib, subprocess, sys, tempfile, zlib
+raw=zlib.decompress(base64.b64decode(ARTIFACT))
+old,new=FIXTURES
+def encoded(value):
+    return json.dumps(value,ensure_ascii=False).encode("utf-8")
+def changed(field,value):
+    d=copy.deepcopy(new);d[field]=value;return encoded(d)
+def changed_files(mode):
+    d=copy.deepcopy(new)
+    if mode=="missing":d["files"].pop("app/integrated_ui.py")
+    if mode=="extra":d["files"]["unexpected.py"]="a"*64
+    if mode=="digest":d["files"]["app/integrated_ui.py"]="BAD"
+    return encoded(d)
+same=copy.deepcopy(old);same["revision"]=43
+cases=[
+    ("self_check",None,None,False),
+    ("held_out_42_43",encoded(old),encoded(new),True),
+    ("no_changes",encoded(old),encoded(same),True),
+    ("reverse",encoded(new),encoded(old),True),
+    ("missing_new",encoded(old),None,True),
+    ("missing_old",None,encoded(new),True),
+    ("invalid_utf8",encoded(old),b"\xff",True),
+    ("malformed_json",encoded(old),b"{",True),
+    ("duplicate_key",encoded(old),b'{"channel":"duplicate",'+encoded(new)[1:],True),
+    ("invalid_channel",encoded(old),changed("channel","wrong"),True),
+    ("bool_revision",encoded(old),changed("revision",True),True),
+    ("missing_path",encoded(old),changed_files("missing"),True),
+    ("extra_path",encoded(old),changed_files("extra"),True),
+    ("invalid_digest",encoded(old),changed_files("digest"),True),
+    ("invalid_commit",encoded(old),changed("commit","BAD"),True)]
+rows=[]
+for name,left,right,cli in cases:
+    with tempfile.TemporaryDirectory(prefix="audit-",dir="/tmp") as tmp:
+        root=pathlib.Path(tmp);source=root/"audit_candidate_manifest.py"
+        source.write_bytes(raw)
+        if left is not None:(root/"old.json").write_bytes(left)
+        if right is not None:(root/"new.json").write_bytes(right)
+        # Separate Python process: candidate cannot replace the host's oracle.
+        # Temp input directory is isolated; no host filesystem is mounted.
+        def inventory():
+            return {p.name:hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() and not p.is_symlink() else None
+                    for p in root.iterdir()}
+        before=inventory()
+        args=[sys.executable,"-I","-S","-B",str(source)]+(["old.json","new.json"] if cli else [])
+        with tempfile.TemporaryFile() as out,tempfile.TemporaryFile() as err:
+            try:
+                proc=subprocess.run(args,cwd=tmp,stdin=subprocess.DEVNULL,stdout=out,stderr=err,timeout=3,check=False)
+                code=proc.returncode
+            except subprocess.TimeoutExpired:code=None
+            out.seek(0);err.seek(0);o=out.read(4097);e=err.read(4097)
+        rows.append({"case":name,"exit_code":code,"stdout":o[:4096].decode("utf-8","replace"),
+                     "stderr":e[:4096].decode("utf-8","replace"),"output_bounded":len(o)<=4096 and len(e)<=4096,
+                     "input_unchanged":inventory()==before})
+print(json.dumps(rows,ensure_ascii=True,separators=(",",":")))
+"""
+
+def build_manifest_audit_cli_harness(raw):
+    """Trusted fixed launcher; exact candidate bytes are data, executed only in Docker."""
+    import base64,zlib
+    from app.siwc_protocol import ProtocolError
+    if not isinstance(raw,bytes) or not raw or len(raw)>65536:raise ProtocolError("成果ファイルの容量が不正です")
+    source="ARTIFACT="+repr(base64.b64encode(zlib.compress(raw)).decode("ascii"))+"\nFIXTURES="+repr(MANIFEST_AUDIT_CLI_FIXTURES)+"\n"+_MANIFEST_AUDIT_CLI_HARNESS
+    if len(source.encode("utf-8"))>65536:raise ProtocolError("独立検証コードの容量上限です")
+    return source
+
+def manifest_audit_cli_receipt(result,harness,meta):
+    """Host-side oracle, independent of candidate stdout and self-reported success."""
+    import hashlib,re
+    receipt={"schema":"chappy-manifest-audit-cli-v1","state":"NOT_VERIFIED",
+             "artifact_sha256":meta["artifact_sha256"],"source_run_id":meta["source_run_id"],
+             "fixture_revisions":[42,43],"cases_total":len(MANIFEST_AUDIT_CLI_CASES),"cases_passed":0,"cases":[],
+             "api_requests":0,"host_files_mounted":False,"publication":"NOT_REQUESTED"}
+    if (not isinstance(result,dict) or result.get("reason")!="exit" or result.get("exit_code")!=0 or
+        result.get("source_sha256")!=hashlib.sha256(harness.encode("utf-8")).hexdigest()):return receipt
+    try:
+        rows=json.loads(result["stdout"])
+        if not isinstance(rows,list) or [r["case"] for r in rows]!=list(MANIFEST_AUDIT_CLI_CASES):return receipt
+        for r in rows:
+            name=r["case"];out=r["stdout"];err=r["stderr"];code=r["exit_code"]
+            ok=type(code)is int and r["input_unchanged"] is True and r["output_bounded"] is True and isinstance(out,str) and isinstance(err,str)
+            if name=="self_check":
+                ok=ok and code==0 and not err and out=="candidate rev41->42 changed=1 app/foundation_interfaces.py\n"
+            elif name in ("held_out_42_43","no_changes"):
+                changed=["app/ai_collaboration.py","app/integrated_ui.py"] if name=="held_out_42_43" else []
+                # Task permits text output; require all semantic fields and exact ordered paths.
+                paths=re.findall(r"(?:app/[\w.-]+\.py|dev_[\w.-]+\.py)",out)
+                counts={"total":21,"changed":len(changed),"unchanged":21-len(changed)}
+                ok=ok and code==0 and not err and bool(re.search(r"(?:rev(?:ision)?\s*)?42\s*(?:->|→)\s*(?:rev(?:ision)?\s*)?43\b",out,re.I)) and paths==changed
+                ok=ok and all(re.search(r"\b"+k+r"\s*[:=]\s*"+str(v)+r"\b",out,re.I) for k,v in counts.items())
+            else:
+                ok=ok and code!=0 and not out and bool(err.strip()) and "Traceback (most recent call last)" not in err
+                if name in ("missing_new","missing_old","invalid_utf8"):
+                    ok=ok and ("old" if name=="missing_old" else "new") in err.lower()
+            receipt["cases"].append({"case":name,"passed":bool(ok),"exit_code":code,
+                "input_unchanged":r["input_unchanged"] is True,"stdout":out,"stderr":err})
+        receipt["cases_passed"]=sum(r["passed"] for r in receipt["cases"])
+        if receipt["cases_passed"]==receipt["cases_total"]:receipt["state"]="PASS_CLI_CASES"
+    except (KeyError,ValueError,TypeError,AttributeError,IndexError):pass
+    return receipt
+
 def find_manifest_audit_repair(store,parent,ledger_rows):
     from app.foundation_projects import Workspace,validate_root
     parent=validate_root(parent)

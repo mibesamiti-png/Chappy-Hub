@@ -1398,6 +1398,7 @@ class IntegratedApp(FoundationApp):
         self.batch_dialog(automatic=True,prepared_project=pid)
 
     def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False,prepared_project=None):
+        from pathlib import Path
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan,fetch_docker_acceptance_plan
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance
         from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target,manifest_audit_history
@@ -1756,7 +1757,10 @@ class IntegratedApp(FoundationApp):
                 if prepared_project:
                     if any(Path(project["root"]).iterdir()):
                         raise ProtocolError("専用フォルダに既存成果があります。再実行しません")
-                    return manifest_audit_history(runs,pid)
+                    remaining=manifest_audit_history(runs,pid)
+                    if any(r.get("project")==pid for r in remaining.values()):
+                        raise ProtocolError("専用プロジェクトの既存実行記録を確認してください")
+                    return remaining
                 return runs
             start_index=0
             if not resume_id:

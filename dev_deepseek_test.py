@@ -2055,6 +2055,13 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             p=store.read()["projects"][pid]
             self.assertFalse(p.get("acceptance_fixture"))
             self.assertEqual(pid,create_manifest_audit_project(store,tmp))
+            previous=dict(run,project=pid)
+            store.change(lambda s:s.setdefault("runs",{}).update(r=previous))
+            self.assertEqual(pid,create_manifest_audit_project(store,tmp))
+            self.assertEqual(store.read()["runs"]["r"],previous)
+            store.change(lambda s:s["runs"]["r"].update(requests=1))
+            with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp)
+            store.change(lambda s:s["runs"]["r"].update(requests=0))
             (Path(p["root"])/"audit_candidate_manifest.py").write_text("existing")
             with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp)
     def test_general_project_evidence_reuses_ledger_and_requires_review(self):

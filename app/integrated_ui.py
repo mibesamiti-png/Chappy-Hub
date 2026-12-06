@@ -1375,7 +1375,13 @@ class IntegratedApp(FoundationApp):
         else:self.batch_dialog(acceptance=pid,docker_test=docker_test)
 
     def prepare_manifest_audit(self):
-        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,create_manifest_audit_project,find_manifest_audit_repair
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,create_manifest_audit_project,find_manifest_audit_repair,manifest_audit_cli_target
+        if not self.update_idle():raise ProtocolError("全タスク終了後に準備してください")
+        with self.ledger_lock:ledger_rows=self.usagevault.load().get("requests",{})
+        target=manifest_audit_cli_target(self.store,ledger_rows)
+        if target is not None:
+            self.verify_manifest_audit_cli(target)
+            return
         from app.foundation_python import IsolatedPython
         def current():
             if not self.update_idle() or getattr(self,"acceptance_preparing",False):raise ProtocolError("全タスク終了後に準備してください")
@@ -1399,6 +1405,75 @@ class IntegratedApp(FoundationApp):
         with self.ledger_lock:ledger_rows=self.usagevault.load().get("requests",{})
         pid=create_manifest_audit_project(self.store,parent,ledger_rows,repair_snapshot)
         self.batch_dialog(automatic=True,prepared_project=pid,repair_snapshot=repair_snapshot)
+
+    def verify_manifest_audit_cli(self,target):
+        from app.ai_collaboration import manifest_audit_cli_target,build_manifest_audit_cli_harness,manifest_audit_cli_receipt,MANIFEST_AUDIT_CLI_CASES
+        from app.foundation_python import IsolatedPython,IsolationSession
+        import uuid
+        meta,raw=target
+        def current():
+            with self.ledger_lock:rows=self.usagevault.load().get("requests",{})
+            return manifest_audit_cli_target(self.store,rows)
+        def previous():
+            return [r for r in self.store.read().get("runs",{}).values() if r.get("provider")=="ManifestAuditCLI" and r.get("manifest_cli_target")==meta]
+        prior=previous()
+        def display(receipt):
+            dialog=tk.Toplevel(self.root);dialog.title("公開配信差分ツール・独立検証");self.fit_dialog(dialog,860,620)
+            w=tk.Text(dialog,wrap="word");w.pack(fill="both",expand=True)
+            value=json.dumps(receipt,ensure_ascii=False,indent=2);w.insert("1.0",value);w.configure(state="disabled")
+            def copy():
+                self.root.clipboard_clear();self.root.clipboard_append(value)
+            ttk.Button(dialog,text="検証結果をコピー",command=copy).pack(side="left")
+            ttk.Button(dialog,text="閉じる",command=dialog.destroy).pack(side="right")
+        if prior:
+            display(prior[-1].get("manifest_cli_receipt",{"state":"NOT_VERIFIED","note":"既存の検証記録があります。不確定な実行を再送しません"}))
+            return
+        cfg=self.store.read().get("sandbox_settings",{})
+        runner=IsolatedPython(cfg.get("docker",""),cfg.get("image",""));runner.select_local_engine();runner.preflight()
+        source=build_manifest_audit_cli_harness(raw)
+        if not self.approve_dialog("公開配信差分ツールの独立検証",{"artifact":meta,"cases":list(MANIFEST_AUDIT_CLI_CASES),
+            "docker":runner.docker,"host":runner.host,"image":runner.image,"api_requests":0,
+            "note":"公開済みRev42/43を使用する固定検証。生成コードはDocker内のみで実行。元ファイル変更・AI送信・GitHub公開なし。1回限り。"}):return
+        if not self.update_idle() or current()!=target or previous() or self.store.read().get("sandbox_settings",{})!=cfg:
+            raise ProtocolError("承認中に検証対象・設定が変化しました")
+        control=Control();budget=Budget(turns=1,requests=1,tokens=1,seconds=180,tools=1,interval=0,early_done=False)
+        runtime=Runtime(self.store,"manifest-cli:"+uuid.uuid4().hex,meta["project"],budget,control,lambda k,v:self.events.put((k,v)))
+        runtime.data.update(provider="ManifestAuditCLI",manifest_cli_target=meta);runtime.save()
+        d=tk.Toplevel(self.root);d.title("公開配信差分ツール・独立検証");self.fit_dialog(d,820,220);d.transient(self.root);d.grab_set()
+        label=tk.StringVar(value="固定隔離検証中（API送信なし）")
+        ttk.Label(d,textvariable=label,wraplength=760).pack(padx=8,pady=10)
+        ttk.Button(d,text="停止",command=control.stop.set).pack()
+        d.protocol("WM_DELETE_WINDOW",control.stop.set)
+        results=[];progress=[]
+        def work():
+            import time
+            receipt={"schema":"chappy-manifest-audit-cli-v1","state":"NOT_VERIFIED","artifact_sha256":meta["artifact_sha256"],"api_requests":0}
+            try:
+                runtime.started=time.monotonic();runtime.state("running")
+                if current()!=target or self.store.read().get("sandbox_settings",{})!=cfg:raise ProtocolError("検証対象が変化しました")
+                q=IsolationSession();q.qualify(runner,stopped=control.stop.is_set)
+                if current()!=target or control.stop.is_set():raise ProtocolError("検証対象が変化したか、停止しました")
+                progress.append("通常CLI・固定入力検証中（元成果は変更しません）")
+                runtime.on_tool()
+                result=q.execute(runner,source,approve=lambda *_:not control.stop.is_set(),stopped=control.stop.is_set,timeout=60)
+                receipt=manifest_audit_cli_receipt(result,source,meta)
+                if current()!=target or control.stop.is_set():receipt["state"]="NOT_VERIFIED"
+                runtime.data["phase"]="checkpoint"
+            except Exception as e:
+                receipt["error"]=str(e) if isinstance(e,ProtocolError) else "独立検証処理エラー"
+            runtime.data["manifest_cli_receipt"]=receipt
+            runtime.state("completed" if receipt["state"]=="PASS_CLI_CASES" else "stopped" if control.stop.is_set() else "needs_review")
+            results.append(receipt)
+        def poll():
+            if progress:label.set(progress.pop(0))
+            if results:
+                d.destroy();display(results[0]);return
+            if runtime.id not in self.scheduler.jobs and control.stop.is_set():
+                d.destroy();display({"state":"NOT_VERIFIED","note":"検証停止"});return
+            d.after(150,poll)
+        try:self.scheduler.submit(runtime,work,meta["root"])
+        except Exception:d.destroy();raise
+        poll()
 
     def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False,prepared_project=None,repair_snapshot=None):
         from pathlib import Path

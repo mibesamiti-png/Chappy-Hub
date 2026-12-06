@@ -99,12 +99,39 @@ class IsolatedPython:
             raise ProtocolError("Docker制御コマンドが失敗しました: "+args[0])
         return result.stdout
 
-    def preflight(self):
-        info=json.loads(self._control("info","--format","{{json .}}"))
+    def select_local_engine(self):
+        """Read-only discovery before approval; never use ambient Docker contexts.
+        Only local allowlisted endpoints; no switching after qualification.
+        """
+        hosts=("npipe:////./pipe/docker_engine","npipe:////./pipe/dockerDesktopLinuxEngine") if os.name=="nt" else ("unix:///var/run/docker.sock",)
+        original=self.host
+        for host in hosts:
+            self.host=host
+            try:
+                info=json.loads(self._control("info","--format","{{json .}}",timeout=5))
+            except ProtocolError:
+                continue
+            except (ValueError,TypeError):
+                self.host=original
+                raise ProtocolError("Docker Engineの応答を確認できません") from None
+            try:
+                self._validate_engine(info)
+            except ProtocolError:
+                self.host=original
+                raise
+            return host
+        self.host=original
+        raise ProtocolError("ローカルDocker Linux Engineに接続できません。Docker Desktopの起動状態を確認してください")
+
+    @staticmethod
+    def _validate_engine(info):
         if (info.get("OSType")!="linux" or not all(info.get(k) is True for k in
             ("MemoryLimit","SwapLimit","CpuCfsQuota","PidsLimit")) or
             not any("seccomp" in x for x in info.get("SecurityOptions",[]))):
             raise ProtocolError("Linux隔離・リソース制限を確認できません")
+
+    def preflight(self):
+        self._validate_engine(json.loads(self._control("info","--format","{{json .}}")))
         image=json.loads(self._control("image","inspect",self.image))[0]
         if image.get("Id")!=self.image or image.get("Os")!="linux" or image.get("Config",{}).get("Volumes"):
             raise ProtocolError("イメージID・OS・自動ボリュームを確認してください")

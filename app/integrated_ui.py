@@ -1398,9 +1398,10 @@ class IntegratedApp(FoundationApp):
         self.batch_dialog(automatic=True,prepared_project=pid)
 
     def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False,prepared_project=None):
+        from pathlib import Path
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan,fetch_docker_acceptance_plan
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance
-        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target,manifest_audit_history
         if prepared_project and (acceptance or docker_test or not automatic):raise ProtocolError("専用保守作業の設定が不正です")
         if automatic and not (acceptance or prepared_project):raise ProtocolError("自動準備は固定受入・指定公開保守作業のみです")
         if docker_test and not acceptance:raise ProtocolError("専用人工フォルダが必要です")
@@ -1752,9 +1753,18 @@ class IntegratedApp(FoundationApp):
             if tuple((m["slug"],m["display_name"]) for m in self.catalog)!=opening_catalog or not 0<=gm.current()<len(opening_catalog) or dm.get() not in MODELS:
                 raise ProtocolError("モデル一覧・選択が変化しました。画面を開き直してください")
             gm_id=opening_catalog[gm.current()][0];dm_id=dm.get();catalog=list(self.catalog)
+            def admission_history(runs):
+                if prepared_project:
+                    if any(Path(project["root"]).iterdir()):
+                        raise ProtocolError("専用フォルダに既存成果があります。再実行しません")
+                    remaining=manifest_audit_history(runs,pid)
+                    if any(r.get("project")==pid for r in remaining.values()):
+                        raise ProtocolError("専用プロジェクトの既存実行記録を確認してください")
+                    return remaining
+                return runs
             start_index=0
             if not resume_id:
-                history_check=batch_history_status(self.store.read().get("runs",{}),snap,pid)
+                history_check=batch_history_status(admission_history(self.store.read().get("runs",{})),snap,pid)
                 if history_check["status"]!="NEW":
                     show({"snapshot":snap,"history_check":history_check})
                     loaded.clear()
@@ -1776,6 +1786,9 @@ class IntegratedApp(FoundationApp):
             check_auto_docker(self.store.read())
             if v2 and any(j["objective"]["kind"]=="python_stdout" for j in plan["jobs"][start_index:]):
                 runner=IsolatedPython(docker.get(),image.get())
+                if prepared_project:
+                    runner.select_local_engine()
+                    runner.preflight()
             report_config=None
             fixed_report_config=self.fixed_diagnostic_config() if acceptance and not resume_id else None
             if publish.get():
@@ -1806,7 +1819,7 @@ class IntegratedApp(FoundationApp):
                 "max_turns":budget.turns,"max_tools":budget.tools,"reported_token_stop_threshold":budget.tokens,
                 "already_used":already_used,"report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
                 "fixed_diagnostic_delivery":({"repository":"mibesamiti-png/Chappy-Hub","branch":"chappy-work/fixed-acceptance-diagnostics","path_prefix":"chappy-reports/fixed-diagnostics/","max_new_files":1,"public":True,"note":"終了後（異常停止を含む）固定項目のみ。利用者停止時は送信しない。再送・上書きなし。"} if fixed_report_config else None),
-                "isolation":{"docker":runner.docker,"image":runner.image} if runner else None,"note":(
+                "isolation":{"docker":runner.docker,"image":runner.image,"host":runner.host} if runner else None,"note":(
                     "v2：指定入力SHA・編集前SHA固定、成果ファイル1件/ジョブの新規作成または変更、固定モデルへの送信、指定された独立測定（Python実行判定は検証済みDocker内のみ）をこの実行限り一括承認。"
                     if v2 else "この実行限り、固定GPT・DeepSeekモデルへの課題・許可済み成果データ送信を一括承認。指定パスへのハッシュ一致の新規書込のみ。範囲外は停止。GitHub報告は別途承認。"
                     if limited else "各API送信・ファイル操作は個別承認。工程開始の重複確認なし。")
@@ -1828,7 +1841,7 @@ class IntegratedApp(FoundationApp):
             if resume_id:
                 if fresh.get("runs",{}).get(resume_id)!=old or validate_batch_resume(old,plan,workspace)!=start_index:
                     raise ProtocolError("承認中に再開記録が変化しました")
-            elif batch_history_status(fresh.get("runs",{}),snap,pid)["status"]!="NEW":
+            elif batch_history_status(admission_history(fresh.get("runs",{})),snap,pid)["status"]!="NEW":
                 raise ProtocolError("承認中に同一指示の実行記録が作成されました")
             for job in plan["jobs"][start_index:]:
                 if v2:validate_development_inputs(workspace,job)
@@ -1848,7 +1861,7 @@ class IntegratedApp(FoundationApp):
                     if resume_id:
                         if latest_runs.get(resume_id)!=old:
                             raise ProtocolError("実行の直前に再開記録が変わりました")
-                    elif batch_history_status(latest_runs,snap,pid)["status"]!="NEW":
+                    elif batch_history_status(admission_history(latest_runs),snap,pid)["status"]!="NEW":
                         raise ProtocolError("実行の直前に同一指示の実行記録が作成されました")
                     runtime=Runtime(self.store,old["conversation"] if old else "batch:"+uuid.uuid4().hex,pid,budget,control,lambda k,v:self.events.put((k,v)),run_id=resume_id)
             except Exception:active.clear();raise
@@ -1858,7 +1871,7 @@ class IntegratedApp(FoundationApp):
             status.set("実行準備完了：承認済み範囲で開始");tabs.select(1)
             budget=runtime.budget
             runtime.github_write=bool(report_config or fixed_report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited,
-                batch_root=project["root"],batch_models=[gm_id,dm_id]);runtime.save()
+                batch_root=project["root"],batch_models=[gm_id,dm_id]);runtime.data["batch_isolation_host"]=runner.host if runner else None;runtime.save()
             if acceptance:
                 try:runtime.data["development_acceptance_revision"]=int((ROOT/integrated_update.VERSION).read_text().strip())
                 except (ValueError,OSError):runtime.data["development_acceptance_revision"]=None

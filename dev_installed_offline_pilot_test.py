@@ -37,7 +37,7 @@ class InstalledOfflinePilot(unittest.TestCase):
                          {"app/integrated_ui.py","app/foundation_interfaces.py",
                           "app/github_project_write_tools.py","app/deepseek_provider.py",
                           "dev_siwc_desktop.py","app/foundation_ui.py","app/siwc_desktop_core.py",
-                          "app/foundation_projects.py","app/ai_collaboration.py"})
+                          "app/foundation_projects.py","app/ai_collaboration.py","app/foundation_python.py"})
         manifest = json.dumps(dict(channel=updater.CHANNEL,commit=ref,revision=38,files=hashes,
                                    notes="isolated test only; not a release")).encode()
         prefix = updater.BASE + ref + "/"

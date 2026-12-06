@@ -1,13 +1,13 @@
 {
   "channel": "chappy-work/acceptance-candidates",
-  "commit": "ef2b45ff582fb17326df2ba68df137009dc860b2",
-  "revision": 46,
-  "notes": "Acceptance-only Rev.46: one explicitly authorized local repair of the measured failed public maintenance artifact, using saved review, ledger, SHA-bound input and existing v2 backup/write/review/measurement; no automatic replay or publication.",
+  "commit": "063232161910771258702a0ca5b3147ce72f3dfe",
+  "revision": 47,
+  "notes": "Acceptance-only Rev.47: finite verified artifact repair chain, up to three total repairs with fresh consent per attempt, cumulative measured-run ledger and backup checks, bounded local execution diagnostics; no unattended replay or publication.",
   "files": {
-    "app/integrated_ui.py": "c508bf4c62a48fc891902fce4a5c1398d13835dc7adbe0348711d7cf8d611d59",
+    "app/integrated_ui.py": "bcf2a3f3a340cef6c10eaff3b24bcc643fa5b9f1a6f47b56600efade133526f5",
     "app/deepseek_provider.py": "aac92d61f904233c349fd24c579c60843f19ab850b4be54e61266354811d2f09",
     "app/gpt_collaboration_provider.py": "6f0614f3145c97f95c02e049338113dffc45ccc65ba28166cec02d3ef4e69f21",
-    "app/ai_collaboration.py": "a931655caba593cb347da5600e66eb691799937fa21fcaf3329f04351ba008e9",
+    "app/ai_collaboration.py": "ff9a93eab0d06a9d0378fadbb97088b4ab1ccdaed213b5ccf6b5a096a2cf7888",
     "app/collaboration_ledger.py": "567649cfc8c91abb000bf448219e0988a08ea8e15325e0f07eb5aad817d576aa",
     "app/collaboration_chats.py": "116b2f44412df23b894ba080a0d9c1502869cd55fd97bb33ca3c9e87bd8cecca",
     "app/siwc_desktop_core.py": "5497344e5beaea479afbd69872e154f29012a82d40810c5ac2147a209a7acc98",

@@ -1206,7 +1206,9 @@ def ctl_startup_status_history(comments):
 UPDATE_CONTINUITY_KEYS=("books","selected_conversations","drafts","projects","runs",
                         "usage_daily","usage_project_daily","usage_limits",
                         "ctl_cycle_history","ctl_last_cycle","ctl_runner_folder",
-                        "integrated_github_target","integrated_update_settings")
+                        "integrated_github_target","integrated_update_settings",
+                        "github_project_write_holds_v1","github_project_write_reviews_v1",
+                        "file_backups","installed_offline_cycle_pilot_v1","sandbox_settings")
 def update_continuity(state):
     return {k:hashlib.sha256(json.dumps(state.get(k),sort_keys=True,ensure_ascii=True,
               separators=(",",":"),allow_nan=False).encode()).hexdigest() for k in UPDATE_CONTINUITY_KEYS}
@@ -1228,13 +1230,14 @@ def _update_installation_id(root):
 def record_update_intent(store,root,old,manifest,automatic,now):
     from app import integrated_update as update
     import uuid
-    update.validate(manifest)
+    channel=update.channel_for(root)
+    update.validate(manifest,channel=channel)
     if type(old)is not int or old<1 or manifest["revision"]<=old or type(automatic)is not bool or not re.fullmatch(r"[0-9a-f]{64}",manifest["manifest_hash"]):
         raise ValueError("UPDATE_INTENT")
     def record(s):
         if s.get("integrated_update_intent"):raise ValueError("UPDATE_INTENT_PENDING")
         s["integrated_update_intent"]={"id":uuid.uuid4().hex,"from":old,"to":manifest["revision"],
-            "commit":manifest["commit"],"manifest_hash":manifest["manifest_hash"],"files":dict(manifest["files"]),
+            "commit":manifest["commit"],"channel":channel,"manifest_hash":manifest["manifest_hash"],"files":dict(manifest["files"]),
             "automatic":automatic,"started":now,"installation":_update_installation_id(root),
             "continuity":update_continuity(s)}
     store.change(record)
@@ -1250,22 +1253,29 @@ def measure_update_launch(store,root,now):
         return None
     # Do not infer successful helper restart or external AI access from a
     # subsequent GUI initialization, even when the installed bytes match.
-    expected=update.validate({"channel":update.CHANNEL,"commit":intent["commit"],"revision":intent["to"],"files":intent["files"]})
+    channel=update.channel_for(root)
+    if intent.get("channel",update.CHANNEL)!=channel:raise ValueError("UPDATE_CHANNEL_CHANGED")
+    expected=update.validate({"channel":channel,"commit":intent["commit"],"revision":intent["to"],"files":intent["files"]},channel=channel)
     actual=int(update.safe(root,update.VERSION).read_text().strip())
     checks={}
     for name,digest in expected["files"].items():
         p=update.safe(root,name)
         checks[name]=p.is_file() and p.stat().st_size<=update.MAX_FILE and hashlib.sha256(p.read_bytes()).hexdigest()==digest
     current=update_continuity(state)
-    continuity={k:current[k]==intent["continuity"].get(k) for k in UPDATE_CONTINUITY_KEYS}
-    matched=actual==intent["to"] and all(checks.values()) and all(continuity.values()) and not update.journal(root,update.PENDING).exists()
+    # Older installations did not measure the added safety records. Do not
+    # fabricate their before-update hashes or infer that missing means empty.
+    previous=intent.get("continuity")
+    if not isinstance(previous,dict):raise ValueError("UPDATE_CONTINUITY_FORMAT")
+    unmeasured=[k for k in UPDATE_CONTINUITY_KEYS if k not in previous]
+    continuity={k:current[k]==previous[k] if k in previous else None for k in UPDATE_CONTINUITY_KEYS}
+    matched=actual==intent["to"] and all(checks.values()) and all(v is True for v in continuity.values()) and not update.journal(root,update.PENDING).exists()
     receipt={"schema":"chappy-update-launch-v1","id":intent["id"],"from":intent["from"],"target":intent["to"],
              "observed_revision":actual,"commit":intent["commit"],"manifest_hash":intent["manifest_hash"],
              "automatic_requested":intent["automatic"],"observed_at":now,
              "state":"MATCHED_AT_GUI_LAUNCH" if matched else "NEEDS_REVIEW",
              "files_matched":sum(checks.values()),"files_total":len(checks),
              "mismatched_files":[k for k,v in checks.items() if not v],
-             "continuity":continuity,"helper_restart_verified":False,
+             "continuity":continuity,"continuity_unmeasured":unmeasured,"helper_restart_verified":False,
              "note":"GUI初期化後のローカル照合。自動再起動の主体・API認証・無人運転は未証明。"}
     def record(s):
         if s.get("integrated_update_intent")!=intent:raise ValueError("UPDATE_INTENT_CHANGED")
@@ -1306,13 +1316,88 @@ def development_acceptance_overview(state,ledger_rows):
             "note":"私有保存記録の照合。模擬CIは実機記録に加算しない。現在の成果ファイル、プロセス再起動、GitHub書込み、Windows Docker、外部の独立証明は対象外。正式ゲートは変更しない。"}
 
 
+def local_acceptance_summary(state,ledger_rows):
+    """Allowlisted historical local evidence, never a release or live attestation."""
+    from app.ai_collaboration import development_usage_evidence,validate_docker_acceptance,project_batch_evidence
+    from app.siwc_protocol import ProtocolError
+    routes={name:{"recorded":0,"not_verified":0} for name in
+            ("fixed_development","windows_docker","other_docker","windows_debug","other_debug","general_project")}
+    from app.foundation_python import debug_acceptance_receipt
+    projects=state.get("projects",{})
+    for rid,run in state.get("runs",{}).items():
+        if not isinstance(run,dict):continue
+        if run.get("provider")=="Debug" and "debug_acceptance" in run:
+            host=run.get("debug_acceptance_host_os")
+            route="windows_debug" if host=="nt" else "other_debug"
+            ok=False
+            try:
+                receipt=debug_acceptance_receipt(run,ledger_rows)
+                ok=(host in ("nt","posix") and receipt==run["debug_acceptance"] and
+                    receipt.get("status")=="PASS_LIMITED" and receipt.get("automatic_actions")==3)
+            except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError):pass
+            routes[route]["recorded" if ok else "not_verified"]+=1
+        if run.get("provider")!="Batch":continue
+        if "project_batch_evidence" in run:
+            ok=False
+            try:
+                receipt=project_batch_evidence(run,ledger_rows)
+                project=projects.get(run.get("project"),{})
+                ok=(receipt==run["project_batch_evidence"] and receipt.get("state")=="LOCAL_PROJECT_EVIDENCE_MATCHED" and
+                    isinstance(project,dict) and bool(project.get("root")) and project["root"]==run.get("batch_root") and
+                    not project.get("acceptance_fixture") and not any(k in run for k in ("development_acceptance","docker_acceptance")))
+            except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError):pass
+            routes["general_project"]["recorded" if ok else "not_verified"]+=1
+        if "development_acceptance" in run:
+            ok=False
+            try:
+                rows=development_acceptance_overview({"runs":{rid:run},"projects":projects},ledger_rows)["records"]
+                ok=len(rows)==1 and rows[0]["state"]=="LOCAL_ACCEPTANCE_RECORDED"
+                receipt=run["development_acceptance"]
+                snap=run["batch_snapshot"]
+                ok=ok and receipt.get("source_commit")==snap["commit"] and receipt.get("source_blob")==snap["blob_sha"]
+            except (ProtocolError,ValueError,KeyError,TypeError,AttributeError):ok=False
+            routes["fixed_development"]["recorded" if ok else "not_verified"]+=1
+        if "docker_acceptance" in run:
+            receipt=run.get("docker_acceptance")
+            receipt=receipt if isinstance(receipt,dict) else {}
+            host=run.get("batch_isolation_host_os")
+            route="windows_docker" if host=="nt" else "other_docker"
+            ok=False
+            try:
+                snap=run["batch_snapshot"];validate_docker_acceptance(snap)
+                project=projects.get(run.get("project"),{})
+                q=receipt.get("qualification",{});checks=q.get("checks",[])
+                usage=development_usage_evidence(run,ledger_rows,jobs=1)
+                ok=(host in ("nt","posix") and receipt.get("host_os")==host and
+                    project.get("acceptance_fixture") is True and bool(project.get("root")) and
+                    project.get("root")==run.get("batch_root") and run.get("state")=="completed" and
+                    receipt.get("schema")=="chappy-docker-acceptance-v1" and receipt.get("status")=="PASS_LIMITED" and
+                    receipt.get("source_commit")==snap["commit"] and receipt.get("source_blob")==snap["blob_sha"] and
+                    q==run.get("batch_isolation_qualification") and q.get("qualified") is True and
+                    q.get("backend")=="docker-linux" and
+                    [x.get("check") for x in checks]==["uid/root/network","exception","timeout"] and
+                    all(x.get("passed") is True for x in checks) and receipt.get("measured_output_match") is True and
+                    receipt.get("review_read") is True and receipt.get("stages")==3 and
+                    receipt.get("requests")==run.get("requests") and receipt.get("usage_missing")==0 and
+                    run.get("batch_integrity")=={"state":"MATCHED","jobs":1} and
+                    usage["state"]=="LOCAL_LEDGER_MATCHED")
+            except (ProtocolError,ValueError,KeyError,TypeError,AttributeError):ok=False
+            routes[route]["recorded" if ok else "not_verified"]+=1
+    for row in routes.values():
+        row["state"]="HISTORICAL_LOCAL_RECORDS" if row["recorded"] else "NOT_VERIFIED"
+    return {"schema":"chappy-local-acceptance-summary-v1","routes":routes,
+            "current_installation_acceptance":"NOT_VERIFIED",
+            "other_gates":"NOT_ASSESSED",
+            "note":"保存済みの限定人工受入・一般プロジェクトの測定記録と利用量の照合件数。現在のファイル状態・実AI・独立証明・正式完成の判定ではない。外部報告は加算しない。未保存の実行は未測定。公開送信なし。"}
+
+
 # The installed pilot is a named, artificial-only route. It does not use the
 # ordinary HLT protocol, model adapters, project files, or release credentials.
 from app.siwc_protocol import ProtocolError
 
 OFFLINE_PILOT_KEY = "installed_offline_cycle_pilot_v1"
 OFFLINE_PILOT_SCOPE = "LOCAL_CONFIGURABLE_SYNTHETIC_CYCLES_ONLY"
-# Lab installed-pilot source 26fe18392ff722186047f7d7915031863e64b2a9 (unsigned test build).
+# Signed production Lab v0.8.64, immutable compatibility pin for saved trials.
 OFFLINE_LAB_PILOT_FILES = {
     "START_GUI.pyw": "c64904fe33e40f74440f0c3c48db6ae6ed528cb5f00bb33ea9a8a31b2f6de0e8",
     "api_bridge.py": "9fe3bc27ae45554d5d069a45d9aad5e36c873c290bca0260bc4c388ff98cf7c4",
@@ -1323,6 +1408,17 @@ OFFLINE_LAB_PILOT_FILES = {
 }
 _OFFLINE_LAB_NAMES = frozenset(("START_GUI.pyw", "api_bridge.py", "app_version.py",
                                 "desktop.py", "synthetic_mailbox.py", "vault.py"))
+# A version is an immutable full set, never a per-file fallback. Existing rows
+# without a version predate multiple accepted builds and bind only to 0.8.64.
+_OFFLINE_LAB_LEGACY_VERSION = "0.8.64"
+_OFFLINE_LAB_PILOT_RELEASES = {
+    _OFFLINE_LAB_LEGACY_VERSION: OFFLINE_LAB_PILOT_FILES,
+    # Prospective isolated Lab v0.8.65 candidate 1d4075d67071543568c85c54ce0862e1caaed2da.
+    "0.8.65": dict(OFFLINE_LAB_PILOT_FILES, **{
+        "START_GUI.pyw": "1d4e97f1b7a7ca66a8059f6a15ac50723e8b3ea07d89ac1b024a98f24f55b79a",
+        "app_version.py": "1366edbfde92608a3fdf15f983e7c6c787a599a3b162f124c3f47500f65266c8",
+    }),
+}
 _OFFLINE_PILOT_STATES = frozenset(("READY", "PAUSED", "COMPLETE", "STOPPED"))
 _OFFLINE_PILOT_TERMINAL = frozenset(("COMPLETE", "STOPPED"))
 
@@ -1333,35 +1429,89 @@ def offline_pilot_limit(value):
     return value
 
 
-def _offline_lab_pilot_payload(path):
+def _offline_lab_pilot_payload(path, *, expected_version=None):
     import hashlib
     from pathlib import Path
     from app.foundation_projects import reject_link
-    if set(OFFLINE_LAB_PILOT_FILES) != _OFFLINE_LAB_NAMES:
+    builds = _OFFLINE_LAB_PILOT_RELEASES
+    if (any(set(spec) != _OFFLINE_LAB_NAMES for spec in builds.values())
+            or expected_version is not None and expected_version not in builds):
         raise ProtocolError("対応するLab人工試験ビルドは未登録です")
     selected = Path(path)
     if not selected.is_absolute() or selected.name != "START_GUI.pyw" or selected.resolve() != selected:
         raise ProtocolError("検証済みLabのSTART_GUI.pywを選んでください")
     for p in (selected.parent, *selected.parent.parents):
         reject_link(p)
-    payload = {}
-    for name, expected in OFFLINE_LAB_PILOT_FILES.items():
+    payload, digests = {}, {}
+    for name in sorted(_OFFLINE_LAB_NAMES):
         p = selected.parent / name
         reject_link(p)
         if not p.is_file() or p.stat().st_size > 2 * 1024 * 1024:
             raise ProtocolError("固定Lab人工試験ビルドの照合に失敗しました: " + name)
-        raw = p.read_bytes()
-        if len(raw) > 2 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != expected:
+        with p.open("rb") as stream:
+            raw = stream.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
             raise ProtocolError("固定Lab人工試験ビルドの照合に失敗しました: " + name)
         payload[name] = raw
-    return selected, payload
+        digests[name] = hashlib.sha256(raw).hexdigest()
+    matches = [v for v, expected in builds.items() if expected == digests]
+    if len(matches) != 1 or expected_version is not None and matches[0] != expected_version:
+        raise ProtocolError("固定Lab人工試験ビルドのバージョンまたは照合値が一致しません")
+    return selected, matches[0], payload
 
 
 def offline_lab_pilot_path(path):
     return _offline_lab_pilot_payload(path)[0]
 
 
-def _offline_lab_pilot_call(path, action, trial_id, *, cap=None):
+def offline_lab_pilot_version(path):
+    return _offline_lab_pilot_payload(path)[1]
+
+
+def installed_lab_pilot_path():
+    """Read only the official launcher's selected Lab version, then verify all six files."""
+    import json
+    import os
+    import re
+    import stat
+    from pathlib import Path
+    from app.foundation_projects import reject_link
+
+    appdata = Path(os.environ.get("LOCALAPPDATA", ""))
+    if not appdata.is_absolute():
+        return None
+    root = appdata / "CTL_Runner_v2"
+    pointer = root / "active.json"
+    try:
+        for p in (*reversed(pointer.parents), pointer):
+            reject_link(p)
+        if not stat.S_ISREG(pointer.lstat().st_mode):
+            return None
+        with pointer.open("rb") as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return None
+
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate Lab pointer field")
+            return obj
+
+        row = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        if type(row) is not dict or set(row) != {"version", "folder"}:
+            return None
+        version, folder = row["version"], row["folder"]
+        if (type(version) is not str or re.fullmatch(r"0\.[0-9]+\.[0-9]+", version) is None
+                or type(folder) is not str
+                or re.fullmatch(re.escape(version) + r"-[0-9a-f]{16}", folder) is None):
+            return None
+        return _offline_lab_pilot_payload(root / "versions" / folder / "START_GUI.pyw", expected_version=version)[0]
+    except (OSError, ValueError, RecursionError, ProtocolError):
+        return None
+
+
+def _offline_lab_pilot_call(path, action, trial_id, *, expected_version, cap=None):
     import json
     import os
     import subprocess
@@ -1375,7 +1525,7 @@ def _offline_lab_pilot_call(path, action, trial_id, *, cap=None):
         raise ProtocolError("人工試験の操作が不正です")
     if os.name != "nt" or not os.environ.get("LOCALAPPDATA"):
         raise ProtocolError("今回のインストール受入は隔離Windowsのみです")
-    _, payload = _offline_lab_pilot_payload(path)
+    _, _, payload = _offline_lab_pilot_payload(path, expected_version=expected_version)
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "LOCALAPPDATA") if k in os.environ}
     # Run a private snapshot of the exact reviewed bytes, not a caller-controlled
     # script path that can be replaced after the hash check.
@@ -1437,12 +1587,20 @@ class InstalledOfflinePilot:
             s[OFFLINE_PILOT_KEY] = value
         self.store.change(tx)
 
+    @staticmethod
+    def _bound_version(row):
+        version = row.get("lab_version", _OFFLINE_LAB_LEGACY_VERSION)
+        if type(version) is not str or version not in _OFFLINE_LAB_PILOT_RELEASES:
+            raise ProtocolError("保存済みLab人工試験のバージョンが不明です")
+        return version
+
     def _action(self, row, operation, *, previous=None):
         import copy
+        version = self._bound_version(row)
         pending = copy.deepcopy(row)
         pending["pending"] = operation
         self._replace(previous if operation == "start" else row, pending)
-        result = self.call(row["lab_path"], operation, row["trial_id"],
+        result = self.call(row["lab_path"], operation, row["trial_id"], expected_version=version,
                            **({"cap": row["max_cycles"]} if operation == "start" else {}))
         projection = _offline_pilot_projection(result, row["trial_id"], row["max_cycles"])
         prior = row["result"]
@@ -1459,18 +1617,19 @@ class InstalledOfflinePilot:
         self._replace(pending, finished)
         return finished
 
-    def start(self, path, cap, *, approved=False):
+    def start(self, path, cap, *, approved=False, expected_version=None):
         import uuid
         if approved is not True:
             raise ProtocolError("人工試験の初回承認が必要です")
         cap = offline_pilot_limit(cap)
-        selected = offline_lab_pilot_path(path)
+        selected, version, _ = _offline_lab_pilot_payload(path, expected_version=expected_version)
         prev = self.saved()
         if prev is not None and (prev.get("pending") is not None or
                                     prev.get("result", {}).get("state") not in _OFFLINE_PILOT_TERMINAL):
             raise ProtocolError("保存中または未終了の人工試験を先に確認してください")
         row = {"schema": 1, "scope": OFFLINE_PILOT_SCOPE, "trial_id": uuid.uuid4().hex,
-               "lab_path": str(selected), "max_cycles": cap, "pending": None, "result": None}
+               "lab_path": str(selected), "lab_version": version,
+               "max_cycles": cap, "pending": None, "result": None}
         return self._action(row, "start", previous=prev)
 
     def status(self):
@@ -1480,8 +1639,9 @@ class InstalledOfflinePilot:
         if row.get("pending") is not None:
             return row  # Explicit hold; uncertain state is never replayed.
         cap = offline_pilot_limit(row["max_cycles"])
-        actual = _offline_pilot_projection(self.call(row["lab_path"], "status", row["trial_id"]),
-                                           row["trial_id"], cap)
+        actual = _offline_pilot_projection(
+            self.call(row["lab_path"], "status", row["trial_id"], expected_version=self._bound_version(row)),
+            row["trial_id"], cap)
         if actual != row["result"]:
             raise ProtocolError("LabとHubで保存済みの人工試験証拠が一致しません")
         return row

@@ -1087,6 +1087,69 @@ class FoundationTests(unittest.TestCase):
         bid=self.w.write('b','initial',approve);(self.root/'b').write_text('external')
         with self.assertRaises(ProtocolError):self.w.undo(bid,approve)
 
+    def test_registered_multifile_exact_backup_restore(self):
+        import hashlib
+        from app.foundation_projects import LocalTools
+        (self.root/"src").mkdir()
+        original={"src/addon.py":b"# original\r\nvalue = 1\r\n",
+                  "settings.json":'{"label":"日本語","value":1}\r\n'.encode("utf-8")}
+        for name,raw in original.items():(self.root/name).write_bytes(raw)
+        self.store.change(lambda s:s["projects"][self.pid]["permissions"].update(send_files=True,write=True))
+        local=LocalTools(self.w,{"send_files":True,"write":True},registered=True)
+        changes={"src/addon.py":"value = 10\n","settings.json":'{"label":"日本語","value":10}\n',
+                 "src/validation.py":"assert 2+3+5==10\n"}
+        bids=[]
+        for name,content in changes.items():
+            out=local.execute({"name":"local_write","arguments":json.dumps({"path":name,"content":content}),
+                "call_id":name},lambda *_:True)
+            bid=json.loads(out["output"])["untrusted_local_data"];bids.append(bid)
+            row=self.store.read()["file_backups"][bid]
+            self.assertEqual(row["after"],hashlib.sha256(content.encode()).hexdigest())
+            self.assertEqual((self.root/name).read_bytes(),content.encode())
+        reopened=Workspace(self.root,Store(self.vault),self.pid)
+        for bid in reversed(bids):reopened.undo(bid,lambda *_:True)
+        self.assertEqual({p.relative_to(self.root).as_posix():p.read_bytes()
+                          for p in self.root.rglob("*") if p.is_file()},original)
+        self.assertTrue(all(self.store.read()["file_backups"][bid]["undone"] for bid in bids))
+
+    def test_workspace_rejects_unverified_backup_and_write_result(self):
+        from app import foundation_projects as projects
+        path=self.root/"a.py";path.write_bytes(b"old\r\n")
+        # A dropped persistence operation cannot authorize a mutation.
+        with patch.object(self.store,"change",return_value=None):
+            with self.assertRaisesRegex(ProtocolError,"バックアップの保存"):
+                self.w.write("a.py","new",lambda *_:True)
+        self.assertEqual(path.read_bytes(),b"old\r\n")
+        actual=projects.file_bytes
+        def wrong_readback(p):
+            data=actual(p)
+            return b"fixture mismatch" if data==b"new" else data
+        with patch.object(projects,"file_bytes",side_effect=wrong_readback):
+            with self.assertRaisesRegex(ProtocolError,"書き込み結果"):
+                self.w.write("a.py","new",lambda *_:True)
+        bid=next(iter(self.store.read()["file_backups"]))
+        self.assertEqual(path.read_bytes(),b"new")
+        self.assertFalse(self.store.read()["file_backups"][bid].get("undone"))
+        self.w.undo(bid,lambda *_:True)
+        self.assertEqual(path.read_bytes(),b"old\r\n")
+
+    def test_undo_rejects_corrupt_or_changed_backup(self):
+        path=self.root/"a.py";path.write_bytes(b"original")
+        bid=self.w.write("a.py","modified",lambda *_:True)
+        original=self.store.read()["file_backups"][bid]
+        self.store.change(lambda s:s["file_backups"][bid].update(before="Y29ycnVwdA=="))
+        with self.assertRaisesRegex(ProtocolError,"バックアップの整合性"):
+            self.w.undo(bid,lambda *_:True)
+        self.assertEqual(path.read_bytes(),b"modified")
+        self.store.change(lambda s:s["file_backups"].__setitem__(bid,original))
+        def stale(*_):
+            self.store.change(lambda s:s["file_backups"][bid].update(before="Y29ycnVwdA=="))
+            return True
+        with self.assertRaisesRegex(ProtocolError,"バックアップが変更"):
+            self.w.undo(bid,stale)
+        self.assertEqual(path.read_bytes(),b"modified")
+        self.assertFalse(self.store.read()["file_backups"][bid].get("undone"))
+
     def test_approval_detects_external_change(self):
         (self.root/'a').write_text('old')
         def approve(*_):(self.root/'a').write_text('other');return True
@@ -1171,6 +1234,51 @@ class FoundationTests(unittest.TestCase):
         result=asyncio.run(turn([],'create','fixture',[{'slug':'fixture'}],infer,approve=lambda *_:True,local_tools=tools))
         self.assertEqual(result,'saved [DONE]');self.assertEqual(self.w.read('answer.py'),'print(6)\n')
         self.assertEqual(len(requests),2)
+
+    def test_registered_project_revocation_during_tool_approval(self):
+        from app.foundation_projects import assert_project_scope
+        path=self.root/"private.txt";path.write_text("private fixture",encoding="utf-8")
+        for name,args,permission in (
+            ("local_read",{"path":"private.txt"},"send_files"),
+            ("local_list",{"query":""},"send_files"),
+            ("local_write",{"path":"private.txt","content":"modified"},"write"),
+            ("local_mkdir",{"path":"newdir"},"write")):
+            with self.subTest(name=name):
+                self.store.change(lambda s:s["projects"][self.pid]["permissions"].update(send_files=True,write=True))
+                local=LocalTools(self.w,{"send_files":True,"write":True},registered=True)
+                def revoke(*_):
+                    self.store.change(lambda s:s["projects"][self.pid]["permissions"].__setitem__(permission,False))
+                    return True
+                with self.assertRaisesRegex(ProtocolError,"承認範囲"):
+                    local.execute({"name":name,"arguments":json.dumps(args),"call_id":"fixture"},revoke)
+                self.assertEqual(path.read_text(encoding="utf-8"),"private fixture")
+                self.assertFalse((self.root/"newdir").exists())
+                self.assertFalse(self.store.read().get("file_backups"))
+                with self.assertRaises(ProtocolError):local.assert_current()
+        self.store.change(lambda s:s["projects"][self.pid]["permissions"].update(send_files=True,write=True))
+        local=LocalTools(self.w,{"send_files":True,"write":False},registered=True)
+        out=local.execute({"name":"local_read","arguments":json.dumps({"path":"private.txt"}),"call_id":"fixture"},lambda *_:True)
+        self.assertEqual(json.loads(out["output"])["untrusted_local_data"],"private fixture")
+        with self.assertRaises(ProtocolError):
+            local.execute({"name":"local_write","arguments":json.dumps({"path":"private.txt","content":"new"}),"call_id":"fixture"},lambda *_:True)
+        self.store.change(lambda s:s["projects"][self.pid].update(root=str(self.root/"other")))
+        with self.assertRaises(ProtocolError):assert_project_scope(self.w,{"send_files":True})
+
+    def test_registered_scope_rechecked_after_backup_save(self):
+        self.store.change(lambda s:s["projects"][self.pid]["permissions"].update(send_files=True,write=True))
+        path=self.root/"a.py";path.write_bytes(b"original")
+        local=LocalTools(self.w,{"send_files":True,"write":True},registered=True)
+        change=self.store.change
+        def revoke_after_save(action):
+            result=change(action)
+            if self.store.read().get("file_backups"):
+                change(lambda s:s["projects"][self.pid]["permissions"].update(write=False))
+            return result
+        with patch.object(self.store,"change",side_effect=revoke_after_save):
+            with self.assertRaisesRegex(ProtocolError,"承認範囲"):
+                local.execute({"name":"local_write","arguments":json.dumps({"path":"a.py","content":"modified"}),"call_id":"fixture"},lambda *_:True)
+        self.assertEqual(path.read_bytes(),b"original")
+        self.assertEqual(len(self.store.read()["file_backups"]),1)
 
     def test_local_send_permission_denied(self):
         t=LocalTools(self.w,{'send_files':False,'write':True})

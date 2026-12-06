@@ -29,6 +29,15 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(usage_summary(r)["output_tokens"],37)
         self.assertIsNone(usage_summary({}))
         with self.assertRaises(DeepSeekError):parse_sse(io.BytesIO(b""))
+    def test_response_diagnostic_only_allowlisted_metadata(self):
+        from app.deepseek_provider import response_diagnostic
+        r={"status":"incomplete","incomplete_details":{"reason":"max_output_tokens","secret":"private"},
+           "usage":{"input_tokens":100,"output_tokens":4096},"output":[{"text":"private"}],"id":"private"}
+        self.assertEqual(response_diagnostic(r,4096),{"status":"incomplete","incomplete_reason":"max_output_tokens",
+                         "requested_output_tokens":4096,"reported_output_tokens":4096})
+        r["incomplete_details"]["reason"]="private"
+        self.assertEqual(response_diagnostic(r,12288)["incomplete_reason"],"UNKNOWN")
+        self.assertNotIn("private",json.dumps(response_diagnostic(r,12288)))
     def test_incomplete_and_stop(self):
         r={"status":"incomplete","usage":{"input_tokens":1,"output_tokens":2}}
         e={"type":"response.incomplete","response":r}
@@ -169,9 +178,27 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             p=Path(d)/"candidate.zip";build(p)
             with ZipFile(p) as z:
                 self.assertIn("hub_integrated.py",z.namelist())
+                self.assertIn("run_acceptance_candidate.cmd",z.namelist())
                 self.assertIn("app/integrated_ui.py",z.namelist())
                 self.assertFalse(any(n.endswith(".dpapi") for n in z.namelist()))
 
+
+    def test_isolated_acceptance_profile_does_not_copy_normal_state(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from hub_integrated import prepare_acceptance_profile
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as d:
+            base=Path(d).resolve();local=base/"local";local.mkdir()
+            old=local/"ChappyHub";old.mkdir();secret=old/"state.dpapi";secret.write_bytes(b"existing")
+            a=base/"candidate-a";a.mkdir();b=base/"candidate-b";b.mkdir()
+            first=prepare_acceptance_profile(local,a)
+            self.assertTrue(first.is_relative_to(local/"ChappyHubAcceptance"))
+            self.assertEqual(list(first.iterdir()),[])
+            self.assertEqual(prepare_acceptance_profile(local,a),first)
+            self.assertNotEqual(prepare_acceptance_profile(local,b),first)
+            self.assertEqual(secret.read_bytes(),b"existing")
+            with self.assertRaises(ProtocolError):prepare_acceptance_profile(local,local)
 
     def test_integrated_initial_copy_preserves_old_store(self):
         from copy import deepcopy
@@ -219,6 +246,13 @@ class IntegratedGuiTests(unittest.TestCase):
                 root.update()
                 app.catalog=[{"slug":"gpt-a","display_name":"GPT A"},{"slug":"gpt-b","display_name":"GPT B"}]
                 app.model["values"]=["GPT A","GPT B"]
+                app.refresh_acceptance_setup()
+                self.assertEqual(app.acceptance_models(),("gpt-a",MODELS[0]))
+                self.assertIn("2件取得済み",app.acceptance_setup_label.get())
+                self.assertIn("DeepSeekキー：未入力",app.acceptance_setup_label.get())
+                app.acceptance_gpt.current(1);app.acceptance_ds.current(1)
+                app.refresh_acceptance_setup()
+                self.assertEqual(app.acceptance_models(),("gpt-b",MODELS[1]))
                 app.book=ConversationBook(h,"fixture")
                 g=app.book.create("legacy");app.book.update(g,settings={"model":"gpt-b"})
                 d=app.book.create("deep");app.book.update(d,settings={"provider":"DeepSeek","model":MODELS[1],"effort":"high"})
@@ -251,6 +285,7 @@ class IntegratedGuiTests(unittest.TestCase):
                     app.new_session()
                 self.assertEqual(app.provider(),"GPT")
                 self.assertEqual(app.model.current(),0)
+                self.assertEqual(app.acceptance_models(),("gpt-b",MODELS[1]))
                 app.provider_filter.set("GPT");app.reload_sessions()
                 with patch("app.integrated_ui.simpledialog.askstring",return_value="new DS"):
                     app.new_deepseek()
@@ -608,6 +643,28 @@ class IntegratedUpdateTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):u.apply(self.root,m["manifest_hash"],self.reader,crash)
         self.assertTrue(u.recover(self.root))
         self.assertEqual((self.root/u.UPDATE_FILES[0]).read_bytes(),self.old)
+    def test_acceptance_update_channel_isolation(self):
+        u=self.update
+        marker=self.root/u.ACCEPTANCE_MARKER
+        marker.write_bytes(u.ACCEPTANCE_MARKER_BYTES)
+        self.assertEqual(u.launch_channel(self.root,True),u.ACCEPTANCE_CHANNEL)
+        with self.assertRaises(ValueError):u.launch_channel(self.root,False)
+        calls=[]
+        def reader(url,limit):
+            calls.append(url)
+            if url==u.ACCEPTANCE_MANIFEST_URL:return json.dumps(self.manifest).encode()
+            self.assertTrue(url.startswith(u.BASE+"a"*40+"/"))
+            return self.new
+        with self.assertRaises(ValueError):u.check(self.root,reader)
+        self.manifest["channel"]=u.ACCEPTANCE_CHANNEL
+        old,m=u.check(self.root,reader);self.assertEqual(old,1)
+        with self.assertRaises(ValueError):u.apply(self.root,m["manifest_hash"],reader,channel=u.CHANNEL)
+        self.assertTrue(u.apply(self.root,m["manifest_hash"],reader,channel=u.ACCEPTANCE_CHANNEL))
+        self.assertNotIn(u.MANIFEST_URL,calls)
+        self.assertEqual(marker.read_bytes(),u.ACCEPTANCE_MARKER_BYTES)
+        marker.write_bytes(b"invalid")
+        with self.assertRaises(ValueError):u.check(self.root,reader)
+
     def test_package_channel_isolation(self):
         from pathlib import Path
         from zipfile import ZipFile
@@ -618,6 +675,20 @@ class IntegratedUpdateTests(unittest.TestCase):
             self.assertIn("integrated_version.txt",z.namelist())
             self.assertNotIn("foundation_update_helper.py",z.namelist())
             self.assertNotIn("foundation-update-manifest.json",z.namelist())
+            self.assertNotIn(self.update.ACCEPTANCE_MARKER,z.namelist())
+        from build_integrated_package import ROOT
+        import hashlib
+        u=self.update
+        m=dict(self.manifest,channel=u.ACCEPTANCE_CHANNEL,revision=39,
+            files={n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in u.UPDATE_FILES})
+        with self.assertRaises(ValueError):build(p,acceptance_updates=True)
+        bad=dict(m,files=dict(m["files"]));bad["files"][u.UPDATE_FILES[0]]="0"*64
+        with self.assertRaises(ValueError):build(p,acceptance_updates=True,acceptance_manifest=bad)
+        build(p,acceptance_updates=True,acceptance_manifest=m)
+        with ZipFile(p) as z:
+            self.assertEqual(z.read(u.ACCEPTANCE_MARKER),u.ACCEPTANCE_MARKER_BYTES)
+            self.assertEqual(z.read(u.VERSION),b"39\n")
+            self.assertTrue(all(hashlib.sha256(z.read(n)).hexdigest()==m["files"][n] for n in u.UPDATE_FILES))
 
 
 class IsolatedPythonTests(unittest.TestCase):
@@ -635,6 +706,23 @@ class IsolatedPythonTests(unittest.TestCase):
         self.assertNotIn("--privileged",args);self.assertNotIn("--volume",args);self.assertNotIn("--mount",args)
         self.assertIn("--read-only",args)
         self.assertEqual(args[-5:],("-I","-S","-B","-u","-"))
+    def test_local_engine_selection_is_read_only_and_pinned(self):
+        from app.siwc_protocol import ProtocolError
+        from app.foundation_python import IsolationSession
+        runner=self.fixture()
+        info=b'{"OSType":"linux","MemoryLimit":true,"SwapLimit":true,"CpuCfsQuota":true,"PidsLimit":true,"SecurityOptions":["seccomp"]}'
+        with patch("app.foundation_python.os.name","nt"),patch.object(runner,"_control",side_effect=[ProtocolError("missing"),info]) as ctl:
+            self.assertEqual(runner.select_local_engine(),"npipe:////./pipe/dockerDesktopLinuxEngine")
+            self.assertEqual(ctl.call_count,2)
+            self.assertTrue(all(c.args==("info","--format","{{json .}}") for c in ctl.call_args_list))
+        self.assertEqual(runner._cmd("image","inspect",runner.image)[2],"npipe:////./pipe/dockerDesktopLinuxEngine")
+        self.assertEqual(IsolationSession.identity(runner)[1],runner.host)
+        with patch("app.foundation_python.os.name","nt"),patch.object(runner,"_control",return_value=b'{"OSType":"windows"}') as ctl:
+            with self.assertRaises(ProtocolError):runner.select_local_engine()
+            self.assertEqual(ctl.call_count,1)
+        with patch("app.foundation_python.os.name","nt"),patch.object(runner,"_control",side_effect=ProtocolError("missing")) as ctl:
+            with self.assertRaisesRegex(ProtocolError,"ローカルDocker"):runner.select_local_engine()
+            self.assertEqual(ctl.call_count,2)
     def test_preflight_rejects_nonlinux_and_unlimited_engine(self):
         from app.siwc_protocol import ProtocolError
         runner=self.fixture()
@@ -854,6 +942,17 @@ class DebugLoopTests(unittest.TestCase):
             debug_expected="10\n",debug_task=DEBUG_ACCEPTANCE_TASK,tools=2,turns=2)
         ledger={rid:{"provider":"GPT","model":"g","state":"reported","usage":{"input_tokens":2,"output_tokens":3}}}
         self.assertEqual(debug_acceptance_receipt(run,ledger)["status"],"PASS_LIMITED")
+        from app.foundation_interfaces import local_acceptance_summary
+        fixed=dict(run,provider="Debug",debug_acceptance_host_os="nt",
+            fixed_debug_approved_actions=["隔離実行","AI修正送信","隔離実行"])
+        fixed["debug_acceptance"]=debug_acceptance_receipt(fixed,ledger)
+        state={"runs":{"private-run":fixed}}
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["windows_debug"]["recorded"],1)
+        self.assertNotIn("private-run",str(local_acceptance_summary(state,ledger)))
+        fixed["debug_acceptance"]["automatic_actions"]=2
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["windows_debug"]["not_verified"],1)
+        fixed["debug_acceptance"]=debug_acceptance_receipt(fixed,ledger)
+        self.assertEqual(local_acceptance_summary(state,{})["routes"]["windows_debug"]["not_verified"],1)
         self.assertEqual(debug_acceptance_receipt(run,{})["status"],"NOT_VERIFIED")
         run["debug_records"][1]["stdout"]="9\n"
         self.assertEqual(debug_acceptance_receipt(run,ledger)["status"],"NOT_VERIFIED")
@@ -1038,6 +1137,93 @@ class ReadableDetailsTests(unittest.TestCase):
 
 
 class DevelopmentBatchTests(unittest.TestCase):
+    def test_fixed_diagnostic_allowlist_and_failure_code(self):
+        from app.ai_collaboration import fixed_acceptance_diagnostic,DEVELOPMENT_ACCEPTANCE_TARGET
+        from copy import deepcopy
+        secret="sk-PRIVATE-TEST-KEY C:/Users/private data"
+        plan={"schema":"chappy-jobs-v2","id":"development-fixture-02","jobs":[
+            {"id":"data","task":secret,"objective_path":"sample-data.json","read_files":[],"before_sha256":None,
+             "objective":{"kind":"json_equals","value":{"values":[2,3,5],"total":10}}},
+            {"id":"source","task":secret,"objective_path":"sample-code.py","read_files":[],"before_sha256":None,
+             "objective":{"kind":"python_syntax"}}]}
+        snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan=plan)
+        run={"provider":"Batch","batch_snapshot":snap,"state":"needs_review","batch_job":"data","batch_stage":0,
+            "turns":0,"requests":1,"tools":1,"usage_missing":0,"batch_root":secret,"batch_models":[secret],
+            "batch_records":[{"output":secret}],"token":secret}
+        result={"state":"needs_review","report_status":"NOT_REQUESTED","error":"v2未承認・変更済みファイルの読み取り",
+                "acceptance":{"status":"NOT_VERIFIED","ledger":{"state":"NOT_VERIFIED","private":secret}}}
+        before=deepcopy((run,result));report=fixed_acceptance_diagnostic(snap,result,run)
+        self.assertEqual(report["error_code"],"READ_SCOPE_OR_DIGEST");self.assertEqual(report["requests"],1)
+        self.assertEqual(report["last_role"],"design");self.assertEqual(report["completed_stages"],0)
+        self.assertEqual(report["external_delivery"],"NOT_REQUESTED")
+        self.assertNotIn(secret,json.dumps(report));self.assertNotIn("PRIVATE",json.dumps(report))
+        self.assertEqual((run,result),before)
+        result["error"]=secret;run["batch_job"]=secret
+        report=fixed_acceptance_diagnostic(snap,result,run)
+        self.assertEqual(report["error_code"],"OTHER_ERROR");self.assertIsNone(report["last_job"])
+        self.assertNotIn("PRIVATE",json.dumps(report))
+        self.assertEqual(fixed_acceptance_diagnostic(dict(snap,commit="bad"),result,run)["state"],"UNAVAILABLE")
+    def test_review_group_preflight_and_transport_budget(self):
+        import asyncio,hashlib
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.ai_collaboration import DevelopmentBatchTools
+        from app.siwc_desktop_core import turn
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();ws=Workspace(root,Store(Vault()),"p")
+            for name in ("input.txt","output.txt"):(root/name).write_bytes(name.encode())
+            sha=lambda name:hashlib.sha256(name.encode()).hexdigest()
+            job={"id":"source","objective_path":"output.txt","read_files":[{"path":"input.txt","sha256":sha("input.txt")}]}
+            writes=[{"job":"source","tool":"local_write","sha256":sha("output.txt")}]
+            def call(path,cid,name="local_read"):
+                return {"type":"function_call","status":"completed","namespace":"local","name":name,"call_id":cid,
+                    "arguments":json.dumps({"path":path})}
+            a,b=call("input.txt","a"),call("output.txt","b")
+            def run(group,max_calls=3,stage=2,second=None):
+                events=list(writes);counts=[];requests=[]
+                tools=DevelopmentBatchTools(LocalTools(ws,{"send_files":True,"write":False}),job,stage,[],lambda:None,events)
+                async def infer(req):
+                    requests.append(req)
+                    if len(requests)==1:return {"status":"completed","output":group}
+                    if len(requests)==2 and second:return {"status":"completed","output":second}
+                    return response("ok")
+                async def execute():
+                    return await turn([],"fixture","g",[{"slug":"g"}],infer,max_calls=max_calls,local_tools=tools,on_tool=lambda:counts.append(1))
+                return execute,events,counts,requests
+            execute,events,counts,requests=run([a,b])
+            self.assertEqual(asyncio.run(execute()),"ok")
+            self.assertEqual(len(counts),2);self.assertEqual(len(events),3)
+            self.assertEqual([x["call_id"] for x in requests[1]["input"] if x.get("type")=="function_call_output"],["a","b"])
+            for group,limit,stage in (([a,b],1,2),([a,b],3,0),([a,call("other.txt","b")],3,2),
+                ([a,call("output.txt","a")],3,2),([a,call("output.txt","b","local_write")],3,2)):
+                execute,events,counts,requests=run(group,limit,stage)
+                with self.assertRaises(ProtocolError):asyncio.run(execute())
+                self.assertEqual(counts,[]);self.assertEqual(events,writes)
+            execute,events,counts,requests=run([a,b],second=[call("input.txt","c"),call("output.txt","d")])
+            with self.assertRaisesRegex(ProtocolError,"tool budget exhausted"):asyncio.run(execute())
+            self.assertEqual(len(counts),2)
+    def test_v2_design_without_inputs_exposes_no_tools(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.foundation_projects import Workspace,LocalTools
+        from app.ai_collaboration import DevelopmentBatchTools
+        from app.siwc_protocol import ProtocolError
+        with TemporaryDirectory() as tmp:
+            ws=Workspace(Path(tmp).resolve(),Store(Vault()),"p")
+            job={"id":"data","objective_path":"sample-data.json","read_files":[],"before_sha256":None}
+            events=[];tools=DevelopmentBatchTools(LocalTools(ws,{"send_files":True,"write":False}),job,0,[],lambda:None,events)
+            self.assertEqual(tools.names,set())
+            self.assertEqual(tools.definition()["tools"],[])
+            with self.assertRaises(ProtocolError):
+                tools.execute({"name":"local_read","arguments":json.dumps({"path":"sample-data.json"})},lambda *_:True)
+            self.assertEqual(events,[])
+            self.assertFalse(ws.path("sample-data.json").exists())
     def test_v2_edit_and_independent_objective(self):
         import hashlib
         from tempfile import TemporaryDirectory
@@ -1100,6 +1286,64 @@ class DevelopmentBatchTests(unittest.TestCase):
             (root/"one.json").write_text("changed")
             with self.assertRaises(ProtocolError):validate_batch_resume(old.data,plan,ws)
 
+
+class FixedDiagnosticDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fixed_delivery_is_one_shot_scoped_and_no_overwrite(self):
+        from contextlib import asynccontextmanager
+        from dev_foundation_test import Vault
+        from app.foundation_store import Store
+        from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,fixed_acceptance_diagnostic
+        from app.github_project_write_tools import (publish_fixed_acceptance_diagnostic,
+            FIXED_DIAGNOSTIC_BRANCH,FIXED_DIAGNOSTIC_DELIVERY,ProjectWriteTools,blob_sha,WRITE_HOLDS)
+        from app.siwc_protocol import ProtocolError
+        store=Store(Vault());secret="PRIVATE-FIXTURE"
+        snap=dict(DEVELOPMENT_ACCEPTANCE_TARGET,plan={"schema":"chappy-jobs-v2","id":"development-fixture-02","jobs":[
+            {"id":"data","task":"fixture","objective_path":"sample-data.json","read_files":[],"before_sha256":None,
+             "objective":{"kind":"json_equals","value":{"values":[2,3,5],"total":10}}},
+            {"id":"source","task":"fixture","objective_path":"sample-code.py","read_files":[],"before_sha256":None,
+             "objective":{"kind":"python_syntax"}}]})
+        result={"state":"needs_review","report_status":"NOT_REQUESTED","error":secret}
+        run={"project":"p","provider":"Batch","batch_snapshot":snap,"batch_summary":result,
+             "state":"needs_review","batch_job":"data","batch_stage":0,"turns":0,"requests":1,
+             "tools":1,"usage_missing":0,"batch_root":secret}
+        run["fixed_acceptance_diagnostic"]=fixed_acceptance_diagnostic(snap,result,run)
+        ids=["a"*32,"b"*32,"c"*32,"d"*32]
+        store.change(lambda s:s.update(projects={"p":{"acceptance_fixture":True}},runs={k:run for k in ids}))
+        writes=[];opens=[];remote={};mode=["success"]
+        @asynccontextmanager
+        async def opener(exe,owner,repo,branch,base,token,*,store):
+            self.assertEqual((owner,repo,branch,base),("mibesamiti-png","Chappy-Hub",FIXED_DIAGNOSTIC_BRANCH,"main"))
+            opens.append(branch)
+            bridge=ProjectWriteTools(owner,repo,branch,base,store=store);bridge.bound=True
+            async def invoke(name,args):
+                if name=="read_before":
+                    if mode[0]=="occupied":return {"sha":blob_sha("existing"),"content":"existing"}
+                    return remote.get(args["path"])
+                self.assertEqual(name,"create_or_update_file")
+                self.assertNotIn("sha",args);self.assertTrue(args["path"].startswith("chappy-reports/fixed-diagnostics/"))
+                self.assertNotIn(secret,args["content"]);self.assertNotIn("a"*32,args["path"])
+                writes.append(args)
+                if mode[0]=="failure":raise OSError("private")
+                remote[args["path"]]={"sha":blob_sha(args["content"]),"content":args["content"]}
+                return {}
+            yield bridge,invoke
+        async def send(rid,approved=True,stopped=lambda:False):
+            return await publish_fixed_acceptance_diagnostic(store,rid,"fixture-token","unused",
+                approved=approved,stopped=stopped,opener=opener)
+        with self.assertRaises(ProtocolError):await send(ids[0],False)
+        with self.assertRaises(ProtocolError):await send(ids[0],stopped=lambda:True)
+        self.assertEqual(opens,[])
+        receipt=await send(ids[0]);self.assertEqual(receipt["state"],"VERIFIED")
+        self.assertEqual(len(writes),1);self.assertEqual(len(opens),1)
+        with self.assertRaises(ProtocolError):await send(ids[0])
+        mode[0]="occupied";self.assertEqual((await send(ids[1]))["state"],"NOT_VERIFIED")
+        self.assertEqual(len(writes),1)
+        mode[0]="failure";self.assertEqual((await send(ids[2]))["state"],"NOT_VERIFIED")
+        self.assertEqual(len(writes),2);self.assertTrue(store.read()[WRITE_HOLDS])
+        with self.assertRaises(ProtocolError):await send(ids[2])
+        self.assertEqual((await send(ids[3]))["state"],"NOT_VERIFIED")
+        self.assertEqual(len(writes),2)
+        self.assertEqual(len(store.read()[FIXED_DIAGNOSTIC_DELIVERY]),4)
 
 class BatchWriteEvidenceTests(unittest.TestCase):
     def test_model_claim_or_external_write_is_not_evidence(self):
@@ -1607,6 +1851,43 @@ class IntegratedLaunchEvidenceTests(unittest.TestCase):
         self.assertFalse(receipt["continuity"]["usage_daily"])
         self.assertEqual(receipt["observed_revision"],1)
         self.assertFalse(update_retry_allowed(store.read(),m))
+    def test_update_safety_state_continuity_and_legacy_coverage(self):
+        from app.foundation_interfaces import record_update_intent,measure_update_launch,update_retry_allowed,UPDATE_CONTINUITY_KEYS
+        from app.foundation_store import Store
+        from dev_foundation_test import Vault
+        keys=("github_project_write_holds_v1","github_project_write_reviews_v1",
+              "file_backups","installed_offline_cycle_pilot_v1")
+        self.assertTrue(set(keys)<=set(UPDATE_CONTINUITY_KEYS))
+        for key in keys:
+            with self.subTest(key=key):
+                self.setUp()
+                store=Store(Vault());old,m=self.update.check(self.root,self.reader)
+                store.change(lambda s:s.update({k:{"fixture":"before"} for k in keys}))
+                record_update_intent(store,self.root,old,m,True,100)
+                self.update.apply(self.root,m["manifest_hash"],self.reader)
+                store.change(lambda s:s[key].update(fixture="changed"))
+                receipt=measure_update_launch(store,self.root,101)
+                self.assertEqual(receipt["files_matched"],21)
+                self.assertEqual(receipt["state"],"NEEDS_REVIEW")
+                self.assertFalse(receipt["continuity"][key])
+                self.assertEqual(receipt["continuity_unmeasured"],[])
+                self.assertFalse(update_retry_allowed(store.read(),m))
+                self.assertEqual(store.read()[key],{"fixture":"changed"})
+        self.setUp()
+        store=Store(Vault());old,m=self.update.check(self.root,self.reader)
+        record_update_intent(store,self.root,old,m,True,100)
+        # Simulate a Rev38 intent written before these keys were measured.
+        def legacy(s):
+            for key in keys:del s["integrated_update_intent"]["continuity"][key]
+        store.change(legacy)
+        self.update.apply(self.root,m["manifest_hash"],self.reader)
+        receipt=measure_update_launch(store,self.root,101)
+        self.assertEqual(receipt["files_matched"],21)
+        self.assertEqual(receipt["state"],"NEEDS_REVIEW")
+        self.assertEqual(receipt["continuity_unmeasured"],list(keys))
+        self.assertTrue(all(receipt["continuity"][k] is None for k in keys))
+        self.assertFalse(update_retry_allowed(store.read(),m))
+
     def test_target_restore_has_no_permission_fields(self):
         from app.foundation_interfaces import integrated_target_config
         from app.siwc_protocol import ProtocolError
@@ -1753,6 +2034,229 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             self.assertEqual(development_usage_evidence(bad,rows)["state"],"NOT_VERIFIED")
         rows[ids[0]]["state"]="unknown"
         self.assertEqual(development_usage_evidence(run,rows)["state"],"NOT_VERIFIED")
+    def test_manifest_audit_preparation_is_not_a_fixed_fixture(self):
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target,create_manifest_audit_project
+        from app.foundation_store import Store
+        from app.siwc_protocol import ProtocolError
+        from dev_foundation_test import Vault
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        job={"id":"audit","task":"public maintenance","objective_path":"audit_candidate_manifest.py","before_sha256":None,
+             "read_files":[],"objective":{"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"}}
+        snap=dict(MANIFEST_AUDIT_TARGET,plan={"schema":"chappy-jobs-v2","id":"hub-manifest-audit-20261206","jobs":[job]})
+        self.assertEqual(validate_manifest_audit_target(snap),snap["plan"])
+        from app.ai_collaboration import manifest_audit_retryable,manifest_audit_history
+        run=dict(id="r",project="p",provider="Batch",batch_snapshot=snap,state="needs_review",phase="checkpoint",
+                 batch_limited_auto=True,turns=0,requests=0,tools=0,input_tokens=0,output_tokens=0,usage_missing=0,
+                 batch_summary=dict(run_id="r",id=snap["plan"]["id"],state="needs_review",
+                   error="Docker制御コマンドが失敗しました: info",completed=0,total=1,requests=0,usage_missing=0,
+                   limited_auto=True,results=[],observed_operations=[],report_status="NOT_REQUESTED"))
+        self.assertTrue(manifest_audit_retryable(run))
+        self.assertEqual(manifest_audit_history({"r":run},"p"),{})
+        self.assertEqual(manifest_audit_history({"r":run},"other"),{"r":run})
+        for change in ({"requests":1},{"phase":"request_in_flight"},{"batch_operations":[{}]},
+                       {"batch_isolation_qualification":{"qualified":True}},{"state":"queued"},
+                       {"batch_isolation_host":"local"}):
+            self.assertFalse(manifest_audit_retryable(dict(run,**change)))
+        from app.ai_collaboration import manifest_audit_paid_retryable,MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT
+        self.assertEqual(MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT,12288)
+        ids=["a"*32,"b"*32]
+        paid=dict(run,phase="response_received",turns=1,requests=2,input_tokens=30,output_tokens=4097,
+                  batch_root="root",batch_plan=snap["plan"],batch_stage=1,batch_job="audit",
+                  batch_models=["g","deepseek-flash"],development_request_ids=ids,batch_operations=[],batch_results=[],
+                  batch_records=[dict(job="audit",stage=0,participant="GPT",output="design")],last_answer="design",
+                  batch_isolation_host="npipe:////./pipe/dockerDesktopLinuxEngine",batch_isolation_host_os="nt",
+                  batch_isolation_qualification={"qualified":True,"backend":"docker-linux"},error="応答が完了していません")
+        paid["batch_summary"]=dict(run["batch_summary"],requests=2,error=paid["error"])
+        ledger={ids[0]:dict(provider="GPT",model="g",state="reported",usage=dict(input_tokens=10,output_tokens=1)),
+                ids[1]:dict(provider="DeepSeek",model="deepseek-flash",state="reported",usage=dict(input_tokens=20,output_tokens=4096))}
+        self.assertTrue(manifest_audit_paid_retryable(paid,ledger,"root"))
+        self.assertFalse(manifest_audit_paid_retryable(paid,{},"root"))
+        self.assertFalse(manifest_audit_paid_retryable(paid,ledger,"other"))
+        self.assertEqual(manifest_audit_history({"r":paid},"p",ledger,"root"),{})
+        for change in ({"tools":1},{"usage_missing":1},{"phase":"request_in_flight"},{"batch_operations":[{}]},
+                       {"batch_response_diagnostics":[]},{"batch_implementation_output":12288},{"requests":3}):
+            self.assertFalse(manifest_audit_paid_retryable(dict(paid,**change),ledger,"root"))
+        self.assertFalse(manifest_audit_paid_retryable(paid,dict(ledger,**{ids[1]:dict(ledger[ids[1]],state="unknown")}),"root"))
+        with self.assertRaises(ProtocolError):validate_manifest_audit_target(dict(snap,commit="0"*40))
+        with TemporaryDirectory() as tmp:
+            store=Store(Vault());pid=create_manifest_audit_project(store,tmp)
+            p=store.read()["projects"][pid]
+            self.assertFalse(p.get("acceptance_fixture"))
+            self.assertEqual(pid,create_manifest_audit_project(store,tmp))
+            previous=dict(run,project=pid)
+            store.change(lambda s:s.setdefault("runs",{}).update(r=previous))
+            self.assertEqual(pid,create_manifest_audit_project(store,tmp))
+            self.assertEqual(store.read()["runs"]["r"],previous)
+            store.change(lambda s:s["runs"]["r"].update(requests=1))
+            with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp)
+            store.change(lambda s:s["runs"]["r"].update(requests=0))
+            (Path(p["root"])/"audit_candidate_manifest.py").write_text("existing")
+            with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp)
+    def test_manifest_audit_repair_uses_observed_failure_and_refuses_replay(self):
+        from app.ai_collaboration import (MANIFEST_AUDIT_TARGET,manifest_audit_repair_snapshot,
+            create_manifest_audit_project,find_manifest_audit_repair,validate_development_inputs,DevelopmentBatchTools,
+            batch_file_digest,observed_development_write,development_usage_evidence)
+        from app.foundation_projects import Workspace,LocalTools
+        from app.foundation_store import Store
+        from app.siwc_protocol import ProtocolError
+        from dev_foundation_test import Vault
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import hashlib
+        job={"id":"audit","task":"public maintenance","objective_path":"audit_candidate_manifest.py","before_sha256":None,
+             "read_files":[],"objective":{"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"}}
+        snap=dict(MANIFEST_AUDIT_TARGET,plan={"schema":"chappy-jobs-v2","id":"hub-manifest-audit-20261206","jobs":[job]})
+        path=job["objective_path"];source="print(1)";digest=hashlib.sha256(source.encode()).hexdigest()
+        ids=["%032x"%i for i in range(6)]
+        ledger={i:dict(provider=p,model=m,state="reported",usage=dict(input_tokens=2,output_tokens=3))
+                for i,p,m in zip(ids,("GPT","DeepSeek","DeepSeek","DeepSeek","GPT","GPT"),("g","d","d","d","g","g"))}
+        with TemporaryDirectory() as tmp:
+            # Match other native Workspace fixtures: Windows TEMP may use an
+            # 8.3 alias whereas Workspace.path compares resolved child paths.
+            tmp=Path(tmp).resolve()
+            store=Store(Vault());pid=create_manifest_audit_project(store,tmp)
+            root=store.read()["projects"][pid]["root"];ws=Workspace(root,store,pid)
+            (Path(root)/path).write_bytes(source.encode())
+            self.assertEqual(batch_file_digest(ws,path),digest)
+            records=[dict(job="audit",stage=i,participant=p,output=o) for i,p,o in zip(range(3),("GPT","DeepSeek","GPT"),("design","implementation","repair the self check"))]
+            ops=[dict(job="audit",stage=1,tool="local_write",path=path,sha256=digest),
+                 dict(job="audit",stage=1,tool="local_read",path=path),dict(job="audit",stage=2,tool="local_read",path=path)]
+            result=dict(id="audit",status="NOT_VERIFIED",objective_path=path,measured_sha256=digest,evidence=dict(kind="python_stdout",passed=False,sha256=digest,code_executed=True,exit_code=1,reason="exit",observed_write=True))
+            run=dict(id="r",provider="Batch",project=pid,batch_root=root,batch_snapshot=snap,batch_plan=snap["plan"],
+                 state="stopped",phase="checkpoint",batch_limited_auto=True,turns=3,requests=6,usage_missing=0,input_tokens=12,output_tokens=18,
+                 batch_records=records,batch_results=[result],batch_operations=ops,last_answer=records[-1]["output"],
+                 batch_models=["g","d"],development_request_ids=ids,batch_isolation_qualification=dict(qualified=True,backend="docker-linux"),
+                 batch_summary=dict(run_id="r",id=snap["plan"]["id"],state="stopped",results=[result],observed_operations=ops,completed=0,total=1,requests=6,usage_missing=0,limited_auto=True,report_status="NOT_REQUESTED"))
+            store.change(lambda s:s.setdefault("runs",{}).update(r=run))
+            self.assertEqual(observed_development_write(ws,job,ops),digest)
+            self.assertEqual(development_usage_evidence(run,ledger,jobs=1)["requests_matched"],6)
+            self.assertIsNotNone(manifest_audit_repair_snapshot({"r":run},ws,ledger))
+            repair=find_manifest_audit_repair(store,tmp,ledger)
+            self.assertIsNotNone(repair)
+            self.assertEqual(repair["local_repair"]["parent_run_id"],"r")
+            self.assertEqual(repair["local_repair"]["origin"],"LOCAL_DERIVED_REPAIR_NOT_GITHUB_PLAN")
+            new=repair["plan"]["jobs"][0]
+            self.assertEqual(new["before_sha256"],digest);self.assertIn("repair the self check",new["task"])
+            validate_development_inputs(ws,new)
+            self.assertEqual(create_manifest_audit_project(store,tmp,ledger,repair),pid)
+            self.assertEqual(store.read()["runs"]["r"],run)
+            self.assertIsNone(manifest_audit_repair_snapshot({"r":run},ws,{}))
+            self.assertIsNone(manifest_audit_repair_snapshot({"r":run,"later":{"project":pid}},ws,ledger))
+            events=[];local=LocalTools(ws,{"send_files":True,"write":True},registered=True)
+            tools=DevelopmentBatchTools(local,new,1,[],lambda:None,events,require_target_read=True)
+            def call(name,args):
+                return dict(type="function_call",name=name,namespace="local",status="completed",call_id=name,arguments=json.dumps(args))
+            with self.assertRaises(ProtocolError):tools.execute(call("local_write",dict(path=path,content="print(2)")),lambda *_:True)
+            tools.execute(call("local_read",dict(path=path)),lambda *_:True)
+            with self.assertRaises(ProtocolError):tools.execute(call("local_write",dict(path=path,content=source)),lambda *_:True)
+            tools.execute(call("local_write",dict(path=path,content="print(2)")),lambda *_:True)
+            self.assertEqual(ws.read(path),"print(2)")
+            from app.foundation_projects import validated_backup_bytes
+            self.assertTrue(any(validated_backup_bytes(b)==source.encode() for b in store.read()["file_backups"].values()))
+            self.assertIsNone(find_manifest_audit_repair(store,tmp,ledger))
+            with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp,ledger,repair)
+            from copy import deepcopy
+            from app.ai_collaboration import manifest_audit_execution_diagnostic
+            second=deepcopy(run);second["id"]="r2";second["batch_snapshot"]=repair;second["batch_plan"]=repair["plan"]
+            second["development_request_ids"]=["%032x"%i for i in range(6,12)]
+            ledger.update({new_id:dict(ledger[old_id]) for new_id,old_id in zip(second["development_request_ids"],ids)})
+            second["batch_records"][-1]["output"]="remaining inverted check";second["last_answer"]="remaining inverted check"
+            second_digest=batch_file_digest(ws,path)
+            second["batch_operations"]=[dict(job="audit",stage=0,tool="local_read",path=path)]+events+[dict(job="audit",stage=2,tool="local_read",path=path)]
+            second["batch_results"][0].update(measured_sha256=second_digest)
+            second["batch_results"][0]["evidence"]["sha256"]=second_digest
+            second["batch_summary"].update(run_id="r2",id=repair["plan"]["id"],results=second["batch_results"],observed_operations=second["batch_operations"],local_repair=repair["local_repair"])
+            second["batch_execution_diagnostic"]=manifest_audit_execution_diagnostic(dict(source_sha256=second_digest,reason="exit",exit_code=1,stdout="",stderr="failed check"),second_digest)
+            store.change(lambda s:s["runs"].update(r2=second))
+            next_repair=find_manifest_audit_repair(store,tmp,ledger)
+            self.assertIsNotNone(next_repair)
+            self.assertEqual(next_repair["plan"]["id"],"hub-manifest-audit-repair-02")
+            self.assertEqual(next_repair["local_repair"]["prior_requests"],12)
+            self.assertEqual(next_repair["local_repair"]["prior_artifact_sha256"],[digest,second_digest])
+            self.assertIn("failed check",next_repair["plan"]["jobs"][0]["task"])
+            self.assertNotIn("repair the self check",next_repair["plan"]["jobs"][0]["task"])
+            self.assertEqual(create_manifest_audit_project(store,tmp,ledger,next_repair),pid)
+            self.assertIsNone(manifest_audit_repair_snapshot({"r":run,"r2":dict(second,development_request_ids=ids)},ws,ledger))
+            same=deepcopy(second);same["batch_records"][-1]["output"]=run["last_answer"];same["last_answer"]=run["last_answer"]
+            self.assertIsNone(manifest_audit_repair_snapshot({"r":run,"r2":same},ws,ledger))
+            next_tools=DevelopmentBatchTools(local,next_repair["plan"]["jobs"][0],1,[],lambda:None,[],require_target_read=True,forbidden_digests=[digest,second_digest])
+            next_tools.execute(call("local_read",dict(path=path)),lambda *_:True)
+            with self.assertRaises(ProtocolError):next_tools.execute(call("local_write",dict(path=path,content=source)),lambda *_:True)
+            self.assertIsNone(manifest_audit_repair_snapshot(dict(r=run,r2=second,r3={"project":pid},r4={"project":pid}),ws,ledger))
+    def test_manifest_audit_independent_cli_oracle(self):
+        from app.ai_collaboration import (MANIFEST_AUDIT_CLI_FIXTURES,MANIFEST_AUDIT_CLI_CASES,
+            build_manifest_audit_cli_harness,manifest_audit_cli_receipt)
+        import hashlib
+        a,b=MANIFEST_AUDIT_CLI_FIXTURES
+        self.assertEqual((a["revision"],b["revision"],len(a["files"])),(42,43,21))
+        self.assertEqual(sorted(k for k in a["files"] if a["files"][k]!=b["files"][k]),["app/ai_collaboration.py","app/integrated_ui.py"])
+        source=build_manifest_audit_cli_harness(b"raise Exception('candidate must not run on host')")
+        compile(source,"<fixed-cli-harness>","exec")
+        meta=dict(artifact_sha256="a"*64,source_run_id="r")
+        rows=[]
+        for name in MANIFEST_AUDIT_CLI_CASES:
+            row=dict(case=name,exit_code=2,stdout="",stderr="new manifest invalid",output_bounded=True,input_unchanged=True)
+            if name=="missing_old":row["stderr"]="old manifest invalid"
+            if name=="self_check":row.update(exit_code=0,stdout="candidate rev41->42 changed=1 app/foundation_interfaces.py\n",stderr="")
+            if name=="held_out_42_43":row.update(exit_code=0,stdout="candidate rev42->43\ntotal=21 changed=2 unchanged=19\napp/ai_collaboration.py\napp/integrated_ui.py\n",stderr="")
+            if name=="no_changes":row.update(exit_code=0,stdout="candidate rev42->43\ntotal=21 changed=0 unchanged=21\n",stderr="")
+            rows.append(row)
+        result=dict(exit_code=0,reason="exit",source_sha256=hashlib.sha256(source.encode()).hexdigest(),stdout=json.dumps(rows))
+        self.assertEqual(manifest_audit_cli_receipt(result,source,meta)["state"],"PASS_CLI_CASES")
+        rows[1]["stdout"]=rows[1]["stdout"].replace("unchanged=19","unchanged=20")
+        result["stdout"]=json.dumps(rows)
+        self.assertEqual(manifest_audit_cli_receipt(result,source,meta)["cases_passed"],len(rows)-1)
+        rows[1]["input_unchanged"]=False
+        rows[2]["stderr"]="unexpected"
+        result["stdout"]=json.dumps(rows)
+        self.assertEqual(manifest_audit_cli_receipt(result,source,meta)["state"],"NOT_VERIFIED")
+        self.assertEqual(manifest_audit_cli_receipt(dict(result,source_sha256="b"*64),source,meta)["cases_passed"],0)
+    def test_general_project_evidence_reuses_ledger_and_requires_review(self):
+        from app.ai_collaboration import project_batch_evidence
+        import copy
+        digest="a"*64
+        job={"id":"edit","task":"bounded example","objective_path":"result.py","before_sha256":None,
+             "read_files":[],"objective":{"kind":"python_stdout","stdout":"10\\n"}}
+        plan={"schema":"chappy-jobs-v2","id":"project-example","jobs":[job]}
+        ids=["%032x"%i for i in range(3)]
+        providers=("GPT","DeepSeek","GPT")
+        ledger={rid:{"provider":p,"model":"g" if p=="GPT" else "d","state":"reported",
+                    "usage":{"input_tokens":2,"output_tokens":3}} for rid,p in zip(ids,providers)}
+        run={"provider":"Batch","state":"completed","batch_limited_auto":True,"batch_plan":plan,
+            "batch_snapshot":{"plan":plan},"batch_models":["g","d"],"turns":3,"requests":3,
+            "usage_missing":0,"input_tokens":6,"output_tokens":9,"development_request_ids":ids,
+            "batch_integrity":{"state":"MATCHED","jobs":1},
+            "batch_records":[{"job":"edit","stage":i,"participant":p} for i,p in enumerate(providers)],
+            "batch_results":[{"id":"edit","status":"PASS","objective_path":"result.py","measured_sha256":digest,
+              "evidence":{"kind":"python_stdout","passed":True,"observed_write":True,"sha256":digest,
+                          "code_executed":True,"exit_code":0,"reason":"exit"}}],
+            "batch_operations":[{"job":"edit","stage":1,"tool":"local_write","path":"result.py","sha256":digest},
+                                {"job":"edit","stage":2,"tool":"local_read","path":"result.py"}]}
+        self.assertEqual(project_batch_evidence(run,ledger)["state"],"LOCAL_PROJECT_EVIDENCE_MATCHED")
+        for mutate in (lambda r:r["batch_operations"].pop(),lambda r:r["batch_results"][0]["evidence"].update(code_executed=False),
+                       lambda r:r.update(development_request_ids=ids[:2]),lambda r:r.update(state="stopped"),
+                       lambda r:r["batch_records"][2].update(participant="DeepSeek")):
+            bad=copy.deepcopy(run);mutate(bad)
+            self.assertEqual(project_batch_evidence(bad,ledger)["state"],"NOT_VERIFIED")
+        self.assertEqual(project_batch_evidence(run,{})["state"],"NOT_VERIFIED")
+        self.assertNotIn("result.py",str(project_batch_evidence(run,ledger)))
+        from app.foundation_interfaces import local_acceptance_summary
+        run.update(project="p",batch_root="PRIVATE_ROOT")
+        run["project_batch_evidence"]=project_batch_evidence(run,ledger)
+        state={"runs":{"PRIVATE_RUN":run},"projects":{"p":{"root":"PRIVATE_ROOT"}}}
+        summary=local_acceptance_summary(state,ledger)
+        self.assertEqual(summary["routes"]["general_project"]["recorded"],1)
+        for private in ("PRIVATE_ROOT","PRIVATE_RUN","result.py","project-example"):
+            self.assertNotIn(private,str(summary))
+        state["projects"]["p"]["acceptance_fixture"]=True
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["general_project"]["not_verified"],1)
+        state["projects"]["p"].pop("acceptance_fixture")
+        self.assertEqual(local_acceptance_summary(state,{})["routes"]["general_project"]["not_verified"],1)
+        run["project_batch_evidence"]["jobs_reviewed"]=0
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["general_project"]["not_verified"],1)
+        run.pop("project_batch_evidence")
+        self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["general_project"]["recorded"],0)
     def test_external_progress_cannot_be_accepted_as_local_run(self):
         from app.foundation_interfaces import development_acceptance_overview
         state={"runs":{"x":{"provider":"GPT","development_acceptance":{"status":"PASS_LIMITED"}}},
@@ -1760,6 +2264,18 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
         self.assertEqual(development_acceptance_overview(state,{})["records"],[])
         state["runs"]["x"]["provider"]="Batch"
         self.assertEqual(development_acceptance_overview(state,{})["records"][0]["state"],"NOT_VERIFIED")
+
+    def test_summary_does_not_export_private_values_or_promote_external_records(self):
+        from app.foundation_interfaces import local_acceptance_summary
+        state={"runs":{"private-id":{"provider":"Batch","development_acceptance":{"status":"PASS_LIMITED","secret":"PRIVATE_SECRET"}}},
+               "projects":{"private-project":{"root":"PRIVATE_PATH"}},
+               "external":{"docker_acceptance":{"status":"PASS_LIMITED"}}}
+        summary=local_acceptance_summary(state,{})
+        self.assertEqual(summary["routes"]["fixed_development"]["not_verified"],1)
+        self.assertEqual(summary["routes"]["windows_docker"]["state"],"NOT_VERIFIED")
+        self.assertEqual(summary["current_installation_acceptance"],"NOT_VERIFIED")
+        for value in ("PRIVATE_SECRET","PRIVATE_PATH","private-id","private-project"):
+            self.assertNotIn(value,str(summary))
 
 
 class DockerAcceptanceFixtureTests(unittest.TestCase):
@@ -1789,5 +2305,183 @@ class DockerAcceptanceFixtureTests(unittest.TestCase):
             result={"state":"completed","results":[{"status":"PASS","measured_sha256":digest,"evidence":{"sha256":digest,
                 "code_executed":True,"observed_write":True,"passed":True,"exit_code":0,"reason":"exit"}}]}
             self.assertEqual(docker_acceptance_receipt(snap,result,runtime,ws,events)["status"],"PASS_LIMITED")
+            from app.foundation_interfaces import local_acceptance_summary
+            ids=["%032x"%i for i in range(3)]
+            ledger={rid:{"provider":p,"model":"g" if p=="GPT" else "d","state":"reported",
+                "usage":{"input_tokens":2,"output_tokens":3}} for rid,p in zip(ids,("GPT","DeepSeek","GPT"))}
+            runtime.update(provider="Batch",state="completed",project="p",batch_root=str(root),
+                batch_snapshot=snap,batch_isolation_host_os="nt",development_request_ids=ids,
+                batch_models=["g","d"],requests=3,input_tokens=6,output_tokens=9)
+            runtime["docker_acceptance"]=docker_acceptance_receipt(snap,result,runtime,ws,events)
+            state={"runs":{"r":runtime},"projects":{"p":{"root":str(root),"acceptance_fixture":True}}}
+            report=local_acceptance_summary(state,ledger)
+            self.assertEqual(report["routes"]["windows_docker"]["recorded"],1)
+            self.assertEqual(report["current_installation_acceptance"],"NOT_VERIFIED")
+            runtime["docker_acceptance"]["host_os"]="posix"
+            self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["windows_docker"]["recorded"],0)
+            runtime["docker_acceptance"]["host_os"]="nt"
+            ledger[ids[0]]["state"]="unknown"
+            self.assertEqual(local_acceptance_summary(state,ledger)["routes"]["windows_docker"]["recorded"],0)
             result["results"][0]["evidence"]["code_executed"]=False
             self.assertEqual(docker_acceptance_receipt(snap,result,runtime,ws,events)["status"],"NOT_VERIFIED")
+
+
+class SandboxApprovalGuiTests(unittest.TestCase):
+    def test_windows_sandbox_approval_freshness(self):
+        import os,sys,tempfile,subprocess
+        from pathlib import Path
+        if sys.platform!="win32" or os.environ.get("CHAPPY_H06_WINDOWS")!="1":
+            self.skipTest("dedicated Windows GUI acceptance")
+        root=Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve()
+            env=dict(os.environ,LOCALAPPDATA=str(base/"private-appdata"))
+            script=r"""
+import sys,os,time
+from pathlib import Path
+root=Path(sys.argv[1]);base=Path(sys.argv[2]);sys.path.insert(0,str(root))
+assert Path(os.environ["LOCALAPPDATA"]).is_relative_to(base)
+def audit(event,args):
+    if event=="socket.connect":
+        address=args[1]
+        if isinstance(address,tuple) and address[0] in ("127.0.0.1","::1"):return
+        raise AssertionError("unexpected socket destination")
+    if event in ("socket.getaddrinfo","subprocess.Popen","os.startfile"):
+        raise AssertionError("unexpected transport or process")
+sys.addaudithook(audit)
+import tkinter as tk
+from tkinter import ttk
+from unittest.mock import patch
+from dev_siwc_live_probe import WindowsVault
+from hub_integrated import factory
+from app.foundation_python import IsolationSession,IsolatedPython
+v=WindowsVault();original=WindowsVault();original.path=v.path.parent/"conversations.dpapi"
+original.save({"host_id":"fixture","session":None})
+exe=base/"docker.exe";exe.touch()
+image="sha256:"+"a"*64
+ui=tk.Tk();ui.withdraw();errors=[]
+ui.report_callback_exception=lambda *a:errors.append(a[0].__name__)
+with patch("tkinter.messagebox.showerror",side_effect=AssertionError("unexpected GUI error")):
+    app=factory(ui,v,original);ui.update()
+    app.store.change(lambda s:s.update(sandbox_settings={"docker":str(exe),"image":image}))
+    app.catalog=[{"slug":"fixture-gpt","display_name":"Fixture GPT"}]
+    app.model.configure(values=("Fixture GPT",));app.model.current(0)
+    app.sandbox_dialog();ui.update()
+    d=next(w for w in ui.winfo_children() if isinstance(w,tk.Toplevel) and w.title()=="隔離Python・自動デバッグ候補")
+    def walk(w):
+        for c in w.winfo_children():
+            yield c
+            yield from walk(c)
+    def button(label):return next(w for w in walk(d) if isinstance(w,ttk.Button) and w.cget("text")==label)
+    verify=button("固定隔離検証");run=button("承認して隔離実行");debug=button("固定修正受入");stop=button("停止")
+    entries=[w for w in walk(d) if isinstance(w,ttk.Entry) and not isinstance(w,ttk.Combobox)]
+    imageentry=next(w for w in entries if w.get()==image)
+    source=next(w for w in walk(d) if isinstance(w,tk.Text) and w.get("1.0","end-1c")=="print(sum([1,2,3]))")
+    def stopped(*a):
+        stop.invoke();return True
+    with patch.object(IsolationSession,"qualify",side_effect=AssertionError("cancelled qualification ran")):
+        with patch.object(app,"approve_dialog",side_effect=stopped):verify.invoke()
+    assert "sandbox_last_qualification" not in app.store.read()
+    # Qualify only the trusted fixture adapter; never run actual Docker here.
+    def qualify(self,runner,**kw):
+        assert not kw["stopped"]()
+        self._qualified=self.identity(runner)
+        return {"qualified":True,"backend":"docker-linux","image":runner.image,"checks":[]}
+    with patch.object(IsolationSession,"qualify",qualify),patch.object(app,"approve_dialog",return_value=True):
+        verify.invoke()
+        deadline=time.monotonic()+4
+        while run.instate(("disabled",)) and time.monotonic()<deadline:
+            ui.update();time.sleep(.02)
+    assert not run.instate(("disabled",))
+    with patch.object(IsolationSession,"execute",side_effect=AssertionError("cancelled code ran")):
+        with patch.object(app,"approve_dialog",side_effect=stopped):run.invoke()
+    assert "sandbox_last_result" not in app.store.read()
+    def changed(*a):
+        source.insert("end","\n# changed");return True
+    with patch.object(app,"approve_dialog",side_effect=changed),patch("tkinter.messagebox.showerror") as error:
+        run.invoke();assert error.call_count==1
+    assert "sandbox_last_result" not in app.store.read()
+    with patch.object(app,"approve_dialog",side_effect=stopped):debug.invoke()
+    assert not app.store.read().get("runs") and not app.scheduler.jobs
+    def change_model(*a):
+        app.catalog=[{"slug":"other","display_name":"Other"}];return True
+    with patch.object(app,"approve_dialog",side_effect=change_model),patch("tkinter.messagebox.showerror") as error:
+        debug.invoke();assert error.call_count==1
+    assert not app.store.read().get("runs") and not app.scheduler.jobs
+    print("H06_SANDBOX_MODAL_RECHECK PASS qualification stop source model no runtime or Docker dispatch",flush=True)
+    # Reuse the real qualification, scheduler, fixed approval, debug loop,
+    # provider adapter and ledger. Only Docker and provider I/O are fixtures.
+    import hashlib,json
+    from app.foundation_python import (ISOLATION_PROBE,DEBUG_ACCEPTANCE_SOURCE,
+        DEBUG_ACCEPTANCE_EXPECTED,DEBUG_ACCEPTANCE_TASK,debug_acceptance_receipt,build_debug_prompt)
+    app.catalog=[{"slug":"fixture-gpt","display_name":"Fixture GPT"}]
+    repaired="print(sum([2,3,5]))"
+    sources=[];requests=[];approvals=[]
+    def docker_run(self,code,*,approve,stopped,timeout=20):
+        assert self.image==image and not stopped()
+        digest=hashlib.sha256(code.encode()).hexdigest()
+        assert approve("ISOLATED PYTHON",{"source":code,"sha256":digest,"image":image,
+            "timeout":timeout,"network":"none","host_mounts":False})
+        sources.append(code)
+        result=dict(backend="docker-linux",source_sha256=digest,image=image,exit_code=0,
+            reason="exit",seconds=.01,stdout="",stderr="")
+        if code==ISOLATION_PROBE:result["stdout"]="CHAPPY_ISOLATION_OK\n"
+        elif code=="raise ValueError('CHAPPY_FIXTURE')":
+            result.update(exit_code=1,stderr="ValueError: CHAPPY_FIXTURE\n")
+        elif code=="while True: pass":
+            assert timeout==2
+            result.update(exit_code=137,reason="timeout")
+        elif code==DEBUG_ACCEPTANCE_SOURCE:result.update(exit_code=1,stderr="NameError: missing_value\n")
+        elif code==repaired:result["stdout"]="10\n"
+        else:raise AssertionError("unapproved fixture code")
+        return result
+    def infer(session,request,**kw):
+        requests.append(request)
+        assert request["model"]=="fixture-gpt"
+        saved=next(iter(app.store.read()["runs"].values()))
+        expected=build_debug_prompt(DEBUG_ACCEPTANCE_TASK,DEBUG_ACCEPTANCE_EXPECTED,
+            DEBUG_ACCEPTANCE_SOURCE,saved["debug_records"][0])
+        assert request["input"][-1]["content"]==expected
+        return {"status":"completed","output":[{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":json.dumps({"source":repaired})}]}],
+            "usage":{"input_tokens":12,"output_tokens":7}}
+    def approved(title,detail):
+        approvals.append(title);return True
+    with patch.object(IsolatedPython,"run",docker_run), \
+            patch("app.gpt_collaboration_provider.ensure_session",return_value=object()), \
+            patch("app.gpt_collaboration_provider.infer_once",side_effect=infer), \
+            patch.object(app,"approve_dialog",side_effect=approved):
+        verify.invoke()
+        deadline=time.monotonic()+5
+        while debug.instate(("disabled",)) and time.monotonic()<deadline:
+            ui.update();time.sleep(.02)
+        assert not debug.instate(("disabled",))
+        debug.invoke()
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            ui.update()
+            saved=app.store.read().get("runs",{})
+            if saved and next(iter(saved.values())).get("debug_acceptance") and not app.scheduler.jobs and not debug.instate(("disabled",)):break
+            time.sleep(.02)
+        else:raise AssertionError("fixed debug did not finish")
+    assert approvals==["固定隔離検証","固定人工試験・一括承認"],approvals
+    assert sources==[ISOLATION_PROBE,"raise ValueError('CHAPPY_FIXTURE')","while True: pass",DEBUG_ACCEPTANCE_SOURCE,repaired],sources
+    assert len(requests)==1
+    row=next(iter(app.store.read()["runs"].values()))
+    assert row["state"]=="completed" and row["requests"]==1 and row["tools"]==2 and row["turns"]==2
+    assert row["input_tokens"]==12 and row["output_tokens"]==7 and row["usage_missing"]==0
+    assert row["debug_acceptance"]["status"]=="PASS_LIMITED",row["debug_acceptance"]
+    with app.ledger_lock:_,ledger_rows=app.ledger._rows()
+    assert debug_acceptance_receipt(row,ledger_rows)==row["debug_acceptance"]
+    # This receipt is strictly disposable fixture evidence, not real Docker or AI.
+    print("H06_FIXED_DEBUG_GUI_FIXTURE PASS three qualification probes two executions one simulated request ledger matched",flush=True)
+    d.tk.call(d.protocol("WM_DELETE_WINDOW"))
+    ui.tk.call(ui.protocol("WM_DELETE_WINDOW"))
+assert not errors,errors
+"""
+            result=subprocess.run([sys.executable,"-I","-c",script,str(root),str(base)],cwd=root,env=env,
+                capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn("H06_SANDBOX_MODAL_RECHECK PASS",result.stdout)
+            self.assertIn("H06_FIXED_DEBUG_GUI_FIXTURE PASS",result.stdout)
+            print(result.stdout.strip())

@@ -45,6 +45,17 @@ def request_body(history,prompt,model,effort="none",max_output=512,stream=True):
     return {"model":model,"input":items,"reasoning":{"effort":effort},"max_output_tokens":max_output,
             "store":False,"stream":stream}
 
+def response_diagnostic(response,requested_output):
+    """Allowlisted terminal metadata only; no text, IDs, arguments or raw error."""
+    status=response.get("status") if isinstance(response,dict) else None
+    details=response.get("incomplete_details") if isinstance(response,dict) else None
+    reason=details.get("reason") if isinstance(details,dict) else None
+    usage=usage_summary(response) if isinstance(response,dict) else None
+    return {"status":status if status in ("completed","incomplete","failed","cancelled","queued","in_progress") else "UNKNOWN",
+            "incomplete_reason":reason if reason in ("max_output_tokens","content_filter") else "UNKNOWN" if status=="incomplete" else None,
+            "requested_output_tokens":requested_output if type(requested_output) is int and 1<=requested_output<=16384 else None,
+            "reported_output_tokens":usage["output_tokens"] if usage else None}
+
 def answer_text(response):
     if response.get("status")!="completed" or not isinstance(response.get("output"),list):
         raise DeepSeekError("応答が完了していません")
@@ -277,7 +288,7 @@ async def tool_turn(history,prompt,model,local_tools,send,approve,*,readers=(),
 def local_turn(history,prompt,model,local_tools,send,approve,**kwargs):
     return asyncio.run(tool_turn(history,prompt,model,local_tools,send,approve,**kwargs))
 
-async def github_turn(history,prompt,model,local_tools,send,approve,github,write_base,**kwargs):
+async def github_turn(history,prompt,model,local_tools,send,approve,github,write_base,*,write_store=None,**kwargs):
     from contextlib import AsyncExitStack
     from app.github_mcp_bridge import open_read_bridge
     from app.github_repository_tools import open_repository_tools
@@ -288,7 +299,7 @@ async def github_turn(history,prompt,model,local_tools,send,approve,github,write
                  await stack.enter_async_context(open_repository_tools(exe,owner,repo,token))]
         if write_base is not None:
             readers.append(await stack.enter_async_context(open_project_write_tools(
-                exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token)))
+                exe,owner,repo,ref.removeprefix("refs/heads/"),write_base,token,store=write_store)))
         return await tool_turn(history,prompt,model,local_tools,send,approve,readers=readers,**kwargs)
 
 def estimate_usd(model,usage):

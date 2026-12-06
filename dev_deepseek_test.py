@@ -2095,7 +2095,8 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp)
     def test_manifest_audit_repair_uses_observed_failure_and_refuses_replay(self):
         from app.ai_collaboration import (MANIFEST_AUDIT_TARGET,manifest_audit_repair_snapshot,
-            create_manifest_audit_project,find_manifest_audit_repair,validate_development_inputs,DevelopmentBatchTools)
+            create_manifest_audit_project,find_manifest_audit_repair,validate_development_inputs,DevelopmentBatchTools,
+            batch_file_digest,observed_development_write,development_usage_evidence)
         from app.foundation_projects import Workspace,LocalTools
         from app.foundation_store import Store
         from app.siwc_protocol import ProtocolError
@@ -2107,21 +2108,30 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
              "read_files":[],"objective":{"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"}}
         snap=dict(MANIFEST_AUDIT_TARGET,plan={"schema":"chappy-jobs-v2","id":"hub-manifest-audit-20261206","jobs":[job]})
         path=job["objective_path"];source="print(1)";digest=hashlib.sha256(source.encode()).hexdigest()
-        ids=["%032x"%i for i in range(3)]
-        ledger={i:dict(provider=p,model=m,state="reported",usage=dict(input_tokens=2,output_tokens=3)) for i,p,m in zip(ids,("GPT","DeepSeek","GPT"),("g","d","g"))}
+        ids=["%032x"%i for i in range(6)]
+        ledger={i:dict(provider=p,model=m,state="reported",usage=dict(input_tokens=2,output_tokens=3))
+                for i,p,m in zip(ids,("GPT","DeepSeek","DeepSeek","DeepSeek","GPT","GPT"),("g","d","d","d","g","g"))}
         with TemporaryDirectory() as tmp:
+            # Match other native Workspace fixtures: Windows TEMP may use an
+            # 8.3 alias whereas Workspace.path compares resolved child paths.
+            tmp=Path(tmp).resolve()
             store=Store(Vault());pid=create_manifest_audit_project(store,tmp)
             root=store.read()["projects"][pid]["root"];ws=Workspace(root,store,pid)
             (Path(root)/path).write_bytes(source.encode())
+            self.assertEqual(batch_file_digest(ws,path),digest)
             records=[dict(job="audit",stage=i,participant=p,output=o) for i,p,o in zip(range(3),("GPT","DeepSeek","GPT"),("design","implementation","repair the self check"))]
-            ops=[dict(job="audit",stage=1,tool="local_write",path=path,sha256=digest),dict(job="audit",stage=2,tool="local_read",path=path)]
+            ops=[dict(job="audit",stage=1,tool="local_write",path=path,sha256=digest),
+                 dict(job="audit",stage=1,tool="local_read",path=path),dict(job="audit",stage=2,tool="local_read",path=path)]
             result=dict(id="audit",status="NOT_VERIFIED",objective_path=path,measured_sha256=digest,evidence=dict(kind="python_stdout",passed=False,sha256=digest,code_executed=True,exit_code=1,reason="exit",observed_write=True))
             run=dict(id="r",provider="Batch",project=pid,batch_root=root,batch_snapshot=snap,batch_plan=snap["plan"],
-                 state="stopped",phase="checkpoint",batch_limited_auto=True,turns=3,requests=3,usage_missing=0,input_tokens=6,output_tokens=9,
+                 state="stopped",phase="checkpoint",batch_limited_auto=True,turns=3,requests=6,usage_missing=0,input_tokens=12,output_tokens=18,
                  batch_records=records,batch_results=[result],batch_operations=ops,last_answer=records[-1]["output"],
                  batch_models=["g","d"],development_request_ids=ids,batch_isolation_qualification=dict(qualified=True,backend="docker-linux"),
-                 batch_summary=dict(run_id="r",id=snap["plan"]["id"],state="stopped",results=[result],observed_operations=ops,completed=0,total=1,requests=3,usage_missing=0,limited_auto=True,report_status="NOT_REQUESTED"))
+                 batch_summary=dict(run_id="r",id=snap["plan"]["id"],state="stopped",results=[result],observed_operations=ops,completed=0,total=1,requests=6,usage_missing=0,limited_auto=True,report_status="NOT_REQUESTED"))
             store.change(lambda s:s.setdefault("runs",{}).update(r=run))
+            self.assertEqual(observed_development_write(ws,job,ops),digest)
+            self.assertEqual(development_usage_evidence(run,ledger,jobs=1)["requests_matched"],6)
+            self.assertIsNotNone(manifest_audit_repair_snapshot({"r":run},ws,ledger))
             repair=find_manifest_audit_repair(store,tmp,ledger)
             self.assertIsNotNone(repair)
             self.assertEqual(repair["local_repair"]["parent_run_id"],"r")

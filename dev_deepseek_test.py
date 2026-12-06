@@ -2093,6 +2093,69 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             store.change(lambda s:s["runs"]["r"].update(requests=0))
             (Path(p["root"])/"audit_candidate_manifest.py").write_text("existing")
             with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp)
+    def test_manifest_audit_repair_uses_observed_failure_and_refuses_replay(self):
+        from app.ai_collaboration import (MANIFEST_AUDIT_TARGET,manifest_audit_repair_snapshot,
+            create_manifest_audit_project,find_manifest_audit_repair,validate_development_inputs,DevelopmentBatchTools,
+            batch_file_digest,observed_development_write,development_usage_evidence)
+        from app.foundation_projects import Workspace,LocalTools
+        from app.foundation_store import Store
+        from app.siwc_protocol import ProtocolError
+        from dev_foundation_test import Vault
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import hashlib
+        job={"id":"audit","task":"public maintenance","objective_path":"audit_candidate_manifest.py","before_sha256":None,
+             "read_files":[],"objective":{"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"}}
+        snap=dict(MANIFEST_AUDIT_TARGET,plan={"schema":"chappy-jobs-v2","id":"hub-manifest-audit-20261206","jobs":[job]})
+        path=job["objective_path"];source="print(1)";digest=hashlib.sha256(source.encode()).hexdigest()
+        ids=["%032x"%i for i in range(6)]
+        ledger={i:dict(provider=p,model=m,state="reported",usage=dict(input_tokens=2,output_tokens=3))
+                for i,p,m in zip(ids,("GPT","DeepSeek","DeepSeek","DeepSeek","GPT","GPT"),("g","d","d","d","g","g"))}
+        with TemporaryDirectory() as tmp:
+            # Match other native Workspace fixtures: Windows TEMP may use an
+            # 8.3 alias whereas Workspace.path compares resolved child paths.
+            tmp=Path(tmp).resolve()
+            store=Store(Vault());pid=create_manifest_audit_project(store,tmp)
+            root=store.read()["projects"][pid]["root"];ws=Workspace(root,store,pid)
+            (Path(root)/path).write_bytes(source.encode())
+            self.assertEqual(batch_file_digest(ws,path),digest)
+            records=[dict(job="audit",stage=i,participant=p,output=o) for i,p,o in zip(range(3),("GPT","DeepSeek","GPT"),("design","implementation","repair the self check"))]
+            ops=[dict(job="audit",stage=1,tool="local_write",path=path,sha256=digest),
+                 dict(job="audit",stage=1,tool="local_read",path=path),dict(job="audit",stage=2,tool="local_read",path=path)]
+            result=dict(id="audit",status="NOT_VERIFIED",objective_path=path,measured_sha256=digest,evidence=dict(kind="python_stdout",passed=False,sha256=digest,code_executed=True,exit_code=1,reason="exit",observed_write=True))
+            run=dict(id="r",provider="Batch",project=pid,batch_root=root,batch_snapshot=snap,batch_plan=snap["plan"],
+                 state="stopped",phase="checkpoint",batch_limited_auto=True,turns=3,requests=6,usage_missing=0,input_tokens=12,output_tokens=18,
+                 batch_records=records,batch_results=[result],batch_operations=ops,last_answer=records[-1]["output"],
+                 batch_models=["g","d"],development_request_ids=ids,batch_isolation_qualification=dict(qualified=True,backend="docker-linux"),
+                 batch_summary=dict(run_id="r",id=snap["plan"]["id"],state="stopped",results=[result],observed_operations=ops,completed=0,total=1,requests=6,usage_missing=0,limited_auto=True,report_status="NOT_REQUESTED"))
+            store.change(lambda s:s.setdefault("runs",{}).update(r=run))
+            self.assertEqual(observed_development_write(ws,job,ops),digest)
+            self.assertEqual(development_usage_evidence(run,ledger,jobs=1)["requests_matched"],6)
+            self.assertIsNotNone(manifest_audit_repair_snapshot({"r":run},ws,ledger))
+            repair=find_manifest_audit_repair(store,tmp,ledger)
+            self.assertIsNotNone(repair)
+            self.assertEqual(repair["local_repair"]["parent_run_id"],"r")
+            self.assertEqual(repair["local_repair"]["origin"],"LOCAL_DERIVED_REPAIR_NOT_GITHUB_PLAN")
+            new=repair["plan"]["jobs"][0]
+            self.assertEqual(new["before_sha256"],digest);self.assertIn("repair the self check",new["task"])
+            validate_development_inputs(ws,new)
+            self.assertEqual(create_manifest_audit_project(store,tmp,ledger,repair),pid)
+            self.assertEqual(store.read()["runs"]["r"],run)
+            self.assertIsNone(manifest_audit_repair_snapshot({"r":run},ws,{}))
+            self.assertIsNone(manifest_audit_repair_snapshot({"r":run,"later":{"project":pid}},ws,ledger))
+            events=[];local=LocalTools(ws,{"send_files":True,"write":True},registered=True)
+            tools=DevelopmentBatchTools(local,new,1,[],lambda:None,events,require_target_read=True)
+            def call(name,args):
+                return dict(type="function_call",name=name,namespace="local",status="completed",call_id=name,arguments=json.dumps(args))
+            with self.assertRaises(ProtocolError):tools.execute(call("local_write",dict(path=path,content="print(2)")),lambda *_:True)
+            tools.execute(call("local_read",dict(path=path)),lambda *_:True)
+            with self.assertRaises(ProtocolError):tools.execute(call("local_write",dict(path=path,content=source)),lambda *_:True)
+            tools.execute(call("local_write",dict(path=path,content="print(2)")),lambda *_:True)
+            self.assertEqual(ws.read(path),"print(2)")
+            from app.foundation_projects import validated_backup_bytes
+            self.assertTrue(any(validated_backup_bytes(b)==source.encode() for b in store.read()["file_backups"].values()))
+            self.assertIsNone(find_manifest_audit_repair(store,tmp,ledger))
+            with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp,ledger,repair)
     def test_general_project_evidence_reuses_ledger_and_requires_review(self):
         from app.ai_collaboration import project_batch_evidence
         import copy

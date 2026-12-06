@@ -1375,7 +1375,7 @@ class IntegratedApp(FoundationApp):
         else:self.batch_dialog(acceptance=pid,docker_test=docker_test)
 
     def prepare_manifest_audit(self):
-        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,create_manifest_audit_project
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,create_manifest_audit_project,find_manifest_audit_repair
         from app.foundation_python import IsolatedPython
         def current():
             if not self.update_idle() or getattr(self,"acceptance_preparing",False):raise ProtocolError("全タスク終了後に準備してください")
@@ -1387,22 +1387,25 @@ class IntegratedApp(FoundationApp):
             IsolatedPython(docker,image)
             return (self.token,self.deepseek_key,self.acceptance_models(),tuple((m["slug"],m["display_name"]) for m in self.catalog),docker,image)
         initial=current();parent=str(self.store.vault.path.parent)
+        with self.ledger_lock:ledger_rows=self.usagevault.load().get("requests",{})
+        repair_snapshot=find_manifest_audit_repair(self.store,parent,ledger_rows)
         self.acceptance_preparing=True
         try:
-            approved=self.approve_dialog("公開保守作業の準備",{"target":MANIFEST_AUDIT_TARGET,"parent":parent,
-                "models":list(initial[2]),"note":"公開済み配信情報だけを扱う専用空フォルダを登録（送信・書込許可はこのフォルダのみ）。固定指示を取得。AI送信・Docker実行は次の有限承認まで行いません。外部報告なし。"})
+            approved=self.approve_dialog("公開保守作業の修正準備" if repair_snapshot else "公開保守作業の準備",{"target":MANIFEST_AUDIT_TARGET,"parent":parent,
+                "repair":repair_snapshot["local_repair"] if repair_snapshot else None,"models":list(initial[2]),"note":"保存済み失敗成果とレビューを引継ぐローカル修正1回。既存のバックアップを使い、対象ファイル以外は変更しません。AI送信・Docker実行には次の有限承認が必要。外部報告なし。" if repair_snapshot else "公開済み配信情報だけを扱う専用空フォルダを登録（送信・書込許可はこのフォルダのみ）。固定指示を取得。AI送信・Docker実行は次の有限承認まで行いません。外部報告なし。"})
         finally:self.acceptance_preparing=False
         if not approved:return
         if current()!=initial:raise ProtocolError("準備中に設定が変更されました")
         with self.ledger_lock:ledger_rows=self.usagevault.load().get("requests",{})
-        pid=create_manifest_audit_project(self.store,parent,ledger_rows)
-        self.batch_dialog(automatic=True,prepared_project=pid)
+        pid=create_manifest_audit_project(self.store,parent,ledger_rows,repair_snapshot)
+        self.batch_dialog(automatic=True,prepared_project=pid,repair_snapshot=repair_snapshot)
 
-    def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False,prepared_project=None):
+    def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False,prepared_project=None,repair_snapshot=None):
         from pathlib import Path
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan,fetch_docker_acceptance_plan
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance
-        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target,manifest_audit_history,MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target,manifest_audit_history,MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT,manifest_audit_repair_snapshot,batch_plan_identity
+        if repair_snapshot is not None and not prepared_project:raise ProtocolError("修正対象が不正です")
         if prepared_project and (acceptance or docker_test or not automatic):raise ProtocolError("専用保守作業の設定が不正です")
         if automatic and not (acceptance or prepared_project):raise ProtocolError("自動準備は固定受入・指定公開保守作業のみです")
         if docker_test and not acceptance:raise ProtocolError("専用人工フォルダが必要です")
@@ -1722,7 +1725,12 @@ class IntegratedApp(FoundationApp):
             def work():
                 try:
                     snap=fetch_docker_acceptance_plan(token) if docker_test else fetch_development_acceptance_plan(token) if acceptance else fetch_batch_plan(token,owner,repo,branch,name)
-                    if prepared_project:validate_manifest_audit_target(snap)
+                    if prepared_project:
+                        validate_manifest_audit_target(snap)
+                        if repair_snapshot is not None:
+                            if batch_plan_identity(snap["plan"])!=repair_snapshot["local_repair"]["source_plan_sha256"]:
+                                raise ProtocolError("修正元の固定指示が変化しました")
+                            snap=repair_snapshot
                     messages.append(("plan",(snap,pid,name)))
                 except Exception as e:messages.append(("error",str(e) if isinstance(e,ProtocolError) else "指示書取得エラー"))
             threading.Thread(target=work,daemon=True).start()
@@ -1738,7 +1746,8 @@ class IntegratedApp(FoundationApp):
                 (validate_docker_acceptance if docker_test else validate_development_acceptance)(snap)
                 if pid!=acceptance or not scoped.get() or publish.get():raise ProtocolError("受入試験の範囲変更")
             if prepared_project:
-                validate_manifest_audit_target(snap)
+                if repair_snapshot is None:validate_manifest_audit_target(snap)
+                elif snap!=repair_snapshot:raise ProtocolError("ローカル修正指示が変更されました")
                 if pid!=prepared_project or not scoped.get() or publish.get() or resume_data:raise ProtocolError("公開保守作業の範囲変更")
             if not connection_current() or loaded_project[0]!=pid:
                 raise ProtocolError("取得時と対象が異なります。指示書を取り直してください")
@@ -1756,9 +1765,13 @@ class IntegratedApp(FoundationApp):
             gm_id=opening_catalog[gm.current()][0];dm_id=dm.get();catalog=list(self.catalog)
             def admission_history(runs):
                 if prepared_project:
+                    with self.ledger_lock:ledger_rows=self.usagevault.load().get("requests",{})
+                    if repair_snapshot is not None:
+                        if manifest_audit_repair_snapshot(runs,workspace,ledger_rows)!=repair_snapshot:
+                            raise ProtocolError("修正元の成果・履歴・利用量が変更されました")
+                        return runs
                     if any(Path(project["root"]).iterdir()):
                         raise ProtocolError("専用フォルダに既存成果があります。再実行しません")
-                    with self.ledger_lock:ledger_rows=self.usagevault.load().get("requests",{})
                     remaining=manifest_audit_history(runs,pid,ledger_rows,project["root"])
                     if any(r.get("project")==pid for r in remaining.values()):
                         raise ProtocolError("専用プロジェクトの既存実行記録を確認してください")
@@ -1939,7 +1952,7 @@ class IntegratedApp(FoundationApp):
                     local=LocalTools(workspace,{"send_files":True,"write":runtime.data["batch_stage"]==1},registered=True)
                     if v2:
                         job=next(j for j in plan["jobs"] if j["id"]==runtime.data["batch_job"])
-                        local=DevelopmentBatchTools(local,job,runtime.data["batch_stage"],runtime.data.get("batch_results",[]),check_scope,scoped_events)
+                        local=DevelopmentBatchTools(local,job,runtime.data["batch_stage"],runtime.data.get("batch_results",[]),check_scope,scoped_events,require_target_read=repair_snapshot is not None)
                         if not local.names:local=None
                     elif limited:
                         local=ScopedBatchTools(local,plan,runtime.data["batch_job"],runtime.data["batch_stage"],check_scope,scoped_events)
@@ -2023,6 +2036,7 @@ class IntegratedApp(FoundationApp):
                 messages.append(("counts",(runtime.data["turns"],budget.turns,runtime.data["requests"])))
                 result["limited_auto"]=limited;result["observed_operations"]=list(scoped_events)
                 if prepared_project:result["deepseek_response_diagnostics"]=list(runtime.data["batch_response_diagnostics"])
+                if repair_snapshot is not None:result["local_repair"]=repair_snapshot["local_repair"]
                 result["report_status"]="NOT_REQUESTED"
                 if report_config:
                     if control.stop.is_set():result["report_status"]="STOPPED"

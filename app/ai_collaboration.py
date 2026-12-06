@@ -673,6 +673,33 @@ def validate_manifest_audit_target(snapshot):
         raise ProtocolError("公開保守指示の範囲が異なります")
     return plan
 
+def manifest_audit_retryable(run):
+    """Narrow migration for a recorded Rev43 info failure before any AI or container creation."""
+    from app.siwc_protocol import ProtocolError
+    if not isinstance(run,dict):return False
+    try:
+        validate_manifest_audit_target(run["batch_snapshot"])
+    except (ProtocolError,ValueError,KeyError,TypeError):return False
+    summary=run.get("batch_summary")
+    return (isinstance(summary,dict) and run.get("provider")=="Batch" and
+            run.get("state")=="needs_review" and run.get("phase")=="checkpoint" and
+            run.get("batch_limited_auto") is True and
+            all(type(run.get(k)) is int and run[k]==0 for k in
+                ("turns","requests","tools","input_tokens","output_tokens","usage_missing")) and
+            not any(run.get(k) for k in ("batch_plan","batch_records","batch_results","batch_operations",
+                "development_request_ids","batch_isolation_qualification","batch_isolation_host","last_answer")) and
+            summary.get("run_id")==run.get("id") and summary.get("id")=="hub-manifest-audit-20261206" and
+            summary.get("state")=="needs_review" and summary.get("error")=="Docker制御コマンドが失敗しました: info" and
+            summary.get("completed")==0 and summary.get("total")==1 and summary.get("requests")==0 and
+            summary.get("usage_missing")==0 and summary.get("limited_auto") is True and
+            summary.get("results")==[] and summary.get("observed_operations")==[] and
+            summary.get("report_status")=="NOT_REQUESTED")
+
+def manifest_audit_history(runs,project_id):
+    """Retain all records; only the narrowly verified legacy failure is ignored for fresh admission."""
+    return {rid:r for rid,r in runs.items()
+            if not (r.get("project")==project_id and rid==r.get("id") and manifest_audit_retryable(r))}
+
 def create_manifest_audit_project(store,parent):
     """Only a dedicated empty child; called after explicit preparation approval."""
     from tempfile import mkdtemp
@@ -689,7 +716,7 @@ def create_manifest_audit_project(store,parent):
             root=validate_root(p["root"])
             if (root.parent!=parent or not root.name.startswith("chappy-manifest-audit-") or
                 p.get("permissions")!={"send_files":True,"write":True} or p.get("acceptance_fixture") or
-                any(root.iterdir()) or any(r.get("project")==pid for r in state.get("runs",{}).values())):
+                any(root.iterdir()) or any(r.get("project")==pid for r in manifest_audit_history(state.get("runs",{}),pid).values())):
                 raise ProtocolError("既存の保守作業・実行記録を確認してください。再作成しません")
             return pid
         root=Path(mkdtemp(prefix="chappy-manifest-audit-",dir=parent))

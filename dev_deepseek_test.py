@@ -697,6 +697,23 @@ class IsolatedPythonTests(unittest.TestCase):
         self.assertNotIn("--privileged",args);self.assertNotIn("--volume",args);self.assertNotIn("--mount",args)
         self.assertIn("--read-only",args)
         self.assertEqual(args[-5:],("-I","-S","-B","-u","-"))
+    def test_local_engine_selection_is_read_only_and_pinned(self):
+        from app.siwc_protocol import ProtocolError
+        from app.foundation_python import IsolationSession
+        runner=self.fixture()
+        info=b'{"OSType":"linux","MemoryLimit":true,"SwapLimit":true,"CpuCfsQuota":true,"PidsLimit":true,"SecurityOptions":["seccomp"]}'
+        with patch("app.foundation_python.os.name","nt"),patch.object(runner,"_control",side_effect=[ProtocolError("missing"),info]) as ctl:
+            self.assertEqual(runner.select_local_engine(),"npipe:////./pipe/dockerDesktopLinuxEngine")
+            self.assertEqual(ctl.call_count,2)
+            self.assertTrue(all(c.args==("info","--format","{{json .}}") for c in ctl.call_args_list))
+        self.assertEqual(runner._cmd("image","inspect",runner.image)[2],"npipe:////./pipe/dockerDesktopLinuxEngine")
+        self.assertEqual(IsolationSession.identity(runner)[1],runner.host)
+        with patch("app.foundation_python.os.name","nt"),patch.object(runner,"_control",return_value=b'{"OSType":"windows"}') as ctl:
+            with self.assertRaises(ProtocolError):runner.select_local_engine()
+            self.assertEqual(ctl.call_count,1)
+        with patch("app.foundation_python.os.name","nt"),patch.object(runner,"_control",side_effect=ProtocolError("missing")) as ctl:
+            with self.assertRaisesRegex(ProtocolError,"ローカルDocker"):runner.select_local_engine()
+            self.assertEqual(ctl.call_count,2)
     def test_preflight_rejects_nonlinux_and_unlimited_engine(self):
         from app.siwc_protocol import ProtocolError
         runner=self.fixture()
@@ -2019,6 +2036,19 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
              "read_files":[],"objective":{"kind":"python_stdout","stdout":"candidate rev41->42 changed=1 app/foundation_interfaces.py\n"}}
         snap=dict(MANIFEST_AUDIT_TARGET,plan={"schema":"chappy-jobs-v2","id":"hub-manifest-audit-20261206","jobs":[job]})
         self.assertEqual(validate_manifest_audit_target(snap),snap["plan"])
+        from app.ai_collaboration import manifest_audit_retryable,manifest_audit_history
+        run=dict(id="r",project="p",provider="Batch",batch_snapshot=snap,state="needs_review",phase="checkpoint",
+                 batch_limited_auto=True,turns=0,requests=0,tools=0,input_tokens=0,output_tokens=0,usage_missing=0,
+                 batch_summary=dict(run_id="r",id=snap["plan"]["id"],state="needs_review",
+                   error="Docker制御コマンドが失敗しました: info",completed=0,total=1,requests=0,usage_missing=0,
+                   limited_auto=True,results=[],observed_operations=[],report_status="NOT_REQUESTED"))
+        self.assertTrue(manifest_audit_retryable(run))
+        self.assertEqual(manifest_audit_history({"r":run},"p"),{})
+        self.assertEqual(manifest_audit_history({"r":run},"other"),{"r":run})
+        for change in ({"requests":1},{"phase":"request_in_flight"},{"batch_operations":[{}]},
+                       {"batch_isolation_qualification":{"qualified":True}},{"state":"queued"},
+                       {"batch_isolation_host":"local"}):
+            self.assertFalse(manifest_audit_retryable(dict(run,**change)))
         with self.assertRaises(ProtocolError):validate_manifest_audit_target(dict(snap,commit="0"*40))
         with TemporaryDirectory() as tmp:
             store=Store(Vault());pid=create_manifest_audit_project(store,tmp)

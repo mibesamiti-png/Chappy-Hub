@@ -1394,14 +1394,15 @@ class IntegratedApp(FoundationApp):
         finally:self.acceptance_preparing=False
         if not approved:return
         if current()!=initial:raise ProtocolError("準備中に設定が変更されました")
-        pid=create_manifest_audit_project(self.store,parent)
+        with self.ledger_lock:ledger_rows=self.usagevault.load().get("requests",{})
+        pid=create_manifest_audit_project(self.store,parent,ledger_rows)
         self.batch_dialog(automatic=True,prepared_project=pid)
 
     def batch_dialog(self,acceptance=None,docker_test=False,*,automatic=False,prepared_project=None):
         from pathlib import Path
         from app.github_project_write_tools import fetch_batch_plan,open_project_write_tools,ProjectWriteTools,fetch_development_acceptance_plan,fetch_docker_acceptance_plan
         from app.ai_collaboration import DEVELOPMENT_ACCEPTANCE_TARGET,DOCKER_ACCEPTANCE_TARGET,validate_docker_acceptance
-        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target,manifest_audit_history
+        from app.ai_collaboration import MANIFEST_AUDIT_TARGET,validate_manifest_audit_target,manifest_audit_history,MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT
         if prepared_project and (acceptance or docker_test or not automatic):raise ProtocolError("専用保守作業の設定が不正です")
         if automatic and not (acceptance or prepared_project):raise ProtocolError("自動準備は固定受入・指定公開保守作業のみです")
         if docker_test and not acceptance:raise ProtocolError("専用人工フォルダが必要です")
@@ -1757,7 +1758,8 @@ class IntegratedApp(FoundationApp):
                 if prepared_project:
                     if any(Path(project["root"]).iterdir()):
                         raise ProtocolError("専用フォルダに既存成果があります。再実行しません")
-                    remaining=manifest_audit_history(runs,pid)
+                    with self.ledger_lock:ledger_rows=self.usagevault.load().get("requests",{})
+                    remaining=manifest_audit_history(runs,pid,ledger_rows,project["root"])
                     if any(r.get("project")==pid for r in remaining.values()):
                         raise ProtocolError("専用プロジェクトの既存実行記録を確認してください")
                     return remaining
@@ -1817,7 +1819,8 @@ class IntegratedApp(FoundationApp):
                 "acceptance_checkpoint":"1件完了後に試験用停止・保存状態を読み直して同一予算で再開（利用者の停止は尊重）" if acceptance and not docker_test and not resume_id else None,
                 "models":[gm_id,dm_id],"max_requests":budget.requests,"max_seconds":budget.seconds,
                 "max_turns":budget.turns,"max_tools":budget.tools,"reported_token_stop_threshold":budget.tokens,
-                "already_used":already_used,"report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
+                "already_used":already_used,"deepseek_implementation_max_output":MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT if prepared_project else None,
+                "fresh_attempt_note":"旧実行の利用量・履歴は保持。新規有限予算は今回の承認のみ。" if prepared_project else None,"report":bool(report_config),"limited_auto":limited,"resume_id":resume_id,"completed_jobs":start_index,
                 "fixed_diagnostic_delivery":({"repository":"mibesamiti-png/Chappy-Hub","branch":"chappy-work/fixed-acceptance-diagnostics","path_prefix":"chappy-reports/fixed-diagnostics/","max_new_files":1,"public":True,"note":"終了後（異常停止を含む）固定項目のみ。利用者停止時は送信しない。再送・上書きなし。"} if fixed_report_config else None),
                 "isolation":{"docker":runner.docker,"image":runner.image,"host":runner.host} if runner else None,"note":(
                     "v2：指定入力SHA・編集前SHA固定、成果ファイル1件/ジョブの新規作成または変更、固定モデルへの送信、指定された独立測定（Python実行判定は検証済みDocker内のみ）をこの実行限り一括承認。"
@@ -1871,7 +1874,9 @@ class IntegratedApp(FoundationApp):
             status.set("実行準備完了：承認済み範囲で開始");tabs.select(1)
             budget=runtime.budget
             runtime.github_write=bool(report_config or fixed_report_config);runtime.data.update(provider="Batch",batch_snapshot=snap,batch_limited_auto=limited,
-                batch_root=project["root"],batch_models=[gm_id,dm_id]);runtime.data["batch_isolation_host"]=runner.host if runner else None;runtime.save()
+                batch_root=project["root"],batch_models=[gm_id,dm_id]);runtime.data["batch_isolation_host"]=runner.host if runner else None
+            if prepared_project:runtime.data.update(batch_implementation_output=MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT,batch_response_diagnostics=[])
+            runtime.save()
             if acceptance:
                 try:runtime.data["development_acceptance_revision"]=int((ROOT/integrated_update.VERSION).read_text().strip())
                 except (ValueError,OSError):runtime.data["development_acceptance_revision"]=None
@@ -1923,7 +1928,12 @@ class IntegratedApp(FoundationApp):
                     return not control.stop.is_set()
                 def send(req):
                     if not body(req):raise ProtocolError("送信拒否")
-                    before();response=client._call("/responses",req,stopped=control.stop.is_set);report(response);return response
+                    before();response=client._call("/responses",req,stopped=control.stop.is_set);report(response)
+                    if prepared_project:
+                        from app.deepseek_provider import response_diagnostic
+                        runtime.data["batch_response_diagnostics"].append(response_diagnostic(response,req.get("max_output_tokens")))
+                        runtime.save()
+                    return response
                 async def complete(history,prompt,model,**kwargs):
                     nonlocal rid
                     local=LocalTools(workspace,{"send_files":True,"write":runtime.data["batch_stage"]==1},registered=True)
@@ -1938,7 +1948,8 @@ class IntegratedApp(FoundationApp):
                             return await live_turn(self.vault,history,prompt,model,catalog,None,operation,control.stop.is_set,
                                 None,local_tools=local,before_request=before,on_response=report,on_tool=runtime.on_tool,approve_request=body)
                         from app.deepseek_provider import tool_turn
-                        return await tool_turn(history,prompt,model,local,send,operation,on_tool=runtime.on_tool,stopped=control.stop.is_set)
+                        return await tool_turn(history,prompt,model,local,send,operation,on_tool=runtime.on_tool,stopped=control.stop.is_set,
+                            max_output=MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT if prepared_project else 4096)
                     except DeepSeekError as e:raise ProtocolError(str(e)) from None
                     finally:
                         if rid is not None:
@@ -2011,6 +2022,7 @@ class IntegratedApp(FoundationApp):
                 runtime.data["batch_operations"]=list(scoped_events)
                 messages.append(("counts",(runtime.data["turns"],budget.turns,runtime.data["requests"])))
                 result["limited_auto"]=limited;result["observed_operations"]=list(scoped_events)
+                if prepared_project:result["deepseek_response_diagnostics"]=list(runtime.data["batch_response_diagnostics"])
                 result["report_status"]="NOT_REQUESTED"
                 if report_config:
                     if control.stop.is_set():result["report_status"]="STOPPED"

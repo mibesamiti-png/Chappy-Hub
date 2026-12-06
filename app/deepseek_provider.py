@@ -45,6 +45,17 @@ def request_body(history,prompt,model,effort="none",max_output=512,stream=True):
     return {"model":model,"input":items,"reasoning":{"effort":effort},"max_output_tokens":max_output,
             "store":False,"stream":stream}
 
+def response_diagnostic(response,requested_output):
+    """Allowlisted terminal metadata only; no text, IDs, arguments or raw error."""
+    status=response.get("status") if isinstance(response,dict) else None
+    details=response.get("incomplete_details") if isinstance(response,dict) else None
+    reason=details.get("reason") if isinstance(details,dict) else None
+    usage=usage_summary(response) if isinstance(response,dict) else None
+    return {"status":status if status in ("completed","incomplete","failed","cancelled","queued","in_progress") else "UNKNOWN",
+            "incomplete_reason":reason if reason in ("max_output_tokens","content_filter") else "UNKNOWN" if status=="incomplete" else None,
+            "requested_output_tokens":requested_output if type(requested_output) is int and 1<=requested_output<=16384 else None,
+            "reported_output_tokens":usage["output_tokens"] if usage else None}
+
 def answer_text(response):
     if response.get("status")!="completed" or not isinstance(response.get("output"),list):
         raise DeepSeekError("応答が完了していません")

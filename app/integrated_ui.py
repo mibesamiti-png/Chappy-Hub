@@ -1392,7 +1392,7 @@ class IntegratedApp(FoundationApp):
         self.acceptance_preparing=True
         try:
             approved=self.approve_dialog("公開保守作業の修正準備" if repair_snapshot else "公開保守作業の準備",{"target":MANIFEST_AUDIT_TARGET,"parent":parent,
-                "repair":repair_snapshot["local_repair"] if repair_snapshot else None,"models":list(initial[2]),"note":"保存済み失敗成果とレビューを引継ぐローカル修正1回。既存のバックアップを使い、対象ファイル以外は変更しません。AI送信・Docker実行には次の有限承認が必要。外部報告なし。" if repair_snapshot else "公開済み配信情報だけを扱う専用空フォルダを登録（送信・書込許可はこのフォルダのみ）。固定指示を取得。AI送信・Docker実行は次の有限承認まで行いません。外部報告なし。"})
+                "repair":repair_snapshot["local_repair"] if repair_snapshot else None,"models":list(initial[2]),"note":"保存済み失敗成果と最新レビューを引継ぐローカル修正。最大3回まで、今回は1回のみ。既存のバックアップを使い、対象ファイル以外は変更しません。AI送信・Docker実行には次の有限承認が必要。外部報告なし。" if repair_snapshot else "公開済み配信情報だけを扱う専用空フォルダを登録（送信・書込許可はこのフォルダのみ）。固定指示を取得。AI送信・Docker実行は次の有限承認まで行いません。外部報告なし。"})
         finally:self.acceptance_preparing=False
         if not approved:return
         if current()!=initial:raise ProtocolError("準備中に設定が変更されました")
@@ -1952,7 +1952,8 @@ class IntegratedApp(FoundationApp):
                     local=LocalTools(workspace,{"send_files":True,"write":runtime.data["batch_stage"]==1},registered=True)
                     if v2:
                         job=next(j for j in plan["jobs"] if j["id"]==runtime.data["batch_job"])
-                        local=DevelopmentBatchTools(local,job,runtime.data["batch_stage"],runtime.data.get("batch_results",[]),check_scope,scoped_events,require_target_read=repair_snapshot is not None)
+                        local=DevelopmentBatchTools(local,job,runtime.data["batch_stage"],runtime.data.get("batch_results",[]),check_scope,scoped_events,require_target_read=repair_snapshot is not None,
+                            forbidden_digests=repair_snapshot["local_repair"].get("prior_artifact_sha256",[]) if repair_snapshot else ())
                         if not local.names:local=None
                     elif limited:
                         local=ScopedBatchTools(local,plan,runtime.data["batch_job"],runtime.data["batch_stage"],check_scope,scoped_events)
@@ -1992,8 +1993,15 @@ class IntegratedApp(FoundationApp):
                             "error":"実装工程の書込記録と実ファイルが一致しません"}
                 def execute_python(source):
                     check_scope();runtime.on_tool()
-                    return qualification.execute(runner,source,approve=lambda *_:not control.stop.is_set(),
+                    measured=qualification.execute(runner,source,approve=lambda *_:not control.stop.is_set(),
                         stopped=control.stop.is_set,timeout=20)
+                    if prepared_project:
+                        from app.ai_collaboration import manifest_audit_execution_diagnostic
+                        diagnostic=manifest_audit_execution_diagnostic(measured,digest)
+                        if diagnostic is not None:
+                            runtime.data["batch_execution_diagnostic"]=diagnostic
+                            runtime.save()
+                    return measured
                 result=measure_development_objective(workspace,job,execute_python=execute_python if runner else None)
                 result["observed_write"]=result.get("sha256")==digest
                 result["passed"]=bool(result["passed"] and result["observed_write"])

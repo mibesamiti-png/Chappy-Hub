@@ -2156,6 +2156,34 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
             self.assertTrue(any(validated_backup_bytes(b)==source.encode() for b in store.read()["file_backups"].values()))
             self.assertIsNone(find_manifest_audit_repair(store,tmp,ledger))
             with self.assertRaises(ProtocolError):create_manifest_audit_project(store,tmp,ledger,repair)
+            from copy import deepcopy
+            from app.ai_collaboration import manifest_audit_execution_diagnostic
+            second=deepcopy(run);second["id"]="r2";second["batch_snapshot"]=repair;second["batch_plan"]=repair["plan"]
+            second["development_request_ids"]=["%032x"%i for i in range(6,12)]
+            ledger.update({new_id:dict(ledger[old_id]) for new_id,old_id in zip(second["development_request_ids"],ids)})
+            second["batch_records"][-1]["output"]="remaining inverted check";second["last_answer"]="remaining inverted check"
+            second_digest=batch_file_digest(ws,path)
+            second["batch_operations"]=[dict(job="audit",stage=0,tool="local_read",path=path)]+events+[dict(job="audit",stage=2,tool="local_read",path=path)]
+            second["batch_results"][0].update(measured_sha256=second_digest)
+            second["batch_results"][0]["evidence"]["sha256"]=second_digest
+            second["batch_summary"].update(run_id="r2",id=repair["plan"]["id"],results=second["batch_results"],observed_operations=second["batch_operations"],local_repair=repair["local_repair"])
+            second["batch_execution_diagnostic"]=manifest_audit_execution_diagnostic(dict(source_sha256=second_digest,reason="exit",exit_code=1,stdout="",stderr="failed check"),second_digest)
+            store.change(lambda s:s["runs"].update(r2=second))
+            next_repair=find_manifest_audit_repair(store,tmp,ledger)
+            self.assertIsNotNone(next_repair)
+            self.assertEqual(next_repair["plan"]["id"],"hub-manifest-audit-repair-02")
+            self.assertEqual(next_repair["local_repair"]["prior_requests"],12)
+            self.assertEqual(next_repair["local_repair"]["prior_artifact_sha256"],[digest,second_digest])
+            self.assertIn("failed check",next_repair["plan"]["jobs"][0]["task"])
+            self.assertNotIn("repair the self check",next_repair["plan"]["jobs"][0]["task"])
+            self.assertEqual(create_manifest_audit_project(store,tmp,ledger,next_repair),pid)
+            self.assertIsNone(manifest_audit_repair_snapshot({"r":run,"r2":dict(second,development_request_ids=ids)},ws,ledger))
+            same=deepcopy(second);same["batch_records"][-1]["output"]=run["last_answer"];same["last_answer"]=run["last_answer"]
+            self.assertIsNone(manifest_audit_repair_snapshot({"r":run,"r2":same},ws,ledger))
+            next_tools=DevelopmentBatchTools(local,next_repair["plan"]["jobs"][0],1,[],lambda:None,[],require_target_read=True,forbidden_digests=[digest,second_digest])
+            next_tools.execute(call("local_read",dict(path=path)),lambda *_:True)
+            with self.assertRaises(ProtocolError):next_tools.execute(call("local_write",dict(path=path,content=source)),lambda *_:True)
+            self.assertIsNone(manifest_audit_repair_snapshot(dict(r=run,r2=second,r3={"project":pid},r4={"project":pid}),ws,ledger))
     def test_general_project_evidence_reuses_ledger_and_requires_review(self):
         from app.ai_collaboration import project_batch_evidence
         import copy

@@ -29,6 +29,15 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(usage_summary(r)["output_tokens"],37)
         self.assertIsNone(usage_summary({}))
         with self.assertRaises(DeepSeekError):parse_sse(io.BytesIO(b""))
+    def test_response_diagnostic_only_allowlisted_metadata(self):
+        from app.deepseek_provider import response_diagnostic
+        r={"status":"incomplete","incomplete_details":{"reason":"max_output_tokens","secret":"private"},
+           "usage":{"input_tokens":100,"output_tokens":4096},"output":[{"text":"private"}],"id":"private"}
+        self.assertEqual(response_diagnostic(r,4096),{"status":"incomplete","incomplete_reason":"max_output_tokens",
+                         "requested_output_tokens":4096,"reported_output_tokens":4096})
+        r["incomplete_details"]["reason"]="private"
+        self.assertEqual(response_diagnostic(r,12288)["incomplete_reason"],"UNKNOWN")
+        self.assertNotIn("private",json.dumps(response_diagnostic(r,12288)))
     def test_incomplete_and_stop(self):
         r={"status":"incomplete","usage":{"input_tokens":1,"output_tokens":2}}
         e={"type":"response.incomplete","response":r}
@@ -2049,6 +2058,26 @@ class DevelopmentUsageEvidenceTests(unittest.TestCase):
                        {"batch_isolation_qualification":{"qualified":True}},{"state":"queued"},
                        {"batch_isolation_host":"local"}):
             self.assertFalse(manifest_audit_retryable(dict(run,**change)))
+        from app.ai_collaboration import manifest_audit_paid_retryable,MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT
+        self.assertEqual(MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT,12288)
+        ids=["a"*32,"b"*32]
+        paid=dict(run,phase="response_received",turns=1,requests=2,input_tokens=30,output_tokens=4097,
+                  batch_root="root",batch_plan=snap["plan"],batch_stage=1,batch_job="audit",
+                  batch_models=["g","deepseek-flash"],development_request_ids=ids,batch_operations=[],batch_results=[],
+                  batch_records=[dict(job="audit",stage=0,participant="GPT",output="design")],last_answer="design",
+                  batch_isolation_host="npipe:////./pipe/dockerDesktopLinuxEngine",batch_isolation_host_os="nt",
+                  batch_isolation_qualification={"qualified":True,"backend":"docker-linux"},error="応答が完了していません")
+        paid["batch_summary"]=dict(run["batch_summary"],requests=2,error=paid["error"])
+        ledger={ids[0]:dict(provider="GPT",model="g",state="reported",usage=dict(input_tokens=10,output_tokens=1)),
+                ids[1]:dict(provider="DeepSeek",model="deepseek-flash",state="reported",usage=dict(input_tokens=20,output_tokens=4096))}
+        self.assertTrue(manifest_audit_paid_retryable(paid,ledger,"root"))
+        self.assertFalse(manifest_audit_paid_retryable(paid,{},"root"))
+        self.assertFalse(manifest_audit_paid_retryable(paid,ledger,"other"))
+        self.assertEqual(manifest_audit_history({"r":paid},"p",ledger,"root"),{})
+        for change in ({"tools":1},{"usage_missing":1},{"phase":"request_in_flight"},{"batch_operations":[{}]},
+                       {"batch_response_diagnostics":[]},{"batch_implementation_output":12288},{"requests":3}):
+            self.assertFalse(manifest_audit_paid_retryable(dict(paid,**change),ledger,"root"))
+        self.assertFalse(manifest_audit_paid_retryable(paid,dict(ledger,**{ids[1]:dict(ledger[ids[1]],state="unknown")}),"root"))
         with self.assertRaises(ProtocolError):validate_manifest_audit_target(dict(snap,commit="0"*40))
         with TemporaryDirectory() as tmp:
             store=Store(Vault());pid=create_manifest_audit_project(store,tmp)

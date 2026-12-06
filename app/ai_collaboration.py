@@ -695,12 +695,61 @@ def manifest_audit_retryable(run):
             summary.get("results")==[] and summary.get("observed_operations")==[] and
             summary.get("report_status")=="NOT_REQUESTED")
 
-def manifest_audit_history(runs,project_id):
-    """Retain all records; only the narrowly verified legacy failure is ignored for fresh admission."""
-    return {rid:r for rid,r in runs.items()
-            if not (r.get("project")==project_id and rid==r.get("id") and manifest_audit_retryable(r))}
+MANIFEST_AUDIT_IMPLEMENTATION_OUTPUT=12288
 
-def create_manifest_audit_project(store,parent):
+def manifest_audit_paid_retryable(run,ledger_rows,project_root):
+    """One legacy Rev44 attempt: settled GPT design and first DeepSeek response,
+    no tool dispatch, no filesystem effect. Never replay an uncertain request.
+    New diagnostic-enabled failures are deliberately not admitted by migration.
+    """
+    import re
+    from app.siwc_protocol import ProtocolError
+    try:
+        plan=validate_manifest_audit_target(run["batch_snapshot"])
+        summary=run["batch_summary"];records=run["batch_records"]
+        models=run["batch_models"];ids=run["development_request_ids"]
+        if (not project_root or run.get("batch_root")!=project_root or
+            run.get("provider")!="Batch" or run.get("state")!="needs_review" or
+            run.get("phase")!="response_received" or run.get("batch_limited_auto") is not True or
+            run.get("batch_plan")!=plan or run.get("batch_stage")!=1 or run.get("batch_job")!="audit" or
+            any(type(run.get(k)) is not int or run[k]!=v for k,v in
+                (("turns",1),("requests",2),("tools",0),("usage_missing",0))) or
+            run.get("batch_operations")!=[] or run.get("batch_results")!=[] or
+            "batch_response_diagnostics" in run or "batch_implementation_output" in run or
+            run.get("batch_isolation_host") not in ("npipe:////./pipe/docker_engine","npipe:////./pipe/dockerDesktopLinuxEngine") or
+            run.get("batch_isolation_host_os")!="nt" or
+            run.get("batch_isolation_qualification",{}).get("qualified") is not True or
+            run.get("batch_isolation_qualification",{}).get("backend")!="docker-linux" or
+            type(records) is not list or len(records)!=1 or
+            (records[0].get("job"),records[0].get("stage"),records[0].get("participant"))!=("audit",0,"GPT") or
+            not isinstance(records[0].get("output"),str) or not records[0]["output"].strip() or
+            run.get("last_answer")!=records[0]["output"] or
+            summary.get("run_id")!=run.get("id") or summary.get("id")!=plan["id"] or
+            summary.get("state")!="needs_review" or summary.get("error")!="応答が完了していません" or
+            run.get("error")!=summary["error"] or summary.get("completed")!=0 or summary.get("total")!=1 or
+            summary.get("requests")!=2 or summary.get("usage_missing")!=0 or summary.get("limited_auto") is not True or
+            summary.get("results")!=[] or summary.get("observed_operations")!=[] or
+            summary.get("report_status")!="NOT_REQUESTED" or
+            type(models) is not list or len(models)!=2 or type(ids) is not list or len(ids)!=2 or
+            any(not isinstance(x,str) or not re.fullmatch(r"[0-9a-f]{32}",x) for x in ids) or ids[0]==ids[1] or
+            type(ledger_rows) is not dict):return False
+        totals=[0,0]
+        for rid,provider,model in zip(ids,("GPT","DeepSeek"),models):
+            row=ledger_rows.get(rid,{})
+            if row.get("provider")!=provider or row.get("model")!=model or row.get("state")!="reported":return False
+            u=row.get("usage")
+            if type(u) is not dict or any(type(u.get(k)) is not int or u[k]<0 for k in ("input_tokens","output_tokens")):return False
+            totals[0]+=u["input_tokens"];totals[1]+=u["output_tokens"]
+        return all(type(run.get(k)) is int and run[k]==v for k,v in zip(("input_tokens","output_tokens"),totals))
+    except (ProtocolError,ValueError,KeyError,TypeError,AttributeError,IndexError):return False
+
+def manifest_audit_history(runs,project_id,ledger_rows=None,project_root=None):
+    """Retain all records; admit only the narrowly verified legacy failures."""
+    return {rid:r for rid,r in runs.items()
+            if not (r.get("project")==project_id and rid==r.get("id") and
+                (manifest_audit_retryable(r) or manifest_audit_paid_retryable(r,ledger_rows,project_root)))}
+
+def create_manifest_audit_project(store,parent,ledger_rows=None):
     """Only a dedicated empty child; called after explicit preparation approval."""
     from tempfile import mkdtemp
     from pathlib import Path
@@ -716,7 +765,7 @@ def create_manifest_audit_project(store,parent):
             root=validate_root(p["root"])
             if (root.parent!=parent or not root.name.startswith("chappy-manifest-audit-") or
                 p.get("permissions")!={"send_files":True,"write":True} or p.get("acceptance_fixture") or
-                any(root.iterdir()) or any(r.get("project")==pid for r in manifest_audit_history(state.get("runs",{}),pid).values())):
+                any(root.iterdir()) or any(r.get("project")==pid for r in manifest_audit_history(state.get("runs",{}),pid,ledger_rows,p["root"]).values())):
                 raise ProtocolError("既存の保守作業・実行記録を確認してください。再作成しません")
             return pid
         root=Path(mkdtemp(prefix="chappy-manifest-audit-",dir=parent))

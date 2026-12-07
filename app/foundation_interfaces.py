@@ -1413,9 +1413,9 @@ _OFFLINE_LAB_NAMES = frozenset(("START_GUI.pyw", "api_bridge.py", "app_version.p
 _OFFLINE_LAB_LEGACY_VERSION = "0.8.64"
 _OFFLINE_LAB_PILOT_RELEASES = {
     _OFFLINE_LAB_LEGACY_VERSION: OFFLINE_LAB_PILOT_FILES,
-    # Prospective isolated Lab v0.8.65 candidate 1d4075d67071543568c85c54ce0862e1caaed2da.
+    # Prospective isolated Lab v0.8.65 candidate 7bf2c17032b7cca11cb31cf1af2b151aa9349bdb.
     "0.8.65": dict(OFFLINE_LAB_PILOT_FILES, **{
-        "START_GUI.pyw": "1d4e97f1b7a7ca66a8059f6a15ac50723e8b3ea07d89ac1b024a98f24f55b79a",
+        "START_GUI.pyw": "fef8ecefa4514cda1f39b2d16fcf9020bc666e75730ab51e2bef33606257cb86",
         "app_version.py": "1366edbfde92608a3fdf15f983e7c6c787a599a3b162f124c3f47500f65266c8",
     }),
 }

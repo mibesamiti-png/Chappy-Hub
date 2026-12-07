@@ -1,7 +1,7 @@
 name: Hub Lab staggered update acceptance
 on:
   push:
-    branches: ["dot/hub-lab-paired-update-20261203"]
+    branches: ["dot/hub-lab-paired-update-20261203", "chat/rev43-lab-d3-paired-20261206"]
   pull_request:
     branches: ['chappy-work/deepseek-collaboration-20261129']
 permissions:
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Trading-Lab
-          ref: "1d4075d67071543568c85c54ce0862e1caaed2da"
+          ref: "7bf2c17032b7cca11cb31cf1af2b151aa9349bdb"
           path: .lab-next
           persist-credentials: false
       - uses: actions/setup-python@v5
